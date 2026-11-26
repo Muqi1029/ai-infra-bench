@@ -63,7 +63,7 @@ cat request.json | aib bench --payload-path - --num-requests 50 --disable-flush-
 | `--goodput ttft:500 tpot:50` | 统计满足全部毫秒阈值的有效吞吐（支持 `ttft`、`tpot`、`itl`、`e2el`） |
 | `--cache-ratio 0.5` | 所有请求共享 50% 前缀 token 并在正式压测前自动预热 |
 | `--random-range-ratio 0.5` | 请求长度在 `[0.5 * target, target]` 区间均匀采样（默认 `1.0`） |
-| `--num-warmup-requests 0` | 关闭预热请求（默认预热 `10` 条） |
+| `--disable-warmup` / `--num-warmup-requests 0` | 关闭预热请求（默认预热 `10` 条） |
 | `--disable-flush-cache` | 通用非 SGLang 服务跳过 `/flush_cache` 调用 |
 
 ## 多轮会话回放 (`aib session-bench`)

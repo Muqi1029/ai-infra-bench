@@ -36,7 +36,8 @@
 | `--max-concurrency` | `32`（`--qps` 下无限） | 并发上限（支持传入多个值顺序扫测） |
 | `--qps` | `inf` | 开环每秒请求到达速率（默认无并发上限，支持传入多个值顺序扫测） |
 | `--burstiness` | `1.0` | 开环到达突发系数（`1.0` 泊松分布，`0` 匀速固定间隔，`>0` Gamma 分布） |
-| `--num-warmup-requests` | `10` | 预热请求数（设为 `0` 关闭） |
+| `--num-warmup-requests` | `10` | 预热请求数（设为 `0` 或传入 `--disable-warmup` 关闭） |
+| `--disable-warmup` | 关闭 | 关闭压测前的预热阶段（等价于将预热数设为 `0`） |
 | `--goodput` | 未设置 | Goodput SLO 阈值，如 `ttft:500 tpot:50` |
 | `--disable-flush-cache` | 关闭 | 跳过 `/flush_cache` 调用 |
 | `--metric-path` | `aib-metric.yaml` | 聚合指标输出路径（`.yaml` 多文档追加，兼容 `.json` 覆盖 / `.jsonl` 追加） |

@@ -177,6 +177,11 @@ def parse_args(argv: Sequence[str] | None = None) -> Namespace:
         action="store_true",
         help="Skip the cache flush between warmup and measured sessions",
     )
+    parser.add_argument(
+        "--disable-warmup",
+        action="store_true",
+        help="Disable warmup sessions before the measured phase",
+    )
     parser.add_argument("--debug", action="store_true", help="Run at most 3 sessions")
     args = parser.parse_args(argv)
     args.payload_regex_path = args.payload_regex_path_option or args.payload_regex_path
@@ -200,6 +205,9 @@ def validate_args(args: Namespace) -> None:
     if args.num_sessions is not None and args.num_sessions < 1:
         raise ValueError("--num-sessions must be >= 1")
     validate_output_args(args)
+    if getattr(args, "disable_warmup", False):
+        args.num_warmup_sessions = 0
+        logger.info("--disable-warmup has been set, set --num-warmup-sessions 0")
 
 
 async def run_benchmark(args: Namespace) -> None:
@@ -212,8 +220,11 @@ async def run_benchmark(args: Namespace) -> None:
         session_requests = session_requests[: args.num_sessions]
     logger.info("Running %d sessions", len(session_requests))
 
-    warmup = session_requests[: args.num_warmup_sessions]
-    formal = session_requests[args.num_warmup_sessions :]
+    num_warmup_sessions = (
+        0 if getattr(args, "disable_warmup", False) else args.num_warmup_sessions
+    )
+    warmup = session_requests[:num_warmup_sessions]
+    formal = session_requests[num_warmup_sessions:]
     first_payload = next((s[0] for s in session_requests if s), {})
     endpoint = (
         "/v1/completions"

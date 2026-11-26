@@ -46,6 +46,8 @@ def parse_goodput(items: Sequence[str] | None) -> Dict[str, float]:
 
 def prepare_warmup_requests(requests: List[Dict], args: Namespace) -> List[Dict]:
     """Build the warmup payloads requested by the benchmark configuration."""
+    if getattr(args, "disable_warmup", False):
+        return []
     cache_ratio = getattr(args, "cache_ratio", 0.0)
     prefix_len = compute_shared_prefix_len(getattr(args, "input_len", 0), cache_ratio)
     if prefix_len and requests:
@@ -287,6 +289,11 @@ def parse_args(args: Sequence[str] | None = None) -> Namespace:
         action="store_true",
         help="Whether to disable send a flush_cache before a benchmark",
     )
+    parser.add_argument(
+        "--disable-warmup",
+        action="store_true",
+        help="Whether to disable warmup before a benchmark",
+    )
 
     parsed = parser.parse_args(args)
     if parsed.max_concurrency is None:
@@ -394,6 +401,10 @@ def validate_args(args: Namespace) -> None:
             raise ValueError(
                 "--tokenizer or --model must be provided when setting ShareGPT lengths"
             )
+
+    if getattr(args, "disable_warmup", False):
+        args.num_warmup_requests = 0
+        logger.info("--disable-warmup has been set, set --num-warmup-requests 0")
 
 
 def maybe_dump_outputs(

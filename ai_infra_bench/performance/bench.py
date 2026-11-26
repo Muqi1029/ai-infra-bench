@@ -379,7 +379,8 @@ async def run_benchmark(args: Namespace) -> None:
 
     if args.debug:
         args.num_requests = 10
-        args.num_warmup_requests = 3
+        if not getattr(args, "disable_warmup", False):
+            args.num_warmup_requests = 3
         logger.info(f"Debug mode: only use {args.num_requests} benchmark requests")
         logger.info(f"Debug mode: only use {args.num_warmup_requests} warmup requests")
 

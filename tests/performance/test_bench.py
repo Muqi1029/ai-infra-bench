@@ -471,19 +471,47 @@ def test_repeat_flushes_cache_when_warmup_is_disabled(monkeypatch):
             "1",
             "--num-requests",
             "3",
-            "--num-warmup-requests",
-            "0",
+            "--disable-warmup",
             "--repeat",
             "2",
         ]
     )
     validate_args(args)
 
+    assert args.num_warmup_requests == 0
     asyncio.run(bench.run_benchmark(args))
 
     assert events == [
         ("flush", None),
         ("run", requests),
+        ("flush", None),
+        ("run", requests),
+    ]
+
+
+def test_disable_warmup_overrides_debug_mode_warmup(monkeypatch):
+    requests = [{"prompt": [index], "max_tokens": 1} for index in range(3)]
+    events = _patch_benchmark_run(monkeypatch, requests)
+    args = bench_utils.parse_args(
+        [
+            "--base-url",
+            "http://localhost:8888",
+            "--dataset",
+            "random",
+            "--input-len",
+            "1",
+            "--output-len",
+            "1",
+            "--debug",
+            "--disable-warmup",
+        ]
+    )
+    validate_args(args)
+
+    asyncio.run(bench.run_benchmark(args))
+
+    assert args.num_warmup_requests == 0
+    assert events == [
         ("flush", None),
         ("run", requests),
     ]
@@ -643,13 +671,17 @@ def test_session_parse_args_accepts_positional_and_option_path():
             "sessions/*.jsonl",
             "--metric-path",
             "metrics.jsonl",
+            "--disable-warmup",
         ]
     )
+    session_reply_bench.validate_args(option)
 
     assert (
         positional.payload_regex_path == option.payload_regex_path == "sessions/*.jsonl"
     )
     assert option.metric_path == "metrics.jsonl"
+    assert option.disable_warmup is True
+    assert option.num_warmup_sessions == 0
 
 
 def test_cli_dispatches_session_bench(monkeypatch):

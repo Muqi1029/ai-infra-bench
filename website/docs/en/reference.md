@@ -36,7 +36,8 @@ Run `aib <subcommand> --help` for full live flags; all `--help` handlers load wi
 | `--max-concurrency` | `32` (unlimited under `--qps`) | One or more concurrency caps to sweep |
 | `--qps` | `inf` | Open-loop target arrival rates in req/s (unlimited concurrency by default) |
 | `--burstiness` | `1.0` | Open-loop arrival burstiness (`1.0` Poisson, `0` constant interval, `>0` Gamma) |
-| `--num-warmup-requests` | `10` | Warmup request count (`0` to disable) |
+| `--num-warmup-requests` | `10` | Warmup request count (`0` or `--disable-warmup` to disable) |
+| `--disable-warmup` | Off | Disable the warmup phase before benchmarking (equivalent to setting warmup count to `0`) |
 | `--goodput` | Unset | SLO thresholds in ms, e.g. `ttft:500 tpot:50` |
 | `--disable-flush-cache` | Off | Skip `/flush_cache` calls |
 | `--metric-path` | `aib-metric.yaml` | Summary output (`.yaml` multi-doc append, `.json` overwrite, `.jsonl` append) |

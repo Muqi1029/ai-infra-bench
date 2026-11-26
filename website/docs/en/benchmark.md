@@ -63,7 +63,7 @@ cat request.json | aib bench --payload-path - --num-requests 50 --disable-flush-
 | `--goodput ttft:500 tpot:50` | Report request rate & percentage meeting all millisecond thresholds (`ttft`, `tpot`, `itl`, `e2el`) |
 | `--cache-ratio 0.5` | Share 50% prefix tokens across requests and warm up the prefix automatically |
 | `--random-range-ratio 0.5` | Sample lengths uniformly within `[0.5 * target, target]` (default `1.0`) |
-| `--num-warmup-requests 0` | Disable warmup requests (defaults to `10`) |
+| `--disable-warmup` / `--num-warmup-requests 0` | Disable warmup requests (defaults to `10`) |
 | `--disable-flush-cache` | Skip `/flush_cache` calls on non-SGLang endpoints |
 
 ## Multi-Turn Session Replay (`aib session-bench`)
