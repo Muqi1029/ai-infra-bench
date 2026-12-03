@@ -1,18 +1,18 @@
-# AIB Documentation (`website/`)
+# AIB Documentation (`docs/`)
 
-Built with [VitePress](https://vitepress.dev/). Simplified Chinese (`/`) is the default locale; English (`/en/`) is built into the same static bundle (`website/build`).
+Built with [VitePress](https://vitepress.dev/). Simplified Chinese (`/`) is the default locale; English (`/en/`) is built into the same static bundle (`docs/build`).
 
 ## Local Preview
 
 Requires Node.js 20+ (CI uses Node.js 22):
 
 ```bash
-cd website
+cd docs
 npm ci
 npm start        # http://localhost:5173/ai-infra-bench/
 ```
 
-Build and preview the production output (`website/build`):
+Build and preview the production output (`docs/build`):
 
 ```bash
 npm run build
@@ -30,7 +30,7 @@ Run `npm run build` before pushing. VitePress rejects dead internal links automa
 
 ## GitHub Pages
 
-The workflow in [`.github/workflows/docs.yml`](../.github/workflows/docs.yml) runs `npm ci && npm run build` and deploys `website/build` on pushes to `main`:
+The workflow in [`.github/workflows/docs.yml`](../.github/workflows/docs.yml) runs `npm ci && npm run build` and deploys `docs/build` on pushes to `main`:
 
 - Chinese: `https://muqi1029.github.io/ai-infra-bench/`
 - English: `https://muqi1029.github.io/ai-infra-bench/en/`

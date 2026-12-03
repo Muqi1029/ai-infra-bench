@@ -59,7 +59,7 @@ aib eval-logits --base-urls http://127.0.0.1:30000 http://127.0.0.1:30001 --mode
 | `check-device` / `check-weight` | Stdlib-only GPU hardware check and safetensors parameter count |
 | `token` / `profile-sgl` / `reply` | Tokenizer encode/decode, SGLang profiling, and token-ID replay export |
 
-Full guides: **[简体中文](https://muqi1029.github.io/ai-infra-bench/)** · **[English](https://muqi1029.github.io/ai-infra-bench/en/)** · Local preview: [`website/README.md`](website/README.md)
+Full guides: **[简体中文](https://muqi1029.github.io/ai-infra-bench/)** · **[English](https://muqi1029.github.io/ai-infra-bench/en/)** · Local preview: [`docs/README.md`](docs/README.md)
 
 ## Development
 

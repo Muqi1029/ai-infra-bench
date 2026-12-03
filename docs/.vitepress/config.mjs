@@ -7,8 +7,9 @@ const base = process.env.DOCS_BASE_URL || `/${projectName}/`;
 export default defineConfig({
   title: 'AI Infra Bench',
   base,
-  outDir: '../build',
-  cacheDir: '../.vitepress/cache',
+  outDir: './build',
+  cacheDir: './.vitepress/cache',
+  srcExclude: ['README.md', 'node_modules/**', 'build/**'],
   cleanUrls: true,
   lastUpdated: false,
 

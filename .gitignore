@@ -208,18 +208,18 @@ data
 !aib-dataset/ai_infra_bench_dataset/data/
 !aib-dataset/ai_infra_bench_dataset/data/**
 
-# Documentation website & Studio UI
-website/node_modules/
-website/build/
-website/.vitepress/cache/
-website/.vitepress/dist/
+# Documentation site & Studio UI
+docs/node_modules/
+docs/build/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
 studio-ui/node_modules/
 studio-ui/dist/
 *.tsbuildinfo
 !studio-ui/src/lib/
 !studio-ui/src/lib/**
 package-lock.json
-!website/package-lock.json
+!docs/package-lock.json
 !studio-ui/package-lock.json
 .impeccable/review/
 .impeccable/mocks/
