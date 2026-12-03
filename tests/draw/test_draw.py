@@ -332,3 +332,23 @@ def test_plot_metrics_includes_storage_tokens_and_skips_storage_backend_label(tm
             "hicache-l3"
         ] == [{"x": 2.0, "y": 50.0, "concurrency": 2.0}]
         assert "Cache storage backend" not in summary_metrics
+        assert page_data["runs"][0]["storage_backend"] == "3fs"
+
+
+def test_dashboard_includes_modern_comparison_controls_and_a11y_hooks(tmp_path):
+    output = tmp_path / "report.html"
+    export_metric_tables_html([_metrics("baseline", 100), _metrics("fp8", 140)], output)
+    doc = output.read_text(encoding="utf-8")
+
+    assert '<meta name="color-scheme" content="light dark">' in doc
+    assert "light-dark(" in doc
+    assert 'id="baseline-select"' in doc
+    assert 'id="slo-ttft"' in doc
+    assert 'id="slo-tpot"' in doc
+    assert 'id="log-y-toggle"' in doc
+    assert 'id="chart-style-tabs"' in doc
+    assert 'commandfor="run-ledger-table"' in doc
+    assert 'command="--sort"' in doc
+    assert "computeParetoHull" in doc
+    assert "renderCacheHierarchyPanel" in doc
+    assert "renderFinishReasonPanel" in doc
