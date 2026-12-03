@@ -47,21 +47,24 @@ Compare candidate endpoints against the first reference URL to catch quantizatio
 ::: code-group
 
 ```bash [eval-logits]
-# Live multi-endpoint diff (token-aligned Top-K + prob delta & KL/JS divergence)
+# Live multi-endpoint diff (per-endpoint --models / --api-keys, or auto-discover /v1/models)
 aib eval-logits \
   --base-urls http://127.0.0.1:30000 http://127.0.0.1:30001 \
-  --model your-model \
-  --prompt "The capital of France is" \
-  --max-tokens 16 --atol 0.01
+  --models model-bf16 model-fp8 \
+  --probe-suite --max-tokens 16 --disable-thinking --prob-atol 0.01
 
-# Teacher-forcing (echo=true on identical token sequence to avoid autoregressive drift)
+# Teacher-forcing + long context (echo=true on identical token IDs to stress RoPE / PagedAttention)
 aib eval-logits \
   --base-urls http://127.0.0.1:30000 http://127.0.0.1:30001 \
-  --teacher-forcing --max-tokens 32 --prob-atol 0.01 --kl-tol 0.005
+  --teacher-forcing --input-len 4096 --prob-atol 0.01 --kl-tol 0.005
 
-# Offline Golden Reference (capture BF16 first, swap to FP8/NVFP4 on the same GPUs)
-aib eval-logits --base-url http://127.0.0.1:30000 --teacher-forcing --max-tokens 32 --save-ref golden.yaml
+# Offline Golden Reference (single-node BF16 -> FP8/NVFP4 swap, single or multi-case suite)
+aib eval-logits --base-url http://127.0.0.1:30000 --probe-suite --teacher-forcing --save-ref golden.yaml
 aib eval-logits --ref-file golden.yaml --base-url http://127.0.0.1:30000 --prob-atol 0.01
+
+# Single-endpoint self-checks: KV prefix-cache consistency & batch-size invariance
+aib eval-logits --base-url http://127.0.0.1:30000 --check-cache-consistency --input-len 2048 --max-tokens 16
+aib eval-logits --base-url http://127.0.0.1:30000 --check-batch-invariance --batch-size 4 --probe-suite
 ```
 
 ```bash [eval-hidden-states]
@@ -74,4 +77,4 @@ aib eval-hidden-states \
 
 :::
 
-- `eval-logits` aligns Top-K candidates by token identity (with UTF-8 `bytes`, or `--strict-rank` for exact rank order), reports `|Δlp|`, `|Δp|`, Top-K `KL` / `JS` divergence, `first_divergence_pos`, and `NaN/Inf` checks, and supports offline golden references (`--save-ref` / `--ref-file`) and `--teacher-forcing`; `eval-hidden-states` requires hidden states in responses.
+- `eval-logits` aligns Top-K candidates by token identity (with UTF-8 `bytes`, or `--strict-rank` for exact rank order), reports `|Δlp|`, `|Δp|`, Top-K `KL` / `JS` divergence, `first_divergence_pos`, abnormal `finish_reason`, and `NaN/Inf` checks, and supports per-endpoint `--models` / `--api-keys` + `/v1/models` auto-discovery, `--probe-suite` / `--payload-path` / `--input-len` / `--raw-prompt`, `--enable-thinking` / `--disable-thinking`, offline `--save-ref` / `--ref-file`, `--teacher-forcing`, and single-endpoint `--check-cache-consistency` / `--check-batch-invariance` self-checks; `eval-hidden-states` requires hidden states in responses.

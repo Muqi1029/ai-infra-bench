@@ -566,3 +566,494 @@ def test_logits_cli_validation_echo_clamping_eos_trim_and_cjk_table():
     )
     line_widths = {logits._display_width(line) for line in table.splitlines()}
     assert len(line_widths) == 1
+
+
+def test_logits_p1_cli_validation_thinking_seed_and_finish_reason():
+    for bad_args in (
+        ["--base-url", "http://a", "--model", "m1", "--models", "m2"],
+        ["--base-urls", "http://a", "http://b", "--models", "m1", "m2", "m3"],
+        ["--base-urls", "http://a", "http://b", "--api-keys", "k1", "k2", "k3"],
+        ["--base-url", "http://a", "--prompt", "hi", "--probe-suite"],
+        ["--base-url", "http://a", "--payload-path", "p.json", "--input-len", "16"],
+        [
+            "--base-url",
+            "http://a",
+            "--input-len",
+            "16",
+            "--teacher-forcing",
+            "--completion",
+            "x",
+        ],
+        ["--base-url", "http://a", "--raw-prompt", "--input-len", "16"],
+        ["--base-urls", "http://a", "http://b", "--check-cache-consistency"],
+        ["--base-url", "http://a", "--check-batch-invariance", "--batch-size", "1"],
+        ["--base-url", "http://a", "--enable-thinking", "--disable-thinking"],
+        ["--base-url", "http://a", "--ref-file", "r.json", "--enable-thinking"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            logits.parse_args(bad_args)
+        assert exc.value.code == 2
+
+    # Thinking flags + seed propagation
+    args_on = logits.parse_args(
+        ["--base-url", "http://a", "--enable-thinking", "--seed", "42"]
+    )
+    p_on = logits.build_payload(args_on)
+    assert p_on["chat_template_kwargs"] == {"thinking": True, "enable_thinking": True}
+    assert p_on["thinking"] == {"type": "enabled"}
+    assert p_on["seed"] == 42
+
+    args_off = logits.parse_args(["--base-url", "http://a", "--disable-thinking"])
+    p_off = logits.build_payload(args_off)
+    assert p_off["chat_template_kwargs"] == {
+        "enable_thinking": False,
+        "thinking": False,
+    }
+    assert p_off["thinking"] == {"type": "disabled"}
+    assert p_off["seed"] == 0
+
+    # Abnormal finish_reason ("abort" / "error") must fail comparison even if logprobs match
+    ok_resp = {
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "logprobs": {
+                    "content": [
+                        {
+                            "token": "ok",
+                            "logprob": -0.1,
+                            "top_logprobs": [{"token": "ok", "logprob": -0.1}],
+                        }
+                    ]
+                },
+            }
+        ]
+    }
+    abort_resp = {
+        "choices": [
+            {
+                "finish_reason": "abort",
+                "logprobs": {
+                    "content": [
+                        {
+                            "token": "ok",
+                            "logprob": -0.1,
+                            "top_logprobs": [{"token": "ok", "logprob": -0.1}],
+                        }
+                    ]
+                },
+            }
+        ]
+    }
+    ref = logits.extract_logprobs("http://ref", ok_resp)
+    tgt = logits.extract_logprobs("http://tgt", abort_resp)
+    cmp_res = logits.compare_results(ref, tgt, rtol=0.0, atol=0.01)
+    assert cmp_res.has_failed_finish_reason is True
+    assert cmp_res.passed is False
+    ser = logits.serialize_comparison(cmp_res, rtol=0.0, atol=0.01)
+    assert ser["ref_finish_reason"] == "stop"
+    assert ser["tgt_finish_reason"] == "abort"
+    assert ser["has_failed_finish_reason"] is True
+
+
+def test_logits_p1_models_keys_auto_discover_suites_and_self_checks(tmp_path):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    events = []
+    state = {
+        "call_count": 0,
+        "flush_404_on_sgl": False,
+        "cache_drift": 0.0,
+        "batch_drift": 0.0,
+        "in_flight": 0,
+        "max_in_flight": 0,
+    }
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/v1/models":
+                body = {"data": [{"id": "auto-served-model"}]}
+                encoded = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b"{}"
+            payload = json.loads(raw) if raw else {}
+            auth = self.headers.get("Authorization")
+
+            if self.path in ("/flush_cache", "/reset_prefix_cache"):
+                events.append((self.path, auth, payload))
+                if self.path == "/flush_cache" and state["flush_404_on_sgl"]:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                encoded = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+                return
+
+            with lock:
+                state["in_flight"] += 1
+                state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+                call_idx = state["call_count"]
+                state["call_count"] += 1
+            try:
+                events.append((self.path, auth, payload))
+                delta = 0.0
+                if state["cache_drift"] and call_idx % 2 == 1:
+                    delta = state["cache_drift"]
+                if state["batch_drift"] and call_idx >= 1:
+                    delta = state["batch_drift"]
+
+                if self.path == "/v1/completions":
+                    if payload.get("echo"):
+                        prompt = payload["prompt"]
+                        if isinstance(prompt, list):
+                            toks = [f"tok{i}" for i in range(len(prompt))] + ["<eos>"]
+                            lps = [None] + [-0.3 + delta] * (len(prompt) - 1) + [-0.1]
+                            tops = (
+                                [None]
+                                + [
+                                    {f"tok{i}": -0.3 + delta}
+                                    for i in range(1, len(prompt))
+                                ]
+                                + [{"<eos>": -0.1}]
+                            )
+                            body = {
+                                "usage": {
+                                    "prompt_tokens": len(prompt),
+                                    "completion_tokens": 1,
+                                },
+                                "choices": [
+                                    {
+                                        "finish_reason": "length",
+                                        "text": "",
+                                        "logprobs": {
+                                            "tokens": toks,
+                                            "token_logprobs": lps,
+                                            "top_logprobs": tops,
+                                        },
+                                    }
+                                ],
+                            }
+                        else:
+                            body = {
+                                "choices": [
+                                    {
+                                        "finish_reason": "length",
+                                        "text": str(prompt) + "!",
+                                        "logprobs": {
+                                            "tokens": ["P0", "P1", "!"],
+                                            "token_logprobs": [
+                                                None,
+                                                -0.25 + delta,
+                                                -0.1,
+                                            ],
+                                            "top_logprobs": [
+                                                None,
+                                                {"P1": -0.25 + delta, "alt": -2.0},
+                                                {"!": -0.1},
+                                            ],
+                                        },
+                                    }
+                                ]
+                            }
+                    else:
+                        body = {
+                            "choices": [
+                                {
+                                    "finish_reason": "stop",
+                                    "text": "ok",
+                                    "logprobs": {
+                                        "tokens": ["ok"],
+                                        "token_logprobs": [-0.2 + delta],
+                                        "top_logprobs": [
+                                            {"ok": -0.2 + delta, "no": -2.5}
+                                        ],
+                                    },
+                                }
+                            ]
+                        }
+                else:
+                    body = {
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "logprobs": {
+                                    "content": [
+                                        {
+                                            "token": "Hi",
+                                            "logprob": -0.1 + delta,
+                                            "top_logprobs": [
+                                                {
+                                                    "token": "Hi",
+                                                    "logprob": -0.1 + delta,
+                                                },
+                                                {"token": "Hey", "logprob": -2.5},
+                                            ],
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+
+                encoded = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+            finally:
+                with lock:
+                    state["in_flight"] -= 1
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        # 1. Per-endpoint --models and --api-keys
+        events.clear()
+        rc = logits.main(
+            [
+                "--base-urls",
+                url,
+                url,
+                "--models",
+                "m-bf16",
+                "m-fp8",
+                "--api-keys",
+                "key-1",
+                "key-2",
+                "--no-color",
+            ]
+        )
+        assert rc == 0
+        seen_pairs = {(auth, p.get("model")) for _, auth, p in events}
+        assert seen_pairs == {("Bearer key-1", "m-bf16"), ("Bearer key-2", "m-fp8")}
+
+        # 2. Auto-discover /v1/models when --model/--models omitted, without locking model in golden ref
+        events.clear()
+        auto_ref = tmp_path / "auto_ref.yaml"
+        rc = logits.main(["--base-url", url, "--save-ref", str(auto_ref), "--no-color"])
+        assert rc == 0
+        assert events[0][2]["model"] == "auto-served-model"
+        _, saved_payload = logits.load_reference(auto_ref)
+        assert "model" not in saved_payload
+
+        # 3. --probe-suite --num-prompts 3 -> v2 golden save & replay
+        suite_ref = tmp_path / "suite_ref.json"
+        suite_metrics = tmp_path / "suite_metrics.json"
+        rc = logits.main(
+            [
+                "--base-url",
+                url,
+                "--probe-suite",
+                "--num-prompts",
+                "3",
+                "--save-ref",
+                str(suite_ref),
+                "--no-color",
+            ]
+        )
+        assert rc == 0
+        loaded_suite = logits.load_reference_suite(suite_ref)
+        assert len(loaded_suite) == 3
+        assert [r.case_name for r, _ in loaded_suite] == [
+            "en_factual",
+            "zh_cjk",
+            "math_step",
+        ]
+
+        rc = logits.main(
+            [
+                "--ref-file",
+                str(suite_ref),
+                "--base-url",
+                url,
+                "--metric-path",
+                str(suite_metrics),
+                "--no-color",
+            ]
+        )
+        assert rc == 0
+        suite_report = json.loads(suite_metrics.read_text(encoding="utf-8"))
+        assert suite_report[0]["passed"] is True
+        assert suite_report[0]["passed_cases"] == 3
+        assert suite_report[0]["total_cases"] == 3
+
+        # 4. --payload-path mixed chat & raw completion JSONL
+        batch_jsonl = tmp_path / "batch.jsonl"
+        batch_jsonl.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "name": "chat_case",
+                            "messages": [{"role": "user", "content": "hi"}],
+                        }
+                    ),
+                    json.dumps({"name": "raw_case", "prompt": "Complete me:"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        events.clear()
+        rc = logits.main(
+            [
+                "--base-urls",
+                url,
+                url,
+                "--payload-path",
+                str(batch_jsonl),
+                "--model",
+                "demo",
+                "--no-color",
+            ]
+        )
+        assert rc == 0
+        paths = [path for path, _, _ in events]
+        assert paths.count("/v1/chat/completions") == 2
+        assert paths.count("/v1/completions") == 2
+
+        # 5. --raw-prompt and --input-len (generate + teacher-forcing token-ID echo)
+        events.clear()
+        rc = logits.main(
+            [
+                "--base-urls",
+                url,
+                url,
+                "--raw-prompt",
+                "--prompt",
+                "Raw prompt text",
+                "--model",
+                "demo",
+                "--no-color",
+            ]
+        )
+        assert rc == 0
+        assert all(path == "/v1/completions" for path, _, _ in events)
+
+        events.clear()
+        rc = logits.main(
+            [
+                "--base-urls",
+                url,
+                url,
+                "--input-len",
+                "12",
+                "--seed",
+                "7",
+                "--teacher-forcing",
+                "--model",
+                "demo",
+                "--no-color",
+            ]
+        )
+        assert rc == 0
+        assert len(events) == 2
+        assert all(
+            path == "/v1/completions"
+            and p.get("echo") is True
+            and isinstance(p.get("prompt"), list)
+            and len(p["prompt"]) == 12
+            for path, _, p in events
+        )
+
+        # 6. --check-cache-consistency (tests vLLM /reset_prefix_cache fallback & drift detection)
+        events.clear()
+        state["call_count"] = 0
+        state["flush_404_on_sgl"] = True
+        state["cache_drift"] = 0.0
+        rc = logits.main(
+            [
+                "--base-url",
+                url,
+                "--check-cache-consistency",
+                "--model",
+                "demo",
+                "--no-color",
+            ]
+        )
+        assert rc == 0
+        flush_paths = [p for p, _, _ in events if "cache" in p]
+        assert flush_paths == ["/flush_cache", "/reset_prefix_cache"]
+
+        state["call_count"] = 0
+        state["cache_drift"] = 0.25
+        rc = logits.main(
+            [
+                "--base-url",
+                url,
+                "--check-cache-consistency",
+                "--model",
+                "demo",
+                "--atol",
+                "0.01",
+                "--no-color",
+            ]
+        )
+        assert rc == 1
+        state["cache_drift"] = 0.0
+        state["flush_404_on_sgl"] = False
+
+        # 7. --check-batch-invariance (BS=1 vs BS=4)
+        events.clear()
+        state["call_count"] = 0
+        state["batch_drift"] = 0.0
+        rc = logits.main(
+            [
+                "--base-url",
+                url,
+                "--check-batch-invariance",
+                "--batch-size",
+                "4",
+                "--model",
+                "demo",
+                "--no-color",
+            ]
+        )
+        assert rc == 0
+        # 1 baseline + 4 concurrent batch requests = 5 POST requests
+        assert len(events) == 5
+
+        state["call_count"] = 0
+        state["batch_drift"] = 0.3
+        rc = logits.main(
+            [
+                "--base-url",
+                url,
+                "--check-batch-invariance",
+                "--batch-size",
+                "4",
+                "--model",
+                "demo",
+                "--atol",
+                "0.01",
+                "--no-color",
+            ]
+        )
+        assert rc == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=5)

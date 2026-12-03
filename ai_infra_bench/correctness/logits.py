@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import random
 import unicodedata
 from copy import deepcopy
 from dataclasses import dataclass
@@ -17,7 +18,6 @@ from typing import Any, Mapping, Optional, Sequence
 
 from ai_infra_bench.correctness.common import (
     DEFAULT_PROMPT,
-    fetch_chat_completions,
     fetch_completions,
     nonnegative_float,
     positive_int,
@@ -26,8 +26,14 @@ from ai_infra_bench.correctness.common import (
     should_use_color,
     status_badge,
     style,
+    try_flush_cache,
 )
-from ai_infra_bench.utils.req import add_request_args, prepare_payload
+from ai_infra_bench.utils.io import read_requests
+from ai_infra_bench.utils.req import (
+    add_request_args,
+    is_failed_finish_reason,
+    prepare_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +48,33 @@ PAYLOAD = {
 
 _KL_EPS = 1e-12
 _REF_SCHEMA_VERSION = 1
+_REF_SUITE_SCHEMA_VERSION = 2
 _DEFAULT_COMPACT_ROW_LIMIT = 16
 _DEFAULT_DETAIL_LIMIT = 10
+_RANDOM_TOKEN_UPPER_BOUND = 10_000
+
+BUILTIN_PROBES: tuple[tuple[str, str], ...] = (
+    (
+        "en_factual",
+        "Answer concisely in one sentence: why does floating-point addition fail associativity?",
+    ),
+    (
+        "zh_cjk",
+        "请用一句话简明解释大模型推理中 KV Cache 的核心作用。",
+    ),
+    (
+        "math_step",
+        "Compute 137 * 29 + 418 step by step and give the final integer.",
+    ),
+    (
+        "code_python",
+        "Write a short Python function `merge_intervals(intervals)` without extra commentary.",
+    ),
+    (
+        "json_struct",
+        'Return only a valid JSON object with keys "status", "count", and "tags" (a list of 3 strings).',
+    ),
+)
 
 
 def _parse_token_bytes(raw: Any) -> Optional[tuple[int, ...]]:
@@ -121,6 +152,27 @@ class LogProbResult:
     mode: str = "generate"
     endpoint: str = "/v1/chat/completions"
     forced_text: Optional[str] = None
+    finish_reason: Optional[str] = None
+    case_name: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class CaseSpec:
+    name: str
+    endpoint: str
+    payload: dict[str, Any]
+    mode: str = "generate"
+    forced_text: Optional[str] = None
+    prompt_text: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class CaseExecution:
+    name: str
+    results: tuple[LogProbResult, ...]
+    payload: dict[str, Any]
+    compare_top_logprobs: bool
+    note: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -615,6 +667,18 @@ class ComparisonResult:
         return sum(diff.non_finite_count for diff in self.token_diffs)
 
     @property
+    def has_failed_finish_reason(self) -> bool:
+        return is_failed_finish_reason(
+            self.reference.finish_reason
+        ) or is_failed_finish_reason(self.target.finish_reason)
+
+    @property
+    def finish_reason_match(self) -> bool:
+        ref_fr = self.reference.finish_reason
+        tgt_fr = self.target.finish_reason
+        return ref_fr is None or tgt_fr is None or ref_fr == tgt_fr
+
+    @property
     def first_divergence_pos(self) -> Optional[int]:
         for diff in self.token_diffs:
             if not diff.token_match:
@@ -661,7 +725,8 @@ class ComparisonResult:
     @property
     def passed(self) -> bool:
         return (
-            self.non_finite_count == 0
+            not self.has_failed_finish_reason
+            and self.non_finite_count == 0
             and self.tokens_match
             and self.selected_logprobs_close
             and self.top_k_passed
@@ -786,6 +851,21 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="aib eval-logits", description=__doc__)
     add_request_args(parser, multiple_base_urls=True)
     parser.add_argument(
+        "--models",
+        nargs="+",
+        default=None,
+        help=(
+            "Per-endpoint model names matching --base-urls (pass 1 shared model or "
+            "one per endpoint; omit to auto-discover via /v1/models)"
+        ),
+    )
+    parser.add_argument(
+        "--api-keys",
+        nargs="+",
+        default=None,
+        help="Per-endpoint Bearer tokens matching --base-urls (overrides --api-key)",
+    )
+    parser.add_argument(
         "--rtol",
         type=nonnegative_float,
         default=0.0,
@@ -821,6 +901,40 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--prompt", "--user-prompt", help="User prompt, or '-' to read from stdin"
     )
     parser.add_argument(
+        "--raw-prompt",
+        action="store_true",
+        help="Send prompt directly to /v1/completions without chat template wrapping",
+    )
+    parser.add_argument(
+        "--payload-path",
+        type=str,
+        default=None,
+        help="JSON/JSONL file (or '-' for stdin) with one or more request payloads",
+    )
+    parser.add_argument(
+        "--probe-suite",
+        action="store_true",
+        help="Run built-in multi-domain probe suite (EN, CJK, math, Python code, JSON)",
+    )
+    parser.add_argument(
+        "--input-len",
+        type=positive_int,
+        default=None,
+        help="Generate deterministic random token-ID prompt of this length via /v1/completions",
+    )
+    parser.add_argument(
+        "--num-prompts",
+        type=positive_int,
+        default=None,
+        help="Optional cap on the number of prompts executed from --payload-path or --probe-suite",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Deterministic seed for sampling requests and --input-len prompt generation (default: %(default)s)",
+    )
+    parser.add_argument(
         "--max-tokens",
         "--output-len",
         type=positive_int,
@@ -832,6 +946,17 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=_top_k,
         default=PAYLOAD["top_logprobs"],
         help="Number of Top-K candidates to compare (default: %(default)s)",
+    )
+    thinking_group = parser.add_mutually_exclusive_group()
+    thinking_group.add_argument(
+        "--enable-thinking",
+        action="store_true",
+        help="Explicitly enable reasoning/thinking mode in chat_template_kwargs",
+    )
+    thinking_group.add_argument(
+        "--disable-thinking",
+        action="store_true",
+        help="Explicitly disable reasoning/thinking mode in chat_template_kwargs",
     )
     parser.add_argument(
         "--teacher-forcing",
@@ -848,9 +973,37 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=str,
         default=None,
         help=(
-            "Optional fixed continuation appended to --prompt in --teacher-forcing mode "
+            "Optional fixed continuation appended to prompt in --teacher-forcing mode "
             "(skips reference generation; pass '' to evaluate prompt tokens only)"
         ),
+    )
+    self_check_group = parser.add_mutually_exclusive_group()
+    self_check_group.add_argument(
+        "--check-cache-consistency",
+        action="store_true",
+        help=(
+            "Single-endpoint self-check: flush cache then compare cold run vs "
+            "prefix-cache-hit run to catch KV cache corruption"
+        ),
+    )
+    self_check_group.add_argument(
+        "--check-batch-invariance",
+        action="store_true",
+        help=(
+            "Single-endpoint self-check: compare isolated BS=1 run vs concurrent "
+            "BS=N run (--batch-size) to catch batch-size numerical drift"
+        ),
+    )
+    parser.add_argument(
+        "--no-flush-cache",
+        action="store_true",
+        help="Skip best-effort /flush_cache (/reset_prefix_cache) before --check-cache-consistency",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=positive_int,
+        default=4,
+        help="Concurrent batch size for --check-batch-invariance (default: %(default)s)",
     )
     parser.add_argument(
         "--save-ref",
@@ -892,27 +1045,187 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Optional AIB platform URL to upload logprob comparison ($AIB_REPORT_URL)",
     )
     parsed = parser.parse_args(args)
+
+    if parsed.model is not None and parsed.models is not None:
+        parser.error("--model and --models cannot be combined")
+    if parsed.models is not None and len(parsed.models) not in (
+        1,
+        len(parsed.base_urls),
+    ):
+        parser.error(
+            f"--models expects 1 or {len(parsed.base_urls)} value(s) matching --base-urls"
+        )
+    if parsed.api_keys is not None and len(parsed.api_keys) not in (
+        1,
+        len(parsed.base_urls),
+    ):
+        parser.error(
+            f"--api-keys expects 1 or {len(parsed.base_urls)} value(s) matching --base-urls"
+        )
+
+    input_sources = [
+        name
+        for name, enabled in (
+            ("--prompt", parsed.prompt is not None),
+            ("--payload-path", parsed.payload_path is not None),
+            ("--probe-suite", parsed.probe_suite),
+            ("--input-len", parsed.input_len is not None),
+            ("--ref-file", parsed.ref_file is not None),
+        )
+        if enabled
+    ]
+    if len(input_sources) > 1:
+        parser.error(
+            f"cannot combine mutually exclusive input options: {', '.join(input_sources)}"
+        )
+
     if parsed.completion is not None and not parsed.teacher_forcing:
         parser.error("--completion requires --teacher-forcing")
-    if parsed.ref_file and parsed.prompt is not None:
-        parser.error("--prompt cannot be combined with --ref-file")
-    if parsed.ref_file and parsed.teacher_forcing:
+    if parsed.completion is not None and parsed.input_len is not None:
+        parser.error("--completion cannot be combined with --input-len")
+    if parsed.raw_prompt and (
+        parsed.payload_path is not None or parsed.input_len is not None
+    ):
         parser.error(
-            "--teacher-forcing cannot be combined with --ref-file (mode is loaded from the reference file)"
+            "--raw-prompt cannot be combined with --payload-path or --input-len"
         )
-    if parsed.ref_file and parsed.save_ref:
-        parser.error("--save-ref cannot be combined with --ref-file")
+    if parsed.ref_file:
+        for flag, active in (
+            ("--teacher-forcing", parsed.teacher_forcing),
+            ("--save-ref", parsed.save_ref is not None),
+            ("--raw-prompt", parsed.raw_prompt),
+            ("--check-cache-consistency", parsed.check_cache_consistency),
+            ("--check-batch-invariance", parsed.check_batch_invariance),
+            ("--enable-thinking", parsed.enable_thinking),
+            ("--disable-thinking", parsed.disable_thinking),
+        ):
+            if active:
+                parser.error(f"{flag} cannot be combined with --ref-file")
+
+    if parsed.check_cache_consistency or parsed.check_batch_invariance:
+        if len(parsed.base_urls) != 1:
+            parser.error(
+                "--check-cache-consistency and --check-batch-invariance require exactly 1 --base-url"
+            )
+        if parsed.save_ref is not None:
+            parser.error(
+                "--save-ref cannot be combined with --check-cache-consistency or --check-batch-invariance"
+            )
+    if parsed.check_batch_invariance and parsed.batch_size < 2:
+        parser.error("--batch-size must be at least 2 for --check-batch-invariance")
     return parsed
 
 
-def build_payload(args: argparse.Namespace) -> dict[str, Any]:
-    prompt_text = read_prompt_arg(getattr(args, "prompt", None), PROMPT)
-    payload = {
+def _apply_thinking_kwargs(payload: dict[str, Any], args: argparse.Namespace) -> None:
+    if getattr(args, "enable_thinking", False):
+        payload["chat_template_kwargs"] = {
+            "thinking": True,
+            "enable_thinking": True,
+        }
+        payload["thinking"] = {"type": "enabled"}
+    elif getattr(args, "disable_thinking", False):
+        payload["chat_template_kwargs"] = {
+            "enable_thinking": False,
+            "thinking": False,
+        }
+        payload["thinking"] = {"type": "disabled"}
+
+
+def _apply_seed(payload: dict[str, Any], args: argparse.Namespace) -> None:
+    seed = getattr(args, "seed", None)
+    if seed is not None and "seed" not in payload:
+        payload["seed"] = seed
+
+
+def _resolve_endpoint_models(args: argparse.Namespace) -> list[Optional[str]]:
+    count = len(args.base_urls)
+    models = getattr(args, "models", None)
+    if models is not None:
+        return list(models) * count if len(models) == 1 else list(models)
+    return [getattr(args, "model", None)] * count
+
+
+def _resolve_endpoint_api_keys(args: argparse.Namespace) -> list[str]:
+    count = len(args.base_urls)
+    api_keys = getattr(args, "api_keys", None)
+    if api_keys is not None:
+        return list(api_keys) * count if len(api_keys) == 1 else list(api_keys)
+    return [args.api_key] * count
+
+
+def _endpoint_payloads(
+    base_payload: Mapping[str, Any],
+    models: Sequence[Optional[str]],
+    override_payload: Optional[str] = None,
+    *,
+    preserve_echo: bool = False,
+) -> list[dict[str, Any]]:
+    payloads: list[dict[str, Any]] = []
+    for model in models:
+        prepared = prepare_payload(base_payload, model, override_payload)
+        if prepared.get("stream"):
+            raise ValueError(
+                "streaming responses are not supported; set stream to false"
+            )
+        if preserve_echo:
+            prepared["prompt"] = deepcopy(base_payload["prompt"])
+            if (
+                not isinstance(prepared.get("max_tokens"), int)
+                or prepared["max_tokens"] > 1
+            ):
+                prepared["max_tokens"] = 1
+            prepared["echo"] = True
+            if "logprobs" in base_payload:
+                prepared["logprobs"] = base_payload["logprobs"]
+        payloads.append(prepared)
+    return payloads
+
+
+def build_payload(
+    args: argparse.Namespace, *, prompt_override: Optional[str] = None
+) -> dict[str, Any]:
+    prompt_text = (
+        prompt_override
+        if prompt_override is not None
+        else read_prompt_arg(getattr(args, "prompt", None), PROMPT)
+    )
+    payload: dict[str, Any] = {
         **PAYLOAD,
         "messages": [{"role": "user", "content": prompt_text}],
         "max_tokens": args.max_tokens,
         "top_logprobs": args.top_logprobs,
     }
+    _apply_thinking_kwargs(payload, args)
+    _apply_seed(payload, args)
+    payload = prepare_payload(
+        payload,
+        getattr(args, "model", None),
+        getattr(args, "override_payload", None),
+    )
+    if payload.get("stream"):
+        raise ValueError("streaming responses are not supported; set stream to false")
+    return payload
+
+
+def build_raw_completion_payload(
+    prompt: str | Sequence[int],
+    args: argparse.Namespace,
+    *,
+    ignore_eos: bool = False,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "prompt": (
+            list(prompt)
+            if isinstance(prompt, Sequence) and not isinstance(prompt, str)
+            else prompt
+        ),
+        "temperature": 0.0,
+        "max_tokens": args.max_tokens,
+        "logprobs": args.top_logprobs,
+    }
+    if ignore_eos:
+        payload["ignore_eos"] = True
+    _apply_seed(payload, args)
     payload = prepare_payload(
         payload,
         getattr(args, "model", None),
@@ -931,6 +1244,7 @@ def build_teacher_forcing_gen_payload(
         "temperature": 0.0,
         "max_tokens": args.max_tokens,
     }
+    _apply_seed(payload, args)
     payload = prepare_payload(
         payload,
         getattr(args, "model", None),
@@ -942,27 +1256,236 @@ def build_teacher_forcing_gen_payload(
 
 
 def build_teacher_forcing_echo_payload(
-    forced_text: str,
+    forced_prompt: str | Sequence[int],
     top_logprobs: int,
     model: Optional[str] = None,
     override_payload: Optional[str] = None,
+    seed: Optional[int] = None,
 ) -> dict[str, Any]:
+    prompt_val: Any = (
+        list(forced_prompt)
+        if isinstance(forced_prompt, Sequence) and not isinstance(forced_prompt, str)
+        else forced_prompt
+    )
     payload: dict[str, Any] = {
-        "prompt": forced_text,
+        "prompt": prompt_val,
         "temperature": 0.0,
         "max_tokens": 1,
         "echo": True,
         "logprobs": top_logprobs,
     }
+    if seed is not None:
+        payload["seed"] = seed
     payload = prepare_payload(payload, model, override_payload)
     if payload.get("stream"):
         raise ValueError("streaming responses are not supported; set stream to false")
-    payload["prompt"] = forced_text
+    payload["prompt"] = prompt_val
     if not isinstance(payload.get("max_tokens"), int) or payload["max_tokens"] > 1:
         payload["max_tokens"] = 1
     payload["echo"] = True
     payload["logprobs"] = top_logprobs
     return payload
+
+
+def _extract_prompt_text_from_payload(item: Mapping[str, Any]) -> str:
+    if isinstance(item.get("prompt"), str):
+        return item["prompt"]
+    messages = item.get("messages")
+    if isinstance(messages, list):
+        parts: list[str] = []
+        for msg in messages:
+            if isinstance(msg, Mapping) and isinstance(msg.get("content"), str):
+                parts.append(msg["content"])
+        if parts:
+            return "\n".join(parts)
+    raise ValueError(
+        "payload item must contain a string 'prompt' or text 'messages' for --teacher-forcing"
+    )
+
+
+def _build_case_specs(args: argparse.Namespace) -> list[CaseSpec]:
+    teacher_forcing = bool(getattr(args, "teacher_forcing", False))
+    raw_prompt = bool(getattr(args, "raw_prompt", False))
+    num_prompts = getattr(args, "num_prompts", None)
+    seed = getattr(args, "seed", 0)
+    seed_val = 0 if seed is None else seed
+
+    # 1. Long-context synthetic token-ID prompt via /v1/completions
+    if (input_len := getattr(args, "input_len", None)) is not None:
+        input_ids = random.Random(seed_val).choices(
+            range(_RANDOM_TOKEN_UPPER_BOUND), k=input_len
+        )
+        if teacher_forcing:
+            echo_payload = build_teacher_forcing_echo_payload(
+                input_ids,
+                top_logprobs=args.top_logprobs,
+                model=getattr(args, "model", None),
+                override_payload=getattr(args, "override_payload", None),
+                seed=seed,
+            )
+            return [
+                CaseSpec(
+                    name=f"input_len_{input_len}",
+                    endpoint="/v1/completions",
+                    payload=echo_payload,
+                    mode="teacher-forcing",
+                    forced_text=None,
+                    prompt_text=None,
+                )
+            ]
+        return [
+            CaseSpec(
+                name=f"input_len_{input_len}",
+                endpoint="/v1/completions",
+                payload=build_raw_completion_payload(input_ids, args, ignore_eos=True),
+                mode="generate",
+            )
+        ]
+
+    # 2. Batch payloads from JSON/JSONL file or stdin
+    if (payload_path := getattr(args, "payload_path", None)) is not None:
+        raw_items = read_requests(payload_path)
+        if num_prompts is not None:
+            raw_items = raw_items[:num_prompts]
+        if not raw_items:
+            raise ValueError(f"no request payloads found in {payload_path!r}")
+        specs: list[CaseSpec] = []
+        for idx, raw_item in enumerate(raw_items):
+            if not isinstance(raw_item, Mapping):
+                raise ValueError(
+                    f"payload #{idx} in {payload_path!r} must be a JSON object"
+                )
+            item = deepcopy(dict(raw_item))
+            case_name = str(
+                item.pop("name", None) or item.pop("id", None) or f"case_{idx}"
+            )
+            if teacher_forcing:
+                if isinstance(item.get("prompt"), list):
+                    echo_payload = build_teacher_forcing_echo_payload(
+                        item["prompt"],
+                        top_logprobs=args.top_logprobs,
+                        model=getattr(args, "model", None),
+                        override_payload=getattr(args, "override_payload", None),
+                        seed=seed,
+                    )
+                    specs.append(
+                        CaseSpec(
+                            name=case_name,
+                            endpoint="/v1/completions",
+                            payload=echo_payload,
+                            mode="teacher-forcing",
+                        )
+                    )
+                else:
+                    prompt_text = _extract_prompt_text_from_payload(item)
+                    specs.append(
+                        CaseSpec(
+                            name=case_name,
+                            endpoint="/v1/completions",
+                            payload={},
+                            mode="teacher-forcing",
+                            prompt_text=prompt_text,
+                        )
+                    )
+                continue
+
+            is_completion = "prompt" in item and "messages" not in item
+            item.setdefault("temperature", 0.0)
+            item.setdefault("max_tokens", args.max_tokens)
+            _apply_seed(item, args)
+            if is_completion:
+                item.setdefault("logprobs", args.top_logprobs)
+                endpoint = "/v1/completions"
+            else:
+                item.setdefault("logprobs", True)
+                item.setdefault("top_logprobs", args.top_logprobs)
+                _apply_thinking_kwargs(item, args)
+                endpoint = "/v1/chat/completions"
+            prepared = prepare_payload(
+                item,
+                getattr(args, "model", None),
+                getattr(args, "override_payload", None),
+            )
+            if prepared.get("stream"):
+                raise ValueError(
+                    "streaming responses are not supported; set stream to false"
+                )
+            specs.append(
+                CaseSpec(
+                    name=case_name,
+                    endpoint=endpoint,
+                    payload=prepared,
+                    mode="generate",
+                )
+            )
+        return specs
+
+    # 3. Built-in multi-domain probe suite
+    if getattr(args, "probe_suite", False):
+        probes = (
+            BUILTIN_PROBES[:num_prompts] if num_prompts is not None else BUILTIN_PROBES
+        )
+        specs = []
+        for probe_name, probe_text in probes:
+            if teacher_forcing:
+                specs.append(
+                    CaseSpec(
+                        name=probe_name,
+                        endpoint="/v1/completions",
+                        payload={},
+                        mode="teacher-forcing",
+                        prompt_text=probe_text,
+                    )
+                )
+            elif raw_prompt:
+                specs.append(
+                    CaseSpec(
+                        name=probe_name,
+                        endpoint="/v1/completions",
+                        payload=build_raw_completion_payload(probe_text, args),
+                        mode="generate",
+                    )
+                )
+            else:
+                specs.append(
+                    CaseSpec(
+                        name=probe_name,
+                        endpoint="/v1/chat/completions",
+                        payload=build_payload(args, prompt_override=probe_text),
+                        mode="generate",
+                    )
+                )
+        return specs
+
+    # 4. Single prompt (default or --prompt)
+    prompt_text = read_prompt_arg(getattr(args, "prompt", None), PROMPT)
+    if teacher_forcing:
+        return [
+            CaseSpec(
+                name="default",
+                endpoint="/v1/completions",
+                payload={},
+                mode="teacher-forcing",
+                prompt_text=prompt_text,
+            )
+        ]
+    if raw_prompt:
+        return [
+            CaseSpec(
+                name="default",
+                endpoint="/v1/completions",
+                payload=build_raw_completion_payload(prompt_text, args),
+                mode="generate",
+            )
+        ]
+    return [
+        CaseSpec(
+            name="default",
+            endpoint="/v1/chat/completions",
+            payload=build_payload(args, prompt_override=prompt_text),
+            mode="generate",
+        )
+    ]
 
 
 def _extract_chat_logprobs(
@@ -1004,6 +1527,7 @@ def _extract_legacy_completion_logprobs(
     logprobs: Mapping[str, Any],
     *,
     forced_text: Optional[str] = None,
+    trim_echo_generated: bool = False,
     usage: Optional[Mapping[str, Any]] = None,
 ) -> tuple[TokenLogProb, ...]:
     raw_tokens = logprobs.get("tokens")
@@ -1021,7 +1545,7 @@ def _extract_legacy_completion_logprobs(
     # Trim trailing generated token(s) when echo=true was sent with max_tokens=1
     # solely to satisfy servers requiring max_tokens>=1.
     trim_end = 0
-    if forced_text is not None:
+    if forced_text is not None or trim_echo_generated:
         prompt_toks = (
             usage.get("prompt_tokens")
             if isinstance(usage, Mapping)
@@ -1046,7 +1570,8 @@ def _extract_legacy_completion_logprobs(
         ):
             trim_end = comp_toks
         elif (
-            isinstance(text_offsets, list)
+            forced_text is not None
+            and isinstance(text_offsets, list)
             and len(text_offsets) == len(raw_tokens)
             and all(
                 isinstance(o, int) and not isinstance(o, bool) for o in text_offsets
@@ -1058,10 +1583,12 @@ def _extract_legacy_completion_logprobs(
                 len(text_offsets) - 1 - trim_end
             ] >= len(forced_text):
                 trim_end += 1
-        elif isinstance(returned_text, str):
+        elif forced_text is not None and isinstance(returned_text, str):
             if len(returned_text) > len(forced_text):
                 trim_end = 1
         elif comp_toks == 1:
+            trim_end = 1
+        elif forced_text is None and trim_echo_generated and len(raw_tokens) > 1:
             trim_end = 1
 
     end_index = (
@@ -1118,6 +1645,7 @@ def extract_logprobs(
     mode: str = "generate",
     endpoint: str = "/v1/chat/completions",
     forced_text: Optional[str] = None,
+    case_name: Optional[str] = None,
 ) -> LogProbResult:
     """Validate and normalize an OpenAI chat-completion or completion response."""
     choices = response.get("choices")
@@ -1125,6 +1653,8 @@ def extract_logprobs(
         raise ValueError(f"{base_url} response has no choices[0]")
 
     choice = choices[0]
+    raw_finish_reason = choice.get("finish_reason")
+    finish_reason = str(raw_finish_reason) if raw_finish_reason is not None else None
     logprobs = choice.get("logprobs")
     if not isinstance(logprobs, dict):
         raise ValueError(
@@ -1141,6 +1671,7 @@ def extract_logprobs(
             choice,
             logprobs,
             forced_text=forced_text,
+            trim_echo_generated=mode == "teacher-forcing",
             usage=usage if isinstance(usage, Mapping) else None,
         )
     else:
@@ -1154,23 +1685,19 @@ def extract_logprobs(
         mode=mode,
         endpoint=endpoint,
         forced_text=forced_text,
+        finish_reason=finish_reason,
+        case_name=case_name,
     )
 
 
-def save_reference(
-    path: str | Path,
-    result: LogProbResult,
-    payload: Mapping[str, Any],
-) -> Path:
-    """Persist a reference LogProbResult and its request payload as a golden file."""
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    doc = {
-        "version": _REF_SCHEMA_VERSION,
-        "base_url": result.base_url,
+def _serialize_ref_entry(
+    result: LogProbResult, payload: Mapping[str, Any]
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
         "mode": result.mode,
         "endpoint": result.endpoint,
         "forced_text": result.forced_text,
+        "finish_reason": result.finish_reason,
         "payload": dict(payload),
         "tokens": [
             {
@@ -1197,12 +1724,85 @@ def save_reference(
             for tok in result.tokens
         ],
     }
+    if result.case_name is not None:
+        entry["name"] = result.case_name
+    return entry
+
+
+def save_reference(
+    path: str | Path,
+    result: LogProbResult,
+    payload: Mapping[str, Any],
+) -> Path:
+    """Persist a single reference LogProbResult and its request payload as a golden file."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    doc = {
+        "version": _REF_SCHEMA_VERSION,
+        "base_url": result.base_url,
+        **_serialize_ref_entry(result, payload),
+    }
     _write_metrics_file(out_path, doc)
     return out_path
 
 
-def load_reference(path: str | Path) -> tuple[LogProbResult, dict[str, Any]]:
-    """Load an offline golden reference saved by ``save_reference``."""
+def save_reference_suite(
+    path: str | Path,
+    entries: Sequence[tuple[LogProbResult, Mapping[str, Any]]],
+) -> Path:
+    """Persist one (v1) or multiple (v2) reference cases into a golden file."""
+    if not entries:
+        raise ValueError("cannot save empty reference suite")
+    if len(entries) == 1:
+        return save_reference(path, entries[0][0], entries[0][1])
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    doc = {
+        "version": _REF_SUITE_SCHEMA_VERSION,
+        "base_url": entries[0][0].base_url,
+        "mode": entries[0][0].mode,
+        "cases": [_serialize_ref_entry(result, payload) for result, payload in entries],
+    }
+    _write_metrics_file(out_path, doc)
+    return out_path
+
+
+def _parse_ref_entry(
+    ref_path: Path, entry: Mapping[str, Any], default_name: Optional[str] = None
+) -> tuple[LogProbResult, dict[str, Any]]:
+    if not isinstance(entry.get("tokens"), list):
+        raise ValueError(
+            f"{ref_path}: invalid golden reference file (missing 'tokens')"
+        )
+    if not isinstance(entry.get("payload"), Mapping):
+        raise ValueError(
+            f"{ref_path}: invalid golden reference file (missing 'payload')"
+        )
+    tokens = _extract_chat_logprobs(str(ref_path), entry["tokens"])
+    result = LogProbResult(
+        base_url=f"file:{ref_path}",
+        tokens=tokens,
+        mode=str(entry.get("mode") or "generate"),
+        endpoint=str(entry.get("endpoint") or "/v1/chat/completions"),
+        forced_text=(
+            str(entry["forced_text"]) if entry.get("forced_text") is not None else None
+        ),
+        finish_reason=(
+            str(entry["finish_reason"])
+            if entry.get("finish_reason") is not None
+            else None
+        ),
+        case_name=(
+            str(entry["name"]) if entry.get("name") is not None else default_name
+        ),
+    )
+    return result, deepcopy(dict(entry["payload"]))
+
+
+def load_reference_suite(
+    path: str | Path,
+) -> list[tuple[LogProbResult, dict[str, Any]]]:
+    """Load a v1 (single-case) or v2 (multi-case) offline golden reference file."""
     ref_path = Path(path)
     raw_text = ref_path.read_text(encoding="utf-8")
     if ref_path.suffix.lower() in {".yaml", ".yml"}:
@@ -1212,26 +1812,32 @@ def load_reference(path: str | Path) -> tuple[LogProbResult, dict[str, Any]]:
     else:
         doc = json.loads(raw_text)
 
-    if not isinstance(doc, Mapping) or not isinstance(doc.get("tokens"), list):
-        raise ValueError(
-            f"{ref_path}: invalid golden reference file (missing 'tokens')"
-        )
-    if not isinstance(doc.get("payload"), Mapping):
-        raise ValueError(
-            f"{ref_path}: invalid golden reference file (missing 'payload')"
-        )
+    if not isinstance(doc, Mapping):
+        raise ValueError(f"{ref_path}: invalid golden reference file")
+    if isinstance(doc.get("cases"), list):
+        if not doc["cases"]:
+            raise ValueError(
+                f"{ref_path}: invalid golden reference file ('cases' is empty)"
+            )
+        loaded: list[tuple[LogProbResult, dict[str, Any]]] = []
+        for idx, entry in enumerate(doc["cases"]):
+            if not isinstance(entry, Mapping):
+                raise ValueError(
+                    f"{ref_path}: invalid golden case #{idx} (expected mapping)"
+                )
+            loaded.append(_parse_ref_entry(ref_path, entry, default_name=f"case_{idx}"))
+        return loaded
+    return [_parse_ref_entry(ref_path, doc)]
 
-    tokens = _extract_chat_logprobs(str(ref_path), doc["tokens"])
-    result = LogProbResult(
-        base_url=f"file:{ref_path}",
-        tokens=tokens,
-        mode=str(doc.get("mode") or "generate"),
-        endpoint=str(doc.get("endpoint") or "/v1/chat/completions"),
-        forced_text=(
-            str(doc["forced_text"]) if doc.get("forced_text") is not None else None
-        ),
-    )
-    return result, deepcopy(dict(doc["payload"]))
+
+def load_reference(path: str | Path) -> tuple[LogProbResult, dict[str, Any]]:
+    """Load an offline golden reference saved by ``save_reference``."""
+    entries = load_reference_suite(path)
+    if len(entries) != 1:
+        raise ValueError(
+            f"{path}: contains {len(entries)} cases; use load_reference_suite()"
+        )
+    return entries[0]
 
 
 def compare_results(
@@ -1320,8 +1926,15 @@ def print_endpoint_summary(
             else status_badge(comparisons[index - 1].passed, use_color)
         )
         top_k = max((len(token.top_logprobs) for token in result.tokens), default=0)
+        fr_note = (
+            f", finish_reason={result.finish_reason}"
+            if result.finish_reason is not None
+            else ""
+        )
         print(f"  {status}  #{index + 1} {result.base_url}")
-        print(f"       mode={result.mode}, tokens={len(result.tokens)}, top-k={top_k}")
+        print(
+            f"       mode={result.mode}, tokens={len(result.tokens)}, top-k={top_k}{fr_note}"
+        )
 
 
 def print_single_result(result: LogProbResult, *, use_color: bool = False) -> None:
@@ -1458,6 +2071,13 @@ def print_comparison(
             "Finite values",
             False,
             f"{comparison.non_finite_count} non-finite (NaN/Inf) logprob(s) detected",
+            use_color,
+        )
+    if comparison.has_failed_finish_reason:
+        _print_check(
+            "Finish reason",
+            False,
+            f"abnormal finish_reason detected (ref={comparison.reference.finish_reason!r}, tgt={comparison.target.finish_reason!r})",
             use_color,
         )
     if comparison.compare_top_logprobs:
@@ -1685,9 +2305,17 @@ def serialize_comparison(
     matched_tokens = sum(d.token_match for d in comparison.token_diffs)
     total_pos = len(comparison.token_diffs)
     return {
+        **(
+            {"case_name": comparison.reference.case_name}
+            if comparison.reference.case_name is not None
+            else {}
+        ),
         "mode": comparison.reference.mode,
         "reference_url": comparison.reference.base_url,
         "target_url": comparison.target.base_url,
+        "ref_finish_reason": comparison.reference.finish_reason,
+        "tgt_finish_reason": comparison.target.finish_reason,
+        "has_failed_finish_reason": comparison.has_failed_finish_reason,
         "rtol": rtol,
         "atol": atol,
         "prob_atol": comparison.prob_atol,
@@ -1721,6 +2349,61 @@ def serialize_comparison(
         "rank_match_rate": _round_opt(comparison.rank_match_rate, 4),
         "top_k_passed": comparison.top_k_passed,
         "positions": positions,
+    }
+
+
+def serialize_suite_comparison(
+    case_comparisons: Sequence[tuple[str, ComparisonResult]],
+    *,
+    rtol: float,
+    atol: float,
+) -> dict[str, Any]:
+    cases_serialized = [
+        {"case_name": name, **serialize_comparison(comp, rtol=rtol, atol=atol)}
+        for name, comp in case_comparisons
+    ]
+    comps = [comp for _, comp in case_comparisons]
+    passed_cases = sum(1 for c in comps if c.passed)
+    total_cases = len(comps)
+    total_pos = sum(len(c.token_diffs) for c in comps)
+    matched_pos = sum(sum(d.token_match for d in c.token_diffs) for c in comps)
+    first_ref = comps[0].reference
+    first_tgt = comps[0].target
+    return {
+        "mode": first_ref.mode,
+        "reference_url": first_ref.base_url,
+        "target_url": first_tgt.base_url,
+        "rtol": rtol,
+        "atol": atol,
+        "prob_atol": comps[0].prob_atol,
+        "kl_tol": comps[0].kl_tol,
+        "strict_rank": comps[0].strict_rank,
+        "passed": passed_cases == total_cases,
+        "passed_cases": passed_cases,
+        "total_cases": total_cases,
+        "case_pass_rate": passed_cases / total_cases if total_cases else 1.0,
+        "matched_positions": matched_pos,
+        "total_positions": total_pos,
+        "token_match_rate": matched_pos / total_pos if total_pos else 1.0,
+        "non_finite_count": sum(c.non_finite_count for c in comps),
+        "max_abs_diff": _round_opt(
+            _safe_max(
+                [c.max_selected_diff for c in comps if c.max_selected_diff is not None]
+            )
+        ),
+        "max_prob_diff": _round_opt(
+            _safe_max([c.max_prob_diff for c in comps if c.max_prob_diff is not None])
+        ),
+        "max_kl_div": _round_opt(
+            _safe_max([c.max_kl_div for c in comps if c.max_kl_div is not None])
+        ),
+        "mean_kl_div": _round_opt(
+            _safe_mean([c.mean_kl_div for c in comps if c.mean_kl_div is not None])
+        ),
+        "max_js_div": _round_opt(
+            _safe_max([c.max_js_div for c in comps if c.max_js_div is not None])
+        ),
+        "cases": cases_serialized,
     }
 
 
@@ -1758,140 +2441,402 @@ def _extract_completion_text(base_url: str, response: Mapping[str, Any]) -> str:
     raise ValueError(f"{base_url} response contained no generated text")
 
 
-async def _fetch_live_results(
+def _payload_has_top_logprobs(
+    payload: Mapping[str, Any], ref_result: Optional[LogProbResult] = None
+) -> bool:
+    if payload.get("top_logprobs"):
+        return True
+    lp_val = payload.get("logprobs")
+    if isinstance(lp_val, int) and not isinstance(lp_val, bool) and lp_val > 0:
+        return True
+    return bool(
+        ref_result is not None and any(t.top_logprobs for t in ref_result.tokens)
+    )
+
+
+def _make_batch_filler_payloads(
+    base_payload: Mapping[str, Any],
+    endpoint: str,
+    count: int,
+    seed: int,
+) -> list[dict[str, Any]]:
+    """Build diverse concurrent sibling payloads to force mixed-shape continuous batching."""
+    rng = random.Random(seed + 1337)
+    fillers: list[dict[str, Any]] = []
+    for idx in range(count):
+        filler = deepcopy(dict(base_payload))
+        if endpoint == "/v1/completions":
+            if isinstance(filler.get("prompt"), list):
+                filler_len = max(8, min(len(filler["prompt"]), 32 + idx * 17))
+                filler["prompt"] = rng.choices(
+                    range(_RANDOM_TOKEN_UPPER_BOUND), k=filler_len
+                )
+            else:
+                filler["prompt"] = f"[batch-filler-{idx}] " + " ".join(
+                    f"w{rng.randrange(1000)}" for _ in range(12 + idx * 8)
+                )
+        else:
+            filler["messages"] = [
+                {
+                    "role": "user",
+                    "content": (
+                        f"Concurrent batch probe #{idx}: summarize numbers "
+                        + ", ".join(
+                            str(rng.randrange(10_000)) for _ in range(10 + idx * 6)
+                        )
+                    ),
+                }
+            ]
+        fillers.append(filler)
+    return fillers
+
+
+async def _resolve_case_payload(
+    spec: CaseSpec,
     args: argparse.Namespace,
-) -> tuple[list[LogProbResult], dict[str, Any], bool]:
-    ref_file = getattr(args, "ref_file", None)
-    teacher_forcing = bool(getattr(args, "teacher_forcing", False))
+    ref_url: str,
+    ref_model: Optional[str],
+    ref_api_key: str,
+) -> tuple[dict[str, Any], Optional[str]]:
+    """Resolve canonical payload (without auto-discovered model) and forced_text."""
+    if spec.mode != "teacher-forcing" or spec.prompt_text is None:
+        return deepcopy(spec.payload), spec.forced_text
+
     completion_override = getattr(args, "completion", None)
+    if completion_override is not None:
+        forced_text = spec.prompt_text + completion_override
+    else:
+        gen_payload = build_teacher_forcing_gen_payload(spec.prompt_text, args)
+        gen_ep_payload = prepare_payload(
+            gen_payload, ref_model, getattr(args, "override_payload", None)
+        )
+        gen_responses = await fetch_completions(
+            [ref_url],
+            [gen_ep_payload],
+            [ref_api_key],
+            endpoint="/v1/completions",
+            auto_discover_model=True,
+        )
+        ref_completion = _extract_completion_text(ref_url, gen_responses[0])
+        forced_text = spec.prompt_text + ref_completion
+
+    echo_payload = build_teacher_forcing_echo_payload(
+        forced_text,
+        top_logprobs=args.top_logprobs,
+        model=getattr(args, "model", None),
+        override_payload=getattr(args, "override_payload", None),
+        seed=getattr(args, "seed", None),
+    )
+    return echo_payload, forced_text
+
+
+async def _execute_cases(args: argparse.Namespace) -> list[CaseExecution]:
+    ref_file = getattr(args, "ref_file", None)
+    models = _resolve_endpoint_models(args)
+    api_keys = _resolve_endpoint_api_keys(args)
+    override_payload = getattr(args, "override_payload", None)
 
     if ref_file:
-        ref_result, saved_payload = load_reference(ref_file)
-        effective_mode = ref_result.mode
-        endpoint = ref_result.endpoint
-        forced_text = ref_result.forced_text
-        replay_payload = prepare_payload(
-            saved_payload,
-            getattr(args, "model", None),
-            getattr(args, "override_payload", None),
-        )
-        if replay_payload.get("stream"):
-            raise ValueError(
-                "streaming responses are not supported; set stream to false"
+        ref_entries = load_reference_suite(ref_file)
+        executions: list[CaseExecution] = []
+        for idx, (ref_result, saved_payload) in enumerate(ref_entries):
+            per_ep_payloads = _endpoint_payloads(
+                saved_payload,
+                models,
+                override_payload,
+                preserve_echo=ref_result.mode == "teacher-forcing",
             )
-        responses = await fetch_completions(
-            args.base_urls, replay_payload, args.api_key, endpoint=endpoint
+            responses = await fetch_completions(
+                args.base_urls,
+                per_ep_payloads,
+                api_keys,
+                endpoint=ref_result.endpoint,
+                auto_discover_model=True,
+            )
+            case_name = ref_result.case_name or f"case_{idx}"
+            target_results = [
+                extract_logprobs(
+                    base_url,
+                    response,
+                    mode=ref_result.mode,
+                    endpoint=ref_result.endpoint,
+                    forced_text=ref_result.forced_text,
+                    case_name=case_name,
+                )
+                for base_url, response in zip(args.base_urls, responses)
+            ]
+            executions.append(
+                CaseExecution(
+                    name=case_name,
+                    results=(ref_result, *target_results),
+                    payload=saved_payload,
+                    compare_top_logprobs=_payload_has_top_logprobs(
+                        per_ep_payloads[0], ref_result
+                    ),
+                )
+            )
+        return executions
+
+    specs = _build_case_specs(args)
+    check_cache = bool(getattr(args, "check_cache_consistency", False))
+    check_batch = bool(getattr(args, "check_batch_invariance", False))
+    executions = []
+
+    for spec in specs:
+        canonical_payload, forced_text = await _resolve_case_payload(
+            spec, args, args.base_urls[0], models[0], api_keys[0]
         )
-        target_results = [
-            extract_logprobs(
-                base_url,
-                response,
-                mode=effective_mode,
-                endpoint=endpoint,
+
+        if check_cache:
+            base_url = args.base_urls[0]
+            ep_payload = _endpoint_payloads(
+                canonical_payload,
+                [models[0]],
+                override_payload,
+                preserve_echo=spec.mode == "teacher-forcing",
+            )[0]
+            note: Optional[str] = None
+            if not getattr(args, "no_flush_cache", False):
+                flushed, detail = await try_flush_cache(base_url, api_keys[0])
+                note = (
+                    f"cache flushed via {detail}"
+                    if flushed
+                    else f"cache flush skipped ({detail})"
+                )
+            else:
+                note = "cache flush disabled (--no-flush-cache)"
+
+            cold_resp = (
+                await fetch_completions(
+                    [base_url],
+                    [ep_payload],
+                    [api_keys[0]],
+                    endpoint=spec.endpoint,
+                    auto_discover_model=True,
+                )
+            )[0]
+            warm_resp = (
+                await fetch_completions(
+                    [base_url],
+                    [ep_payload],
+                    [api_keys[0]],
+                    endpoint=spec.endpoint,
+                    auto_discover_model=True,
+                )
+            )[0]
+            cold_res = extract_logprobs(
+                f"{base_url} [cold]",
+                cold_resp,
+                mode=spec.mode,
+                endpoint=spec.endpoint,
                 forced_text=forced_text,
+                case_name=spec.name,
             )
-            for base_url, response in zip(args.base_urls, responses)
-        ]
-        compare_top = bool(
-            replay_payload.get("top_logprobs")
-            or (
-                isinstance(replay_payload.get("logprobs"), int)
-                and not isinstance(replay_payload.get("logprobs"), bool)
-                and replay_payload["logprobs"] > 0
+            warm_res = extract_logprobs(
+                f"{base_url} [cached]",
+                warm_resp,
+                mode=spec.mode,
+                endpoint=spec.endpoint,
+                forced_text=forced_text,
+                case_name=spec.name,
             )
-            or any(t.top_logprobs for t in ref_result.tokens)
-        )
-        return [ref_result, *target_results], replay_payload, compare_top
+            executions.append(
+                CaseExecution(
+                    name=spec.name,
+                    results=(cold_res, warm_res),
+                    payload=canonical_payload,
+                    compare_top_logprobs=_payload_has_top_logprobs(ep_payload),
+                    note=note,
+                )
+            )
+            continue
 
-    if teacher_forcing:
-        prompt_text = read_prompt_arg(getattr(args, "prompt", None), PROMPT)
-        if completion_override is not None:
-            forced_text = prompt_text + completion_override
-        else:
-            gen_payload = build_teacher_forcing_gen_payload(prompt_text, args)
-            gen_responses = await fetch_completions(
-                [args.base_urls[0]],
-                gen_payload,
-                args.api_key,
-                endpoint="/v1/completions",
+        if check_batch:
+            base_url = args.base_urls[0]
+            batch_size = int(getattr(args, "batch_size", 4))
+            ep_payload = _endpoint_payloads(
+                canonical_payload,
+                [models[0]],
+                override_payload,
+                preserve_echo=spec.mode == "teacher-forcing",
+            )[0]
+            bs1_resp = (
+                await fetch_completions(
+                    [base_url],
+                    [ep_payload],
+                    [api_keys[0]],
+                    endpoint=spec.endpoint,
+                    auto_discover_model=True,
+                )
+            )[0]
+            seed_val = getattr(args, "seed", 0)
+            fillers = _make_batch_filler_payloads(
+                ep_payload,
+                spec.endpoint,
+                batch_size - 1,
+                0 if seed_val is None else seed_val,
             )
-            ref_completion = _extract_completion_text(
-                args.base_urls[0], gen_responses[0]
+            batch_resps = await fetch_completions(
+                [base_url] * batch_size,
+                [ep_payload, *fillers],
+                [api_keys[0]] * batch_size,
+                endpoint=spec.endpoint,
+                auto_discover_model=True,
             )
-            forced_text = prompt_text + ref_completion
+            bs1_res = extract_logprobs(
+                f"{base_url} [bs=1]",
+                bs1_resp,
+                mode=spec.mode,
+                endpoint=spec.endpoint,
+                forced_text=forced_text,
+                case_name=spec.name,
+            )
+            bsn_res = extract_logprobs(
+                f"{base_url} [bs={batch_size}]",
+                batch_resps[0],
+                mode=spec.mode,
+                endpoint=spec.endpoint,
+                forced_text=forced_text,
+                case_name=spec.name,
+            )
+            executions.append(
+                CaseExecution(
+                    name=spec.name,
+                    results=(bs1_res, bsn_res),
+                    payload=canonical_payload,
+                    compare_top_logprobs=_payload_has_top_logprobs(ep_payload),
+                    note=f"batch_size={batch_size} (1 target + {batch_size - 1} concurrent siblings)",
+                )
+            )
+            continue
 
-        echo_payload = build_teacher_forcing_echo_payload(
-            forced_text,
-            top_logprobs=args.top_logprobs,
-            model=getattr(args, "model", None),
-            override_payload=getattr(args, "override_payload", None),
+        per_ep_payloads = _endpoint_payloads(
+            canonical_payload,
+            models,
+            override_payload,
+            preserve_echo=spec.mode == "teacher-forcing",
         )
         responses = await fetch_completions(
             args.base_urls,
-            echo_payload,
-            args.api_key,
-            endpoint="/v1/completions",
+            per_ep_payloads,
+            api_keys,
+            endpoint=spec.endpoint,
+            auto_discover_model=True,
         )
-        results = [
+        results = tuple(
             extract_logprobs(
                 base_url,
                 response,
-                mode="teacher-forcing",
-                endpoint="/v1/completions",
+                mode=spec.mode,
+                endpoint=spec.endpoint,
                 forced_text=forced_text,
+                case_name=spec.name,
             )
             for base_url, response in zip(args.base_urls, responses)
-        ]
-        compare_top = bool(echo_payload.get("logprobs", 0))
-        return results, echo_payload, compare_top
+        )
+        executions.append(
+            CaseExecution(
+                name=spec.name,
+                results=results,
+                payload=canonical_payload,
+                compare_top_logprobs=_payload_has_top_logprobs(per_ep_payloads[0]),
+            )
+        )
 
-    payload = build_payload(args)
-    responses = await fetch_chat_completions(args.base_urls, payload, args.api_key)
-    results = [
-        extract_logprobs(base_url, response)
-        for base_url, response in zip(args.base_urls, responses)
+    return executions
+
+
+def print_suite_comparison(
+    case_comparisons: Sequence[tuple[str, ComparisonResult]],
+    index: int,
+    *,
+    use_color: bool = False,
+    only_diff: bool = False,
+    show_all: bool = False,
+) -> None:
+    target_url = case_comparisons[0][1].target.base_url
+    passed_cases = sum(1 for _, c in case_comparisons if c.passed)
+    total_cases = len(case_comparisons)
+    print_section(f"Suite Comparison #{index}: reference → {target_url}", use_color)
+    _print_check(
+        "Cases passed",
+        passed_cases == total_cases,
+        f"{passed_cases}/{total_cases} prompt cases passed",
+        use_color,
+    )
+    headers = [
+        "Case",
+        "Pos",
+        "Match",
+        "First Div",
+        "Max |Δlp|",
+        "Max |Δp|",
+        "Max KL",
+        "Status",
     ]
-    compare_top = bool(payload.get("logprobs") and payload.get("top_logprobs", 0))
-    return results, payload, compare_top
+    rows: list[list[str]] = []
+    for name, comp in case_comparisons:
+        matched = sum(d.token_match for d in comp.token_diffs)
+        total = len(comp.token_diffs)
+        div_str = (
+            str(comp.first_divergence_pos)
+            if comp.first_divergence_pos is not None
+            else "—"
+        )
+        rows.append(
+            [
+                name,
+                str(total),
+                f"{matched}/{total}",
+                div_str,
+                _sci(comp.max_selected_diff),
+                _sci(comp.max_prob_diff),
+                _sci(comp.max_kl_div),
+                "PASS" if comp.passed else "FAIL",
+            ]
+        )
+    print(_format_aligned_table(headers, rows, right_align_cols=(1, 3, 4, 5, 6)))
+
+    detail_cases = [
+        (name, comp) for name, comp in case_comparisons if show_all or not comp.passed
+    ]
+    for sub_idx, (name, comp) in enumerate(detail_cases, start=1):
+        print(f"\n  >>> Case: {name}")
+        print_comparison(
+            comp,
+            sub_idx,
+            use_color=use_color,
+            only_diff=only_diff,
+            show_all=show_all,
+        )
+
+
+def _payload_top_k_value(payload: Mapping[str, Any]) -> int:
+    if payload.get("top_logprobs") is not None:
+        return int(payload["top_logprobs"])
+    lp = payload.get("logprobs")
+    if isinstance(lp, int) and not isinstance(lp, bool):
+        return lp
+    return 0
 
 
 async def run(args: argparse.Namespace, *, use_color: Optional[bool] = None) -> bool:
     if use_color is None:
         use_color = should_use_color(getattr(args, "no_color", False))
 
-    results, payload, compare_top_logprobs = await _fetch_live_results(args)
+    executions = await _execute_cases(args)
     prob_atol = getattr(args, "prob_atol", None)
     kl_tol = getattr(args, "kl_tol", None)
     strict_rank = bool(getattr(args, "strict_rank", False))
 
     if save_ref_path := getattr(args, "save_ref", None):
-        saved_path = save_reference(save_ref_path, results[0], payload)
+        saved_path = save_reference_suite(
+            save_ref_path, [(e.results[0], e.payload) for e in executions]
+        )
         logger.info("Saved golden reference to %s", saved_path)
 
-    comparisons = [
-        compare_results(
-            results[0],
-            result,
-            args.rtol,
-            args.atol,
-            compare_top_logprobs,
-            prob_atol=prob_atol,
-            kl_tol=kl_tol,
-            strict_rank=strict_rank,
-        )
-        for result in results[1:]
-    ]
-
-    top_k_val = (
-        payload.get("top_logprobs")
-        if payload.get("top_logprobs") is not None
-        else (
-            payload.get("logprobs")
-            if isinstance(payload.get("logprobs"), int)
-            and not isinstance(payload.get("logprobs"), bool)
-            else 0
-        )
-    )
+    first_exec = executions[0]
+    top_k_val = _payload_top_k_value(first_exec.payload)
     gate_desc = (
         f"prob_atol={prob_atol:g}"
         if prob_atol is not None
@@ -1900,79 +2845,219 @@ async def run(args: argparse.Namespace, *, use_color: Optional[bool] = None) -> 
     if kl_tol is not None:
         gate_desc += f"  │  kl_tol={kl_tol:g}"
 
+    case_desc = f"  │  cases={len(executions)}" if len(executions) > 1 else ""
     print(style("\nLOGPROB INSPECTION", "36;1", use_color))
     print(
-        f"Reference: {results[0].base_url}  │  mode={results[0].mode}  │  "
+        f"Reference: {first_exec.results[0].base_url}  │  mode={first_exec.results[0].mode}{case_desc}  │  "
         f"{gate_desc}  │  Top-K={top_k_val} ({'strict-rank' if strict_rank else 'token-aligned'})"
     )
+    if first_exec.note:
+        print(f"Self-check: {first_exec.note}")
     if save_ref_path := getattr(args, "save_ref", None):
         print(f"Saved golden reference: {save_ref_path}")
 
-    print_endpoint_summary(results, comparisons, use_color=use_color)
-    if len(results) == 1:
-        print_single_result(results[0], use_color=use_color)
+    only_diff = bool(getattr(args, "only_diff", False))
+    show_all = bool(getattr(args, "show_all", False))
+    endpoint_models = _resolve_endpoint_models(args)
+
+    # Single-case path (100% legacy terminal layout & serialized JSON/YAML schema)
+    if len(executions) == 1:
+        results = first_exec.results
+        comparisons = [
+            compare_results(
+                results[0],
+                result,
+                args.rtol,
+                args.atol,
+                first_exec.compare_top_logprobs,
+                prob_atol=prob_atol,
+                kl_tol=kl_tol,
+                strict_rank=strict_rank,
+            )
+            for result in results[1:]
+        ]
+        print_endpoint_summary(results, comparisons, use_color=use_color)
+        if len(results) == 1:
+            print_single_result(results[0], use_color=use_color)
+            if getattr(args, "metric_path", None):
+                _write_metrics_file(
+                    args.metric_path,
+                    {
+                        "base_url": results[0].base_url,
+                        "mode": results[0].mode,
+                        "finish_reason": results[0].finish_reason,
+                        "tokens": [
+                            {
+                                "position": pos,
+                                "token": tok.token,
+                                "logprob": _round_opt(tok.logprob),
+                                "top_logprobs": [
+                                    {
+                                        "rank": r,
+                                        "token": c.token,
+                                        "logprob": _round_opt(c.logprob),
+                                    }
+                                    for r, c in enumerate(tok.top_logprobs, start=1)
+                                ],
+                            }
+                            for pos, tok in enumerate(results[0].tokens)
+                        ],
+                    },
+                )
+            return True
+
+        for index, comparison in enumerate(comparisons, start=1):
+            print_comparison(
+                comparison,
+                index,
+                use_color=use_color,
+                only_diff=only_diff,
+                show_all=show_all,
+            )
+
+        passed = all(comparison.passed for comparison in comparisons)
+        print_section("Final result", use_color)
+        message = (
+            "All endpoints match the reference."
+            if passed
+            else "Differences detected; see failed checks above."
+        )
+        print(f"{status_badge(passed, use_color)}  {message}")
+
+        serialized = [
+            serialize_comparison(c, rtol=args.rtol, atol=args.atol) for c in comparisons
+        ]
+        if getattr(args, "metric_path", None) and serialized:
+            _write_metrics_file(args.metric_path, serialized)
+        if getattr(args, "report_to", None) and serialized:
+            from ai_infra_bench.monitor.telemetry import report_to_platform
+
+            for idx, item in enumerate(serialized):
+                model_idx = idx if getattr(args, "ref_file", None) else idx + 1
+                reported_model = (
+                    endpoint_models[model_idx]
+                    if model_idx < len(endpoint_models)
+                    else getattr(args, "model", None)
+                )
+                report_to_platform(
+                    args.report_to,
+                    {
+                        "kind": "logits",
+                        "base_url": item["target_url"],
+                        "ref_base_url": item["reference_url"],
+                        "model": reported_model,
+                        "result": item,
+                    },
+                )
+        return passed
+
+    # Multi-case path (--probe-suite, batch --payload-path, or v2 --ref-file)
+    num_endpoints = len(first_exec.results)
+    if num_endpoints == 1:
+        print_section("Single-endpoint suite summary", use_color)
+        rows = [
+            [
+                ex.name,
+                ex.results[0].mode,
+                str(len(ex.results[0].tokens)),
+                ex.results[0].finish_reason or "—",
+            ]
+            for ex in executions
+        ]
+        print(
+            _format_aligned_table(
+                ["Case", "Mode", "Tokens", "Finish"],
+                rows,
+                right_align_cols=(2,),
+            )
+        )
         if getattr(args, "metric_path", None):
             _write_metrics_file(
                 args.metric_path,
                 {
-                    "base_url": results[0].base_url,
-                    "mode": results[0].mode,
-                    "tokens": [
+                    "base_url": first_exec.results[0].base_url,
+                    "mode": first_exec.results[0].mode,
+                    "cases": [
                         {
-                            "position": pos,
-                            "token": tok.token,
-                            "logprob": _round_opt(tok.logprob),
-                            "top_logprobs": [
+                            "case_name": ex.name,
+                            "finish_reason": ex.results[0].finish_reason,
+                            "tokens": [
                                 {
-                                    "rank": r,
-                                    "token": c.token,
-                                    "logprob": _round_opt(c.logprob),
+                                    "position": pos,
+                                    "token": tok.token,
+                                    "logprob": _round_opt(tok.logprob),
                                 }
-                                for r, c in enumerate(tok.top_logprobs, start=1)
+                                for pos, tok in enumerate(ex.results[0].tokens)
                             ],
                         }
-                        for pos, tok in enumerate(results[0].tokens)
+                        for ex in executions
                     ],
                 },
             )
         return True
 
-    only_diff = bool(getattr(args, "only_diff", False))
-    show_all = bool(getattr(args, "show_all", False))
-    for index, comparison in enumerate(comparisons, start=1):
-        print_comparison(
-            comparison,
+    suite_comparisons_by_target: list[list[tuple[str, ComparisonResult]]] = [
+        [] for _ in range(num_endpoints - 1)
+    ]
+    for ex in executions:
+        for tgt_idx in range(1, num_endpoints):
+            comp = compare_results(
+                ex.results[0],
+                ex.results[tgt_idx],
+                args.rtol,
+                args.atol,
+                ex.compare_top_logprobs,
+                prob_atol=prob_atol,
+                kl_tol=kl_tol,
+                strict_rank=strict_rank,
+            )
+            suite_comparisons_by_target[tgt_idx - 1].append((ex.name, comp))
+
+    for index, case_comps in enumerate(suite_comparisons_by_target, start=1):
+        print_suite_comparison(
+            case_comps,
             index,
             use_color=use_color,
             only_diff=only_diff,
             show_all=show_all,
         )
 
-    passed = all(comparison.passed for comparison in comparisons)
+    passed = all(
+        comp.passed
+        for case_comps in suite_comparisons_by_target
+        for _, comp in case_comps
+    )
     print_section("Final result", use_color)
     message = (
-        "All endpoints match the reference."
+        f"All endpoints passed all {len(executions)} cases."
         if passed
-        else "Differences detected; see failed checks above."
+        else "Differences detected in one or more cases; see failed checks above."
     )
     print(f"{status_badge(passed, use_color)}  {message}")
 
-    serialized = [
-        serialize_comparison(c, rtol=args.rtol, atol=args.atol) for c in comparisons
+    serialized_suites = [
+        serialize_suite_comparison(case_comps, rtol=args.rtol, atol=args.atol)
+        for case_comps in suite_comparisons_by_target
     ]
-    if getattr(args, "metric_path", None) and serialized:
-        _write_metrics_file(args.metric_path, serialized)
-    if getattr(args, "report_to", None) and serialized:
+    if getattr(args, "metric_path", None) and serialized_suites:
+        _write_metrics_file(args.metric_path, serialized_suites)
+    if getattr(args, "report_to", None) and serialized_suites:
         from ai_infra_bench.monitor.telemetry import report_to_platform
 
-        for item in serialized:
+        for idx, item in enumerate(serialized_suites):
+            model_idx = idx if getattr(args, "ref_file", None) else idx + 1
+            reported_model = (
+                endpoint_models[model_idx]
+                if model_idx < len(endpoint_models)
+                else getattr(args, "model", None)
+            )
             report_to_platform(
                 args.report_to,
                 {
                     "kind": "logits",
                     "base_url": item["target_url"],
                     "ref_base_url": item["reference_url"],
-                    "model": args.model,
+                    "model": reported_model,
                     "result": item,
                 },
             )

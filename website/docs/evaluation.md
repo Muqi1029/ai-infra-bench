@@ -47,21 +47,24 @@ aib eval-dataset --evals deepswe --base-url http://127.0.0.1:30000 --model your-
 ::: code-group
 
 ```bash [eval-logits]
-# 双端点在线对齐（默认按 token 对齐 Top-K，支持概率误差与 KL 散度）
+# 双端点在线对齐（支持不同 --models / --api-keys，省略时自动探测 /v1/models）
 aib eval-logits \
   --base-urls http://127.0.0.1:30000 http://127.0.0.1:30001 \
-  --model your-model \
-  --prompt "The capital of France is" \
-  --max-tokens 16 --atol 0.01
+  --models model-bf16 model-fp8 \
+  --probe-suite --max-tokens 16 --disable-thinking --prob-atol 0.01
 
-# Teacher-forcing（echo=true 强制同序列逐位对比，消除多 token 自回归发散）
+# Teacher-forcing + 长上下文（echo=true 强制同序列逐位对比，压测 RoPE / PagedAttention）
 aib eval-logits \
   --base-urls http://127.0.0.1:30000 http://127.0.0.1:30001 \
-  --teacher-forcing --max-tokens 32 --prob-atol 0.01 --kl-tol 0.005
+  --teacher-forcing --input-len 4096 --prob-atol 0.01 --kl-tol 0.005
 
-# 离线 Golden Reference（单机分时切换 BF16 与 FP8/NVFP4）
-aib eval-logits --base-url http://127.0.0.1:30000 --teacher-forcing --max-tokens 32 --save-ref golden.yaml
+# 离线 Golden Reference（单机分时切换 BF16 与 FP8/NVFP4，支持单条与批量套件）
+aib eval-logits --base-url http://127.0.0.1:30000 --probe-suite --teacher-forcing --save-ref golden.yaml
 aib eval-logits --ref-file golden.yaml --base-url http://127.0.0.1:30000 --prob-atol 0.01
+
+# 单端点自检：KV Prefix Cache 一致性 & 并发 Batch 不变性
+aib eval-logits --base-url http://127.0.0.1:30000 --check-cache-consistency --input-len 2048 --max-tokens 16
+aib eval-logits --base-url http://127.0.0.1:30000 --check-batch-invariance --batch-size 4 --probe-suite
 ```
 
 ```bash [eval-hidden-states]
@@ -74,4 +77,4 @@ aib eval-hidden-states \
 
 :::
 
-- `eval-logits` 默认按 token（含 UTF-8 `bytes`）对齐 Top-K 候选（可用 `--strict-rank` 开启严格 rank 校验），同时输出 `|Δlp|`、`|Δp|`、Top-K `KL` / `JS` 散度、首次发散位置（`first_divergence_pos`）与 `NaN/Inf` 检测，支持 `--save-ref` / `--ref-file` 离线基线与 `--teacher-forcing` 强制同序列对比；`eval-hidden-states` 需服务端返回扩展 hidden states 字段。
+- `eval-logits` 默认按 token（含 UTF-8 `bytes`）对齐 Top-K 候选（可用 `--strict-rank` 开启严格 rank 校验），输出 `|Δlp|`、`|Δp|`、Top-K `KL` / `JS` 散度、首次发散位置（`first_divergence_pos`）、异常 `finish_reason` 与 `NaN/Inf` 检测；支持 `--models` / `--api-keys`、`/v1/models` 自动探测、`--probe-suite` / `--payload-path` / `--input-len` / `--raw-prompt`、`--enable-thinking` / `--disable-thinking`、`--save-ref` / `--ref-file`、`--teacher-forcing`，以及单端点 `--check-cache-consistency` 与 `--check-batch-invariance` 自检；`eval-hidden-states` 需服务端返回扩展 hidden states 字段。

@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import sys
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence, Union
 
 logger = logging.getLogger(__name__)
 
@@ -55,14 +55,69 @@ def read_prompt_arg(prompt: Optional[str], default: str = DEFAULT_PROMPT) -> str
     return sys.stdin.read() if prompt == "-" else prompt
 
 
+def _auth_headers(api_key: Optional[str]) -> Optional[dict[str, str]]:
+    return {"Authorization": f"Bearer {api_key}"} if api_key else None
+
+
+async def discover_model(
+    session: Any,
+    base_url: str,
+    api_key: Optional[str] = None,
+) -> Optional[str]:
+    """Best-effort probe of ``GET /v1/models`` returning the first served model ID."""
+    url = f"{base_url.rstrip('/')}/v1/models"
+    try:
+        async with session.get(url, headers=_auth_headers(api_key)) as response:
+            if response.status != 200:
+                return None
+            body = json.loads(await response.text())
+    except Exception as exc:
+        logger.debug("Model discovery skipped for %s: %s", base_url, exc)
+        return None
+    data = body.get("data") if isinstance(body, Mapping) else None
+    if isinstance(data, list) and data and isinstance(data[0], Mapping):
+        model_id = data[0].get("id")
+        if isinstance(model_id, str) and model_id:
+            return model_id
+    return None
+
+
+async def try_flush_cache(
+    base_url: str,
+    api_key: Optional[str] = "EMPTY",
+) -> tuple[bool, str]:
+    """Best-effort KV/prefix cache flush supporting SGLang and vLLM endpoints."""
+    from ai_infra_bench.utils.client import _create_bench_client_session
+
+    session = _create_bench_client_session(max_concurrency=1, api_key=api_key)
+    last_reason = "no flush endpoint responded"
+    async with session:
+        for path in ("/flush_cache", "/reset_prefix_cache"):
+            url = f"{base_url.rstrip('/')}{path}"
+            try:
+                async with session.post(
+                    url, headers=_auth_headers(api_key)
+                ) as response:
+                    if response.status == 200:
+                        return True, path
+                    last_reason = f"{path} returned HTTP {response.status}"
+            except Exception as exc:
+                last_reason = f"{path} failed: {exc}"
+    return False, last_reason
+
+
 async def _request_completion(
     session: Any,
     base_url: str,
-    payload: dict[str, Any],
+    payload: Mapping[str, Any],
     endpoint: str = "/v1/chat/completions",
+    api_key: Optional[str] = None,
 ) -> dict[str, Any]:
     url = f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
-    async with session.post(url, json=payload) as response:
+    kwargs: dict[str, Any] = {"json": dict(payload)}
+    if api_key is not None:
+        kwargs["headers"] = _auth_headers(api_key)
+    async with session.post(url, **kwargs) as response:
         raw_body = await response.text()
         try:
             body = json.loads(raw_body)
@@ -82,26 +137,82 @@ async def _request_completion(
 
 async def fetch_completions(
     base_urls: Sequence[str],
-    payload: dict[str, Any],
-    api_key: str = "EMPTY",
+    payload: Union[Mapping[str, Any], Sequence[Mapping[str, Any]]],
+    api_key: Union[str, Sequence[str]] = "EMPTY",
     endpoint: str = "/v1/chat/completions",
+    *,
+    auto_discover_model: bool = False,
 ) -> list[dict[str, Any]]:
     from ai_infra_bench.utils.client import _create_bench_client_session
 
+    count = len(base_urls)
+    if isinstance(payload, Mapping):
+        payloads: list[dict[str, Any]] = [dict(payload) for _ in range(count)]
+    else:
+        if len(payload) != count:
+            raise ValueError(
+                f"Expected {count} payloads to match base_urls, got {len(payload)}"
+            )
+        payloads = [dict(item) for item in payload]
+
+    if isinstance(api_key, str):
+        api_keys: list[str] = [api_key] * count
+        session_key: Optional[str] = api_key
+        per_request_keys: list[Optional[str]] = [None] * count
+    else:
+        if len(api_key) != count:
+            raise ValueError(
+                f"Expected {count} api_keys to match base_urls, got {len(api_key)}"
+            )
+        api_keys = list(api_key)
+        session_key = None
+        per_request_keys = list(api_keys)
+
     session = _create_bench_client_session(
-        max_concurrency=max(1, len(base_urls)), api_key=api_key
+        max_concurrency=max(1, count), api_key=session_key
     )
     async with session:
+        if auto_discover_model:
+            missing_targets = {
+                (base_url, key)
+                for base_url, item, key in zip(base_urls, payloads, api_keys)
+                if not item.get("model")
+            }
+            if missing_targets:
+                discovered_list = await asyncio.gather(
+                    *(discover_model(session, url, key) for url, key in missing_targets)
+                )
+                discovered = dict(zip(missing_targets, discovered_list))
+                for base_url, item, key in zip(base_urls, payloads, api_keys):
+                    if not item.get("model") and (
+                        model_id := discovered.get((base_url, key))
+                    ):
+                        item["model"] = model_id
+
         requests = [
-            _request_completion(session, base_url, payload, endpoint=endpoint)
-            for base_url in base_urls
+            _request_completion(
+                session,
+                base_url,
+                item,
+                endpoint=endpoint,
+                api_key=req_key,
+            )
+            for base_url, item, req_key in zip(base_urls, payloads, per_request_keys)
         ]
         return await asyncio.gather(*requests)
 
 
 async def fetch_chat_completions(
-    base_urls: Sequence[str], payload: dict[str, Any], api_key: str = "EMPTY"
+    base_urls: Sequence[str],
+    payload: Union[Mapping[str, Any], Sequence[Mapping[str, Any]]],
+    api_key: Union[str, Sequence[str]] = "EMPTY",
+    *,
+    auto_discover_model: bool = False,
 ) -> list[dict[str, Any]]:
     return await fetch_completions(
-        base_urls, payload, api_key=api_key, endpoint="/v1/chat/completions"
+        base_urls,
+        payload,
+        api_key=api_key,
+        endpoint="/v1/chat/completions",
+        auto_discover_model=auto_discover_model,
     )
