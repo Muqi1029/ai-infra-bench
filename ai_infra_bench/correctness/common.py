@@ -56,9 +56,12 @@ def read_prompt_arg(prompt: Optional[str], default: str = DEFAULT_PROMPT) -> str
 
 
 async def _request_completion(
-    session: Any, base_url: str, payload: dict[str, Any]
+    session: Any,
+    base_url: str,
+    payload: dict[str, Any],
+    endpoint: str = "/v1/chat/completions",
 ) -> dict[str, Any]:
-    url = f"{base_url.rstrip('/')}/v1/chat/completions"
+    url = f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
     async with session.post(url, json=payload) as response:
         raw_body = await response.text()
         try:
@@ -77,8 +80,11 @@ async def _request_completion(
         return body
 
 
-async def fetch_chat_completions(
-    base_urls: Sequence[str], payload: dict[str, Any], api_key: str = "EMPTY"
+async def fetch_completions(
+    base_urls: Sequence[str],
+    payload: dict[str, Any],
+    api_key: str = "EMPTY",
+    endpoint: str = "/v1/chat/completions",
 ) -> list[dict[str, Any]]:
     from ai_infra_bench.utils.client import _create_bench_client_session
 
@@ -87,6 +93,15 @@ async def fetch_chat_completions(
     )
     async with session:
         requests = [
-            _request_completion(session, base_url, payload) for base_url in base_urls
+            _request_completion(session, base_url, payload, endpoint=endpoint)
+            for base_url in base_urls
         ]
         return await asyncio.gather(*requests)
+
+
+async def fetch_chat_completions(
+    base_urls: Sequence[str], payload: dict[str, Any], api_key: str = "EMPTY"
+) -> list[dict[str, Any]]:
+    return await fetch_completions(
+        base_urls, payload, api_key=api_key, endpoint="/v1/chat/completions"
+    )

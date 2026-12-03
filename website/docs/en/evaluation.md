@@ -47,11 +47,21 @@ Compare candidate endpoints against the first reference URL to catch quantizatio
 ::: code-group
 
 ```bash [eval-logits]
+# Live multi-endpoint diff (token-aligned Top-K + prob delta & KL/JS divergence)
 aib eval-logits \
   --base-urls http://127.0.0.1:30000 http://127.0.0.1:30001 \
   --model your-model \
   --prompt "The capital of France is" \
-  --atol 0.01
+  --max-tokens 16 --atol 0.01
+
+# Teacher-forcing (echo=true on identical token sequence to avoid autoregressive drift)
+aib eval-logits \
+  --base-urls http://127.0.0.1:30000 http://127.0.0.1:30001 \
+  --teacher-forcing --max-tokens 32 --prob-atol 0.01 --kl-tol 0.005
+
+# Offline Golden Reference (capture BF16 first, swap to FP8/NVFP4 on the same GPUs)
+aib eval-logits --base-url http://127.0.0.1:30000 --teacher-forcing --max-tokens 32 --save-ref golden.yaml
+aib eval-logits --ref-file golden.yaml --base-url http://127.0.0.1:30000 --prob-atol 0.01
 ```
 
 ```bash [eval-hidden-states]
@@ -64,4 +74,4 @@ aib eval-hidden-states \
 
 :::
 
-- `eval-logits` reports max abs error, mean absolute error (`mean |Δ|`), and pass rate over reference Top-K tokens; `eval-hidden-states` requires hidden states in responses.
+- `eval-logits` aligns Top-K candidates by token identity (with UTF-8 `bytes`, or `--strict-rank` for exact rank order), reports `|Δlp|`, `|Δp|`, Top-K `KL` / `JS` divergence, `first_divergence_pos`, and `NaN/Inf` checks, and supports offline golden references (`--save-ref` / `--ref-file`) and `--teacher-forcing`; `eval-hidden-states` requires hidden states in responses.
