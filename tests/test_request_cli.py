@@ -363,3 +363,87 @@ def test_req_subprocess_connection_refused_and_bad_input_exit_codes(tmp_path):
         text=True,
     )
     assert bad_input_result.returncode == 2
+
+
+def test_req_subprocess_reports_l3_storage_cached_tokens():
+    class L3CacheHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            frames = [
+                {
+                    "choices": [{"index": 0, "delta": {"content": "ok"}}],
+                    "usage": {
+                        "prompt_tokens": 101,
+                        "completion_tokens": 1,
+                        "prompt_tokens_details": {"cached_tokens": 10},
+                    },
+                    "sglext": {
+                        "cached_tokens_details": {
+                            "device": 6,
+                            "host": 4,
+                            "storage": 40,
+                            "storage_backend": "mooncake",
+                        }
+                    },
+                },
+                {
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {
+                        "prompt_tokens": 101,
+                        "completion_tokens": 1,
+                        "prompt_tokens_details": {"cached_tokens": 0},
+                    },
+                    "sglext": {
+                        "cached_tokens_details": {
+                            "device": 0,
+                            "host": 0,
+                            "storage": 0,
+                            "storage_backend": None,
+                        }
+                    },
+                },
+            ]
+            body = (
+                "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+                + "data: [DONE]\n\n"
+            )
+            encoded = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), L3CacheHandler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "ai_infra_bench",
+                "req",
+                "--base-url",
+                f"http://127.0.0.1:{server.server_port}",
+                "--prompt",
+                "hi",
+            ],
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=5)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Cached tokens" in result.stdout
+    assert "50.00" in result.stdout
+    assert "50.00%" in result.stdout
+    assert "Cached Tokens Statistics" in result.stdout
+    assert "40 (80.00%) tokens" in result.stdout
+    assert "mooncake" in result.stdout

@@ -48,6 +48,7 @@ _YAML_SUMMARY_LABELS = {
     "total_cached_tokens": ("Total cached tokens", "tokens"),
     "cached_tokens_device": ("Total cached tokens device", "tokens"),
     "cached_tokens_host": ("Total cached tokens host", "tokens"),
+    "cached_tokens_storage": ("Total cached tokens storage", "tokens"),
     "global_cache_ratio_pct": ("Global cache ratio", "%"),
 }
 
@@ -285,6 +286,8 @@ def _normalize_label(raw_label: Any, fallback_index: int) -> str:
 def _metric_sections(table_title: str, metric_name: str) -> List[str]:
     table = table_title.lower()
     metric = metric_name.lower()
+    if "storage backend" in metric:
+        return []
     sections: List[str] = []
     is_summary = "benchmark summary" in table
     if is_summary and metric in {

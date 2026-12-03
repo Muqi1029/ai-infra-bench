@@ -995,6 +995,99 @@ def test_output_metric_keeps_cached_tokens_across_zero_stream_chunks():
     assert output.completion_tokens == 2
 
 
+def test_output_metric_counts_l3_storage_cached_tokens_and_preserves_across_chunks():
+    output = OutputMetric()
+    output.update_response_metrics(
+        {
+            "usage": {
+                "prompt_tokens": 100,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            },
+            "sglext": {
+                "cached_tokens_details": {
+                    "device": 10,
+                    "host": 20,
+                    "storage": 50,
+                    "storage_backend": "HiCacheFile",
+                }
+            },
+        }
+    )
+    output.update_response_metrics(
+        {
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            },
+            "sglext": {
+                "cached_tokens_details": {
+                    "device": 0,
+                    "host": 0,
+                    "storage": 0,
+                    "storage_backend": None,
+                }
+            },
+        }
+    )
+
+    assert output.cached_tokens == 80
+    assert output.cached_tokens_device == 10
+    assert output.cached_tokens_host == 20
+    assert output.cached_tokens_storage == 50
+    assert output.cached_tokens_storage_backend == "HiCacheFile"
+
+
+def test_benchmark_summary_and_yaml_include_l3_storage_cached_tokens(
+    monkeypatch, tmp_path
+):
+    import yaml
+
+    tables = []
+    monkeypatch.setattr(
+        bench_utils,
+        "print_table",
+        lambda title, rows: tables.append((title, rows)),
+    )
+    output = OutputMetric(
+        success=True,
+        prompt_tokens=101,
+        completion_tokens=10,
+        cached_tokens=80,
+        cached_tokens_device=10,
+        cached_tokens_host=20,
+        cached_tokens_storage=50,
+        cached_tokens_storage_backend="3fs",
+        latency_ms=25.0,
+    )
+    yaml_path = tmp_path / "l3_metrics.yaml"
+    handle_outputs(
+        [output],
+        duration_s=1.0,
+        max_concurrency=1,
+        request_rate=float("inf"),
+        metric_path=str(yaml_path),
+    )
+
+    summary_rows = next(
+        rows for title, rows in tables if title.startswith("Benchmark Summary")
+    )
+    summary = {row[0]: row[1] for row in summary_rows[1:]}
+    assert summary["Total cached tokens"] == "80 tokens"
+    assert summary["Total cached tokens device"] == "10 (12.50%) tokens"
+    assert summary["Total cached tokens host"] == "20 (25.00%) tokens"
+    assert summary["Total cached tokens storage"] == "50 (62.50%) tokens"
+    assert summary["Cache storage backend"] == "3fs"
+    assert summary["Global cache ratio"] == "80.00%"
+
+    doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    assert doc["summary"]["total_cached_tokens"] == 80
+    assert doc["summary"]["cached_tokens_device"] == 10
+    assert doc["summary"]["cached_tokens_host"] == 20
+    assert doc["summary"]["cached_tokens_storage"] == 50
+    assert doc["summary"]["cached_tokens_storage_backend"] == "3fs"
+
+
 def test_handle_outputs_supports_zero_cached_tokens():
     output = OutputMetric(
         success=True,

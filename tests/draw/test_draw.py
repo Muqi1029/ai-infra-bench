@@ -286,3 +286,49 @@ def test_plot_metrics_reads_yaml_and_filters_by_labels(tmp_path):
         export_metric_tables_html(
             yaml_a, tmp_path / "none.html", labels_filter=["nonexistent"]
         )
+
+
+def test_plot_metrics_includes_storage_tokens_and_skips_storage_backend_label(tmp_path):
+    from ai_infra_bench.performance.bench_utils import handle_outputs
+    from ai_infra_bench.performance.struct import OutputMetric
+
+    yaml_path = tmp_path / "l3.yaml"
+    json_path = tmp_path / "l3.json"
+    output = OutputMetric(
+        success=True,
+        ttft_ms=20.0,
+        latency_ms=100.0,
+        prompt_tokens=101,
+        completion_tokens=10,
+        cached_tokens=80,
+        cached_tokens_device=10,
+        cached_tokens_host=20,
+        cached_tokens_storage=50,
+        cached_tokens_storage_backend="3fs",
+        finish_reason="stop",
+    )
+    for path in (yaml_path, json_path):
+        handle_outputs(
+            [output],
+            duration_s=1.0,
+            max_concurrency=2,
+            request_rate=float("inf"),
+            metric_path=str(path),
+            label="hicache-l3",
+        )
+
+    for source in (yaml_path, json_path):
+        out_html = tmp_path / f"{source.stem}_{source.suffix.lstrip('.')}.html"
+        export_metric_tables_html(source, out_html)
+        doc = out_html.read_text(encoding="utf-8")
+        data_start = doc.index('<script id="metrics-data" type="application/json">')
+        data_start = doc.index(">", data_start) + 1
+        data_end = doc.index("</script>", data_start)
+        page_data = json.loads(doc[data_start:data_end])
+
+        summary_metrics = {m["name"]: m for m in page_data["categories"][0]["metrics"]}
+        assert summary_metrics["Total cached tokens storage"]["sections"] == ["Cache"]
+        assert summary_metrics["Total cached tokens storage"]["series"][
+            "hicache-l3"
+        ] == [{"x": 2.0, "y": 50.0, "concurrency": 2.0}]
+        assert "Cache storage backend" not in summary_metrics

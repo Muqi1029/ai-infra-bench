@@ -158,10 +158,11 @@ def extract_response_metrics(response: Any) -> Dict[str, Any]:
     metrics.update(
         {
             "cached_tokens": _first_value(
-                ("cached_tokens",), (prompt_details, choice_meta)
+                ("cached_tokens",), (prompt_details, usage, choice_meta)
             ),
             "cached_tokens_details": _first_value(
-                ("cached_tokens_details",), (sglext, choice_meta)
+                ("cached_tokens_details",),
+                (sglext, usage, prompt_details, choice_meta),
             ),
         }
     )

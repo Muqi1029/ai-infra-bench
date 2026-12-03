@@ -563,3 +563,111 @@ def test_extract_response_metrics_prefers_standard_usage_fields():
     assert metrics["prompt_tokens"] == 10
     assert metrics["cached_tokens"] == 6
     assert metrics["spec_num_proposed_drafts"] == 4
+
+
+def test_request_metrics_includes_l3_storage_cached_tokens():
+    output = OutputMetric(success=True, prompt_tokens=101, completion_tokens=20)
+    output.update_response_metrics(
+        {
+            "usage": {
+                "prompt_tokens": 101,
+                "completion_tokens": 20,
+                "prompt_tokens_details": {"cached_tokens": 10},
+            },
+            "sglext": {
+                "cached_tokens_details": {
+                    "device": 6,
+                    "host": 4,
+                    "storage": 40,
+                    "storage_backend": "mooncake",
+                }
+            },
+        }
+    )
+
+    metrics = handle_outputs(
+        [output],
+        duration_s=2,
+        max_concurrency=1,
+        request_rate=float("inf"),
+        benchmark_mode=False,
+    )
+
+    latency = {
+        row["Metric"]: row["Value"] for row in metrics["Latency & Token Metrics"]
+    }
+    assert latency["Cached tokens"] == "50.00"
+    assert latency["Cached token ratio"] == "50.00%"
+
+    cached = {
+        row["Metric"]: row["Value"] for row in metrics["Cached Tokens Statistics"]
+    }
+    assert cached == {
+        "Cached tokens": "50 tokens",
+        "Cached tokens device": "6 (12.00%) tokens",
+        "Cached tokens host": "4 (8.00%) tokens",
+        "Cached tokens storage": "40 (80.00%) tokens",
+        "Cache storage backend": "mooncake",
+    }
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {
+            "sglext": {
+                "cached_tokens_details": {
+                    "device": 1,
+                    "host": 2,
+                    "storage": 3,
+                    "storage_backend": "HiCacheFile",
+                }
+            }
+        },
+        {
+            "usage": {
+                "cached_tokens_details": {
+                    "device": 1,
+                    "host": 2,
+                    "storage": 3,
+                    "storage_backend": "HiCacheFile",
+                }
+            }
+        },
+        {
+            "usage": {
+                "prompt_tokens_details": {
+                    "cached_tokens_details": {
+                        "device": 1,
+                        "host": 2,
+                        "storage": 3,
+                        "storage_backend": "HiCacheFile",
+                    }
+                }
+            }
+        },
+        {
+            "choices": [
+                {
+                    "meta_info": {
+                        "cached_tokens_details": {
+                            "device": 1,
+                            "host": 2,
+                            "storage": 3,
+                            "storage_backend": "HiCacheFile",
+                        }
+                    }
+                }
+            ]
+        },
+    ],
+)
+def test_extract_response_metrics_reads_storage_cached_tokens_details(response):
+    metrics = extract_response_metrics(response)
+
+    assert metrics["cached_tokens_details"] == {
+        "device": 1,
+        "host": 2,
+        "storage": 3,
+        "storage_backend": "HiCacheFile",
+    }

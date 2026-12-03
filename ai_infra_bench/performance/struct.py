@@ -66,6 +66,8 @@ class OutputMetric:
     cached_tokens: int = 0
     cached_tokens_device: int = 0
     cached_tokens_host: int = 0
+    cached_tokens_storage: int = 0
+    cached_tokens_storage_backend: str | None = None
 
     # spec
     spec_num_proposed_drafts: int = 0
@@ -178,15 +180,28 @@ class OutputMetric:
             else:
                 setattr(self, field_name, value)
 
-        cached_details = metrics.get("cached_tokens_details") or {}
-        device = cached_details.get("device")
-        host = cached_details.get("host")
-        if device is not None:
-            self.cached_tokens_device = max(self.cached_tokens_device, device)
-        if host is not None:
-            self.cached_tokens_host = max(self.cached_tokens_host, host)
-        if not self.cached_tokens:
-            self.cached_tokens = self.cached_tokens_device + self.cached_tokens_host
+        cached_details = metrics.get("cached_tokens_details")
+        if hasattr(cached_details, "model_dump"):
+            cached_details = cached_details.model_dump()
+        if isinstance(cached_details, Mapping):
+            device = cached_details.get("device")
+            host = cached_details.get("host")
+            storage = cached_details.get("storage")
+            storage_backend = cached_details.get("storage_backend")
+            if device is not None:
+                self.cached_tokens_device = max(self.cached_tokens_device, device)
+            if host is not None:
+                self.cached_tokens_host = max(self.cached_tokens_host, host)
+            if storage is not None:
+                self.cached_tokens_storage = max(self.cached_tokens_storage, storage)
+            if storage_backend:
+                self.cached_tokens_storage_backend = str(storage_backend)
+        detail_total = (
+            self.cached_tokens_device
+            + self.cached_tokens_host
+            + self.cached_tokens_storage
+        )
+        self.cached_tokens = max(self.cached_tokens, detail_total)
 
     def calculate_tpot_ms(self):
         if self.completion_tokens <= 1 or self.ttft_ms <= 0.0:
@@ -289,6 +304,60 @@ class _OutputStats:
             for i in range(max_histogram_length)
         ]
         return total_histogram
+
+    def _cached_token_totals(self) -> tuple[int, int, int, int, List[str]]:
+        total_cached = sum(output.cached_tokens for output in self.outputs)
+        total_device = sum(output.cached_tokens_device for output in self.outputs)
+        total_host = sum(output.cached_tokens_host for output in self.outputs)
+        total_storage = sum(output.cached_tokens_storage for output in self.outputs)
+        storage_backends = list(
+            dict.fromkeys(
+                output.cached_tokens_storage_backend
+                for output in self.outputs
+                if output.cached_tokens_storage_backend
+            )
+        )
+        return (
+            total_cached,
+            total_device,
+            total_host,
+            total_storage,
+            storage_backends,
+        )
+
+    def build_cached_tokens_table(self) -> MetricTable | None:
+        (
+            total_cached,
+            total_device,
+            total_host,
+            total_storage,
+            storage_backends,
+        ) = self._cached_token_totals()
+        if not (total_device or total_host or total_storage or storage_backends):
+            return None
+
+        device_ratio = total_device / total_cached if total_cached else 0.0
+        host_ratio = total_host / total_cached if total_cached else 0.0
+        storage_ratio = total_storage / total_cached if total_cached else 0.0
+        rows: MetricRows = [
+            ["Metric", "Value"],
+            ["Cached tokens", f"{total_cached} tokens"],
+            [
+                "Cached tokens device",
+                f"{total_device} ({device_ratio:.2%}) tokens",
+            ],
+            [
+                "Cached tokens host",
+                f"{total_host} ({host_ratio:.2%}) tokens",
+            ],
+            [
+                "Cached tokens storage",
+                f"{total_storage} ({storage_ratio:.2%}) tokens",
+            ],
+        ]
+        if storage_backends:
+            rows.append(["Cache storage backend", ", ".join(storage_backends)])
+        return ("Cached Tokens Statistics", rows)
 
     def build_spec_table(self) -> MetricTable | None:
         total_proposed_drafts = sum(
@@ -419,13 +488,13 @@ class _OutputStats:
             output.completion_tokens for output in self.outputs
         )
         total_reasoning_tokens = sum(output.reasoning_tokens for output in self.outputs)
-        total_cached_tokens = sum(output.cached_tokens for output in self.outputs)
-        total_cached_tokens_device = sum(
-            output.cached_tokens_device for output in self.outputs
-        )
-        total_cached_tokens_host = sum(
-            output.cached_tokens_host for output in self.outputs
-        )
+        (
+            total_cached_tokens,
+            total_cached_tokens_device,
+            total_cached_tokens_host,
+            total_cached_tokens_storage,
+            storage_backends,
+        ) = self._cached_token_totals()
         cached_tokens_device_ratio = (
             total_cached_tokens_device / total_cached_tokens
             if total_cached_tokens
@@ -433,6 +502,11 @@ class _OutputStats:
         )
         cached_tokens_host_ratio = (
             total_cached_tokens_host / total_cached_tokens
+            if total_cached_tokens
+            else 0.0
+        )
+        cached_tokens_storage_ratio = (
+            total_cached_tokens_storage / total_cached_tokens
             if total_cached_tokens
             else 0.0
         )
@@ -505,6 +579,15 @@ class _OutputStats:
                     "Total cached tokens host",
                     f"{total_cached_tokens_host} ({cached_tokens_host_ratio:.2%}) tokens",
                 ],
+                [
+                    "Total cached tokens storage",
+                    f"{total_cached_tokens_storage} ({cached_tokens_storage_ratio:.2%}) tokens",
+                ],
+                *(
+                    [["Cache storage backend", ", ".join(storage_backends)]]
+                    if storage_backends
+                    else []
+                ),
                 ["Global cache ratio", f"{global_cache_ratio:.2%}"],
             ]
         )
@@ -589,9 +672,13 @@ class _OutputStats:
         total_prompt = sum(o.prompt_tokens for o in self.outputs)
         total_completion = sum(o.completion_tokens for o in self.outputs)
         total_reasoning = sum(o.reasoning_tokens for o in self.outputs)
-        total_cached = sum(o.cached_tokens for o in self.outputs)
-        total_cached_dev = sum(o.cached_tokens_device for o in self.outputs)
-        total_cached_host = sum(o.cached_tokens_host for o in self.outputs)
+        (
+            total_cached,
+            total_cached_dev,
+            total_cached_host,
+            total_cached_storage,
+            storage_backends,
+        ) = self._cached_token_totals()
         cacheable_prompt = total_prompt - self.num_success_requests
         global_cache_pct = (
             round(100.0 * total_cached / cacheable_prompt, 2)
@@ -628,9 +715,12 @@ class _OutputStats:
                 "global_cache_ratio_pct": global_cache_pct,
             }
         )
-        if total_cached_dev or total_cached_host:
+        if total_cached_dev or total_cached_host or total_cached_storage:
             summary["cached_tokens_device"] = total_cached_dev
             summary["cached_tokens_host"] = total_cached_host
+            summary["cached_tokens_storage"] = total_cached_storage
+        if storage_backends:
+            summary["cached_tokens_storage_backend"] = ", ".join(storage_backends)
         record["summary"] = summary
 
         key_map = {

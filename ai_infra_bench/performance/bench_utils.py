@@ -548,6 +548,8 @@ def _build_request_tables(stats: _OutputStats) -> List[MetricTable]:
             ],
         ),
     ]
+    if cached_table := stats.build_cached_tokens_table():
+        tables.append(cached_table)
     if spec_table := stats.build_spec_table():
         tables.append(spec_table)
     return tables
