@@ -1465,7 +1465,7 @@ def test_qps_mode_defaults_to_unlimited_concurrency_and_tracks_peak(monkeypatch)
     validate_args(args)
     assert args.qps == [10.0, 20.0]
     assert args.max_concurrency == [None]
-    assert args.metric_path == "aib-metric.yaml"
+    assert args.metric_path == ".aib-metric.yaml"
 
     with pytest.raises(
         ValueError, match="cannot specify both --qps and --request-rate"
@@ -1536,7 +1536,7 @@ def test_burstiness_constant_and_gamma_intervals(monkeypatch):
 def test_handle_outputs_dumps_human_readable_yaml(tmp_path):
     import yaml
 
-    yaml_path = tmp_path / "metrics.yaml"
+    yaml_path = tmp_path / ".aib-metric.yaml"
     for qps, tps in ((8.0, 240.0), (16.0, 460.0)):
         handle_outputs(
             [

@@ -40,7 +40,7 @@
 | `--disable-warmup` | 关闭 | 关闭压测前的预热阶段（等价于将预热数设为 `0`） |
 | `--goodput` | 未设置 | Goodput SLO 阈值，如 `ttft:500 tpot:50` |
 | `--disable-flush-cache` | 关闭 | 跳过 `/flush_cache` 调用 |
-| `--metric-path` | `aib-metric.yaml` | 聚合指标输出路径（`.yaml` 多文档追加，兼容 `.json` 覆盖 / `.jsonl` 追加） |
+| `--metric-path` | `.aib-metric.yaml` | 聚合指标输出路径（`.yaml` 多文档追加，兼容 `.json` 覆盖 / `.jsonl` 追加） |
 
 ## 压测核心指标 {#metrics}
 

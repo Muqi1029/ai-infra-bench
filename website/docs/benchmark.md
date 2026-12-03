@@ -127,7 +127,7 @@ aib slo slo.yaml -o slo-result.yaml
 
 ## 可视化对比报告 (`aib plot-metrics`)
 
-压测默认输出人类可读的多文档 YAML（`aib-metric.yaml`，同时兼容 `.json`/`.jsonl`）。支持合并多个 YAML 文件、通过 `--labels` 筛选实验子集，导出含 **Pareto 前沿曲线**、**Concurrency / QPS 横轴切换**、**百分位切换（Mean / P50 / P95 / P99）** 与 **交互式 Label 芯片** 的独立 HTML 面板：
+压测默认输出人类可读的多文档 YAML（`.aib-metric.yaml`，同时兼容 `.json`/`.jsonl`）。支持合并多个 YAML 文件、通过 `--labels` 筛选实验子集，导出含 **Pareto 前沿曲线**、**Concurrency / QPS 横轴切换**、**百分位切换（Mean / P50 / P95 / P99）** 与 **交互式 Label 芯片** 的独立 HTML 面板：
 
 ```bash
 aib bench --dataset random --qps 2 4 8 16 --metric-path metrics.yaml --label baseline

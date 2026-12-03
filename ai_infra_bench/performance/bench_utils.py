@@ -16,6 +16,7 @@ from ai_infra_bench.utils.table import format_mean, mean_value, print_table
 logger = logging.getLogger(__name__)
 
 BENCH_AIOHTTP_TIMEOUT_SECONDS = 6 * 60 * 60
+DEFAULT_METRIC_PATH = ".aib-metric.yaml"
 GOODPUT_METRICS = {"ttft", "tpot", "itl", "e2el", "latency"}
 
 
@@ -103,14 +104,21 @@ def add_output_args(
         action="store_true",
         help="Dump requests whose finish reason is length",
     )
+    metric_help = (
+        "Path to save benchmark metrics "
+        "(.yaml/.yml appends structured YAML; .json overwrites; .jsonl appends; "
+        f"default: {default_metric_path})"
+        if default_metric_path
+        else (
+            "Optional path to save benchmark metrics "
+            "(.yaml/.yml appends structured YAML; .json overwrites; .jsonl appends)"
+        )
+    )
     parser.add_argument(
         "--metric-path",
         type=str,
         default=default_metric_path,
-        help=(
-            "Optional path to save benchmark metrics "
-            "(.yaml/.yml appends structured YAML; .json overwrites; .jsonl appends)"
-        ),
+        help=metric_help,
     )
     parser.add_argument(
         "--label", help="Label used to describe this benchmark, stored in metric files"
@@ -155,7 +163,7 @@ def validate_output_args(args: Namespace) -> None:
 def parse_args(args: Sequence[str] | None = None) -> Namespace:
     parser = ArgumentParser(prog="aib bench", description="Benchmark")
     add_common_args(parser)
-    add_output_args(parser, default_metric_path="aib-metric.yaml")
+    add_output_args(parser, default_metric_path=DEFAULT_METRIC_PATH)
 
     parser.add_argument(
         "--num-requests",

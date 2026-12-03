@@ -127,7 +127,7 @@ aib slo slo.yaml -o slo-result.yaml
 
 ## Interactive Plots (`aib plot-metrics`)
 
-Benchmarks dump human-readable multi-document YAML by default (`aib-metric.yaml`, while keeping `.json`/`.jsonl` compatibility). Merge one or more YAML files, filter runs via `--labels` (`-l`), and export a standalone HTML report featuring **Pareto Frontier curves**, **Concurrency / QPS X-axis toggle**, **Mean / P50 / P95 / P99 tabs**, and **interactive label chips**:
+Benchmarks dump human-readable multi-document YAML by default (`.aib-metric.yaml`, while keeping `.json`/`.jsonl` compatibility). Merge one or more YAML files, filter runs via `--labels` (`-l`), and export a standalone HTML report featuring **Pareto Frontier curves**, **Concurrency / QPS X-axis toggle**, **Mean / P50 / P95 / P99 tabs**, and **interactive label chips**:
 
 ```bash
 aib bench --dataset random --qps 2 4 8 16 --metric-path metrics.yaml --label baseline

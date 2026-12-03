@@ -40,7 +40,7 @@ Run `aib <subcommand> --help` for full live flags; all `--help` handlers load wi
 | `--disable-warmup` | Off | Disable the warmup phase before benchmarking (equivalent to setting warmup count to `0`) |
 | `--goodput` | Unset | SLO thresholds in ms, e.g. `ttft:500 tpot:50` |
 | `--disable-flush-cache` | Off | Skip `/flush_cache` calls |
-| `--metric-path` | `aib-metric.yaml` | Summary output (`.yaml` multi-doc append, `.json` overwrite, `.jsonl` append) |
+| `--metric-path` | `.aib-metric.yaml` | Summary output (`.yaml` multi-doc append, `.json` overwrite, `.jsonl` append) |
 
 ## Benchmark Metrics {#metrics}
 
