@@ -101,9 +101,7 @@ def print_info_report(env: dict[str, Any]) -> None:
             ]
         ]
         for g in gpus:
-            cid = (
-                g["cuda_index"] if g["cuda_index"] is not None else g["physical_index"]
-            )
+            cid = g["cuda_index"]
             util = f"{g['util_pct']}%" if g["util_pct"] is not None else "N/A"
             if g["mem_used_mib"] is not None and g["mem_total_mib"] is not None:
                 vram = f"{g['mem_used_mib']}/{g['mem_total_mib']} MiB"
@@ -128,7 +126,7 @@ def print_info_report(env: dict[str, Any]) -> None:
             state = "BUSY" if g["is_busy"] else "IDLE"
             rows.append(
                 [
-                    f"GPU{cid}",
+                    f"GPU{cid}" if cid is not None else "N/A",
                     str(g["physical_index"]),
                     g["name"],
                     util,
@@ -196,6 +194,8 @@ def print_p2p_report(result: dict[str, Any], show_matrix: bool = False) -> None:
         for r in records:
             arrow = "<->" if r["mode"] == "bidir" else "->"
             p2p_flag = "ON" if r["p2p_active"] else "OFF"
+            if r["p2p_requested"] and not r["p2p_active"]:
+                p2p_flag = "FALLBACK"
             rows.append(
                 [
                     f"GPU{r['src']} {arrow} GPU{r['dst']}",
@@ -212,43 +212,37 @@ def print_p2p_report(result: dict[str, Any], show_matrix: bool = False) -> None:
                 ]
             )
         title = (
-            f"Direct P2P Physical Bandwidth & Latency "
+            f"GPU Copy Bandwidth & Latency "
             f"(iters={result['iters']}, warmup={result['warmup']})"
         )
         print_table(title, rows)
 
     if show_matrix and records:
         max_size = max(r["size_bytes"] for r in records)
-        # Render unidirectional P50 bandwidth matrix at the largest tested size.
-        uni = [
-            r
-            for r in records
-            if r["size_bytes"] == max_size
-            and r["mode"] == "unidir"
-            and r["p2p_requested"]
-        ]
-        if not uni:
-            uni = [r for r in records if r["size_bytes"] == max_size]
-        gpus = sorted({r["src"] for r in uni} | {r["dst"] for r in uni})
-        if len(gpus) >= 2:
-            lookup = {(r["src"], r["dst"]): r["bw_p50_gb_s"] for r in uni}
-            size_label = uni[0]["size_label"]
-            mode_label = uni[0]["mode"]
+        grids = {}
+        for r in records:
+            if r["size_bytes"] == max_size:
+                key = (r["mode"], r["p2p_requested"])
+                grids.setdefault(key, []).append(r)
+        for (mode, requested), group in grids.items():
+            gpus = sorted({r["src"] for r in group} | {r["dst"] for r in group})
+            lookup = {(r["src"], r["dst"]): _fmt_bw(r["bw_p50_gb_s"]) for r in group}
             rows = [["Src\\Dst", *[f"GPU{g}" for g in gpus]]]
             for src in gpus:
-                row = [f"GPU{src}"]
-                for dst in gpus:
-                    if src == dst:
-                        row.append("  -  ")
-                    elif (src, dst) in lookup:
-                        row.append(_fmt_bw(lookup[(src, dst)]))
-                    elif (dst, src) in lookup:
-                        row.append(_fmt_bw(lookup[(dst, src)]))
-                    else:
-                        row.append("N/A")
-                rows.append(row)
+                rows.append(
+                    [
+                        f"GPU{src}",
+                        *[
+                            "-" if src == dst else lookup.get((src, dst), "N/A")
+                            for dst in gpus
+                        ],
+                    ]
+                )
             print_table("P2P BW Matrix", rows)
-            print(f"  Values: {mode_label} P50 GB/s at {size_label}\n")
+            access = "requested" if requested else "disabled"
+            print(
+                f"  Values: {mode} P50 GB/s at {group[0]['size_label']}, P2P {access}\n"
+            )
 
     h2d = result.get("h2d_d2h") or []
     if h2d:
@@ -431,45 +425,45 @@ def build_suite_summary(
                     }
                 )
 
-        if len(islands) >= 2 and all_row and best:
-            island_sizes = [len(isl["gpus"]) for isl in islands]
-            if len(set(island_sizes)) == 1 and island_sizes[0] >= 2:
-                tp_intra = island_sizes[0]
-                n_replicas = len(islands)
-                ref = intra_grp if intra_grp else best
-                if (
-                    ref["large_busbw_p50_gb_s"] > 0
-                    and all_row["large_busbw_p50_gb_s"]
-                    < ref["large_busbw_p50_gb_s"] * 0.80
-                ):
-                    island_lists = " & ".join(
-                        f"[{','.join(str(g) for g in isl['gpus'])}]" for isl in islands
-                    )
-                    findings.append(
-                        {
-                            "level": "TIP",
-                            "message": (
-                                f"For SGLang/vLLM serving: {ref['group']} achieves "
-                                f"{ref['large_busbw_p50_gb_s']:.2f} GB/s vs All-{visible_n} "
-                                f"{all_row['large_busbw_p50_gb_s']:.2f} GB/s "
-                                f"({all_row['small_p50_ms']:.3f} ms vs {ref['small_p50_ms']:.3f} ms "
-                                f"at {ref['small_size']}). Prefer {n_replicas}x TP={tp_intra} "
-                                f"pinned to {island_lists} when the model fits in {tp_intra} GPUs."
-                            ),
-                        }
-                    )
-                else:
-                    findings.append(
-                        {
-                            "level": "OK",
-                            "message": (
-                                f"Full-node All-{visible_n} {primary_op} BusBW "
-                                f"({all_row['large_busbw_p50_gb_s']:.2f} GB/s) stays close to "
-                                f"{ref['group']} ({ref['large_busbw_p50_gb_s']:.2f} GB/s); "
-                                f"TP={visible_n} scales cleanly across all GPUs."
-                            ),
-                        }
-                    )
+        ref = intra_grp or best
+        if (
+            ref
+            and all_row
+            and len(islands) >= 2
+            and all(len(isl["gpus"]) == len(ref["gpus"]) for isl in islands)
+            and ref["large_busbw_p50_gb_s"] > 0
+        ):
+            tp_intra = len(ref["gpus"])
+            n_replicas = len(islands)
+            if all_row["large_busbw_p50_gb_s"] < ref["large_busbw_p50_gb_s"] * 0.80:
+                island_lists = " & ".join(
+                    f"[{','.join(str(g) for g in isl['gpus'])}]" for isl in islands
+                )
+                findings.append(
+                    {
+                        "level": "TIP",
+                        "message": (
+                            f"For SGLang/vLLM serving: {ref['group']} achieves "
+                            f"{ref['large_busbw_p50_gb_s']:.2f} GB/s vs All-{visible_n} "
+                            f"{all_row['large_busbw_p50_gb_s']:.2f} GB/s "
+                            f"({ref['small_p50_ms']:.3f} ms vs {all_row['small_p50_ms']:.3f} ms "
+                            f"at {ref['small_size']}). Prefer {n_replicas}x TP={tp_intra} "
+                            f"pinned to {island_lists} when the model fits in {tp_intra} GPUs."
+                        ),
+                    }
+                )
+            else:
+                findings.append(
+                    {
+                        "level": "OK",
+                        "message": (
+                            f"Full-node All-{visible_n} {primary_op} BusBW "
+                            f"({all_row['large_busbw_p50_gb_s']:.2f} GB/s) stays close to "
+                            f"{ref['group']} ({ref['large_busbw_p50_gb_s']:.2f} GB/s); "
+                            f"TP={visible_n} scales cleanly across all GPUs."
+                        ),
+                    }
+                )
         elif best and all_row and best["large_busbw_p50_gb_s"] > 0:
             ratio = all_row["large_busbw_p50_gb_s"] / best["large_busbw_p50_gb_s"]
             findings.append(
@@ -482,9 +476,16 @@ def build_suite_summary(
                 }
             )
 
-    # Check P2P bidir efficiency if present.
     if p2p_result:
-        recs = p2p_result.get("records") or []
+        copies = p2p_result.get("records") or []
+        if any(r["p2p_requested"] and not r["p2p_active"] for r in copies):
+            findings.append(
+                {
+                    "level": "WARN",
+                    "message": "Direct P2P unavailable on one or more tested pairs. Fallback copies excluded from direct bandwidth.",
+                }
+            )
+        recs = [r for r in copies if r["p2p_active"]]
         if recs:
             max_sz = max(r["size_bytes"] for r in recs)
             best_uni = max(
@@ -506,7 +507,7 @@ def build_suite_summary(
                     {
                         "level": "OK",
                         "message": (
-                            f"Peak direct P2P ({best_uni['size_label']}): "
+                            f"Best direct P2P P50 ({best_uni['size_label']}): "
                             f"unidir {best_uni['bw_p50_gb_s']:.2f} GB/s "
                             f"(GPU{best_uni['src']}->GPU{best_uni['dst']}, {best_uni['link']}), "
                             f"bidir {best_bi['bw_p50_gb_s']:.2f} GB/s "

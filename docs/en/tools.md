@@ -105,6 +105,9 @@ aib comm-bench p2p --pairs 0:1,0:2,0:4 --p2p compare --h2d
 
 # Full directed N x N bandwidth matrix
 aib comm-bench p2p --gpus 0-3 --matrix --sizes 128M
+
+# H2D/D2H on one GPU at each requested size
+aib comm-bench p2p --gpus 0 --h2d --sizes 64K,2M --iters 30
 ```
 
 ```bash [4. NCCL Collectives]
@@ -119,6 +122,10 @@ aib comm-bench nccl --gpus all --cumem 0 --env NCCL_DEBUG=WARN
 
 - Supported collectives: `all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all`, `broadcast`, `reduce`, `send_recv`. Bandwidth uses decimal `GB/s = 10^9 bytes/s` and official `nccl-tests` BusBW factors.
 - `--backend auto` discovers native `libnccl.so.2` without importing PyTorch and falls back to `torch.distributed` only when needed.
+- `--gpus` uses visible CUDA ordinals. Both endpoints of each `--pairs` entry must be in the selection. Set `CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER` before launching the command.
+- `--matrix` defaults to unidirectional copies and shows P50 bandwidth at the largest size. Unmeasured directions display `N/A`. `--p2p compare` shows separate grids for each setting. Bidirectional bandwidth counts bytes in both directions over the time taken to complete both copies.
+- NCCL JSON records include `requested_size_bytes` and the measured `size_bytes`. Only `all_gather`, `reduce_scatter`, and `all_to_all` require an element count divisible by the GPU count.
+- `suite --h2d` also works on a single GPU. If P2P or an NCCL group fails, the suite retains the other results and exits with code 1.
 
 | Subcommand / Option | Description |
 | --- | --- |

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -156,6 +157,10 @@ def resolve_nccl_backend(requested: str) -> tuple[str, str | None]:
 
     if importlib.util.find_spec("torch") is not None:
         return "torch", None
+    if requested == "torch":
+        raise CommBenchError(
+            "PyTorch is not installed. Install it or use --backend auto."
+        )
 
     raise CommBenchError(
         "Neither native libnccl.so.2 nor PyTorch is available in this environment. "
@@ -171,12 +176,12 @@ def _find_free_port() -> int:
 
 
 def _align_counts(
-    size_bytes: int, elem_bytes: int, world_size: int
+    size_bytes: int, elem_bytes: int, world_size: int, op: str
 ) -> tuple[int, int, int]:
-    """Return (total_elems, chunk_elems, actual_bytes) cleanly divisible by world_size."""
-    total_elems = max(world_size, size_bytes // elem_bytes)
-    chunk_elems = max(1, total_elems // world_size)
-    total_elems = chunk_elems * world_size
+    """Return total elements, elements per chunk and bytes actually transferred."""
+    parts = world_size if op in {"all_gather", "reduce_scatter", "all_to_all"} else 1
+    chunk_elems = max(1, size_bytes // (elem_bytes * parts))
+    total_elems = chunk_elems * parts
     return total_elems, chunk_elems, total_elems * elem_bytes
 
 
@@ -321,14 +326,15 @@ def _run_native_worker(
     nccl = _NativeNcclLib(lib_path)
 
     ctx = drv.retain_primary_ctx(rank)
-    drv.set_ctx(ctx)
-    stream = drv.create_stream()
-    ev0 = drv.create_event()
-    ev1 = drv.create_event()
+    stream = ev0 = ev1 = None
     comm = ct.c_void_p()
     barrier_buf = sendbuf = recvbuf = None
 
     try:
+        drv.set_ctx(ctx)
+        stream = drv.create_stream()
+        ev0 = drv.create_event()
+        ev1 = drv.create_event()
         if rank == 0:
             uid = NcclUniqueId()
             nccl.check(nccl.lib.ncclGetUniqueId(ct.byref(uid)), "ncclGetUniqueId")
@@ -347,7 +353,9 @@ def _run_native_worker(
             "ncclCommInitRank",
         )
 
-        max_bytes = max(_align_counts(s, elem_bytes, world_size)[2] for s in sizes)
+        max_bytes = max(
+            _align_counts(max(sizes), elem_bytes, world_size, op)[2] for op in ops
+        )
         free_b, total_b = drv.mem_info()
         needed = max_bytes * 2 + VRAM_HEADROOM_BYTES
         if free_b < needed:
@@ -379,7 +387,7 @@ def _run_native_worker(
         for op in ops:
             for req_size in sizes:
                 total_elems, chunk_elems, actual_bytes = _align_counts(
-                    req_size, elem_bytes, world_size
+                    req_size, elem_bytes, world_size, op
                 )
                 chunk_bytes = chunk_elems * elem_bytes
 
@@ -519,7 +527,6 @@ def _run_native_worker(
     finally:
         if comm.value:
             nccl.lib.ncclCommDestroy(comm)
-        drv.set_ctx(ctx)
         drv.destroy_event(ev0)
         drv.destroy_event(ev1)
         drv.destroy_stream(stream)
@@ -547,6 +554,40 @@ def _run_torch_worker(
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
 
+    def prepare(op: str, total: int, chunk: int):
+        # Keep tensors scoped to one case so del fn releases all inputs and outputs.
+        inp = torch.ones(
+            chunk if op == "all_gather" else total, dtype=torch_dtype, device=device
+        )
+        if op == "all_reduce":
+            return partial(dist.all_reduce, inp)
+        if op == "broadcast":
+            return partial(dist.broadcast, inp, src=0)
+        if op == "reduce":
+            return partial(dist.reduce, inp, dst=0)
+
+        out = torch.empty(
+            chunk if op == "reduce_scatter" else total, dtype=torch_dtype, device=device
+        )
+        if op == "all_gather":
+            return partial(dist.all_gather_into_tensor, out, inp)
+        if op == "reduce_scatter":
+            return partial(dist.reduce_scatter_tensor, out, inp)
+        if op == "all_to_all":
+            return partial(dist.all_to_all_single, out, inp)
+        if op == "send_recv":
+            p2p_ops = [
+                dist.P2POp(dist.isend, inp, (rank + 1) % world_size),
+                dist.P2POp(dist.irecv, out, (rank - 1) % world_size),
+            ]
+
+            def send_recv():
+                for req in dist.batch_isend_irecv(p2p_ops):
+                    req.wait()
+
+            return send_recv
+        raise CommBenchError(f"Unsupported op: {op}")
+
     try:
         dist.init_process_group(
             backend="nccl", rank=rank, world_size=world_size, device_id=device
@@ -563,46 +604,9 @@ def _run_torch_worker(
         for op in ops:
             for req_size in sizes:
                 total_elems, chunk_elems, actual_bytes = _align_counts(
-                    req_size, elem_bytes, world_size
+                    req_size, elem_bytes, world_size, op
                 )
-                if op in {"all_reduce", "broadcast", "reduce"}:
-                    buf = torch.ones(total_elems, dtype=torch_dtype, device=device)
-                    if op == "all_reduce":
-                        fn = lambda: dist.all_reduce(buf)
-                    elif op == "broadcast":
-                        fn = lambda: dist.broadcast(buf, src=0)
-                    else:
-                        fn = lambda: dist.reduce(buf, dst=0)
-                elif op == "all_gather":
-                    inp = torch.ones(chunk_elems, dtype=torch_dtype, device=device)
-                    out = torch.empty(total_elems, dtype=torch_dtype, device=device)
-                    fn = lambda: dist.all_gather_into_tensor(out, inp)
-                elif op == "reduce_scatter":
-                    inp = torch.ones(total_elems, dtype=torch_dtype, device=device)
-                    out = torch.empty(chunk_elems, dtype=torch_dtype, device=device)
-                    fn = lambda: dist.reduce_scatter_tensor(out, inp)
-                elif op == "all_to_all":
-                    inp = torch.ones(total_elems, dtype=torch_dtype, device=device)
-                    out = torch.empty(total_elems, dtype=torch_dtype, device=device)
-                    fn = lambda: dist.all_to_all_single(out, inp)
-                elif op == "send_recv":
-                    inp = torch.ones(total_elems, dtype=torch_dtype, device=device)
-                    out = torch.empty(total_elems, dtype=torch_dtype, device=device)
-                    peer_send = (rank + 1) % world_size
-                    peer_recv = (rank - 1 + world_size) % world_size
-                    p2p_ops = [
-                        dist.P2POp(dist.isend, inp, peer_send),
-                        dist.P2POp(dist.irecv, out, peer_recv),
-                    ]
-
-                    def fn():
-                        reqs = dist.batch_isend_irecv(p2p_ops)
-                        for req in reqs:
-                            req.wait()
-
-                else:
-                    raise CommBenchError(f"Unsupported op: {op}")
-
+                fn = prepare(op, total_elems, chunk_elems)
                 coord.request(
                     {"type": "barrier", "rank": rank, "tag": f"pre:{op}:{req_size}"}
                 )
@@ -647,11 +651,7 @@ def _aggregate_rank_results(
     aggregated: list[dict[str, Any]] = []
     for idx, ref in enumerate(ref_list):
         per_rank_times = [rank_records[r][idx]["times_ms"] for r in range(world_size)]
-        num_iters = min(len(t) for t in per_rank_times)
-        max_times = [
-            max(per_rank_times[r][k] for r in range(world_size))
-            for k in range(num_iters)
-        ]
+        max_times = [max(times) for times in zip(*per_rank_times, strict=True)]
         op = ref["op"]
         size_bytes = ref["size_bytes"]
         factor = busbw_factor(op, world_size)
@@ -660,6 +660,7 @@ def _aggregate_rank_results(
             {
                 "op": op,
                 "size_bytes": size_bytes,
+                "requested_size_bytes": ref.get("requested_size_bytes", size_bytes),
                 "size_label": format_size(size_bytes),
                 "dtype": ref["dtype"],
                 "min_ms": alg_stats["min_ms"],
@@ -694,6 +695,7 @@ def _terminate_procs(procs: list[subprocess.Popen]) -> None:
                     p.kill()
                 except OSError:
                     pass
+                p.wait()
 
 
 def resolve_visible_gpu_tokens(
@@ -701,9 +703,11 @@ def resolve_visible_gpu_tokens(
 ) -> list[str]:
     """Map requested CUDA ordinals through an existing CUDA_VISIBLE_DEVICES mask."""
     raw = os.environ.get("CUDA_VISIBLE_DEVICES") if env_visible is None else env_visible
-    if not raw or raw.strip().lower() in {"all", "void", "none"}:
+    if raw is None or raw.strip().lower() == "all":
         return [str(g) for g in gpus]
-    parent_visible = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if raw.strip().lower() in {"", "void", "none", "-1"}:
+        raise CommBenchError("CUDA_VISIBLE_DEVICES exposes no GPUs.")
+    parent_visible = [tok.strip() for tok in raw.split(",")]
     mapped: list[str] = []
     for g in gpus:
         if not 0 <= g < len(parent_visible):
@@ -729,8 +733,12 @@ def run_nccl_benchmark(
 ) -> dict[str, Any]:
     """Launch isolated multi-process NCCL collective workers and aggregate metrics."""
     world_size = len(gpus)
-    if world_size < 2:
-        raise CommBenchError(f"NCCL benchmark requires at least 2 GPUs, got {gpus}.")
+    if world_size < 2 or len(set(gpus)) != world_size:
+        raise CommBenchError(
+            f"NCCL benchmark requires at least 2 distinct GPUs, got {gpus}."
+        )
+    if not (0 < timeout < float("inf")):
+        raise ValueError("--timeout must be finite and > 0")
     if dtype not in DTYPE_SPECS:
         raise ValueError(
             f"Unsupported dtype {dtype!r}; choose from {list(DTYPE_SPECS)}"
@@ -749,15 +757,13 @@ def run_nccl_benchmark(
     if resolved_backend == "torch":
         env["MASTER_ADDR"] = "127.0.0.1"
         env["MASTER_PORT"] = str(_find_free_port())
-    nccl_debug_requested = False
-    if extra_envs:
-        for kv in extra_envs:
-            if "=" not in kv:
-                raise ValueError(f"Invalid --env entry {kv!r}; expected KEY=VALUE")
-            k, v = kv.split("=", 1)
-            env[k] = v
-            if k == "NCCL_DEBUG" and v.strip():
-                nccl_debug_requested = True
+    for kv in extra_envs or ():
+        key, sep, value = kv.partition("=")
+        if not sep or not key.strip():
+            raise ValueError(f"Invalid --env entry {kv!r}; expected KEY=VALUE")
+        if key in {"CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"}:
+            raise ValueError(f"Set {key} before running comm-bench or use --gpus.")
+        env[key] = value
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -776,7 +782,6 @@ def run_nccl_benchmark(
     uid_waiters: list[socket.socket] = []
     barriers: dict[str, list[socket.socket]] = {}
     rank_results: dict[int, list[dict[str, Any]]] = {}
-    worker_error: str | None = None
 
     def _collect_logs(max_lines: int = 12) -> str:
         snippets = []
@@ -817,6 +822,7 @@ def run_nccl_benchmark(
         if lib_path:
             base_cmd.extend(["--lib-path", lib_path])
 
+        deadline = time.monotonic() + timeout
         for rank in range(world_size):
             rank_env = env.copy()
             rank_env["RANK"] = str(rank)
@@ -832,18 +838,14 @@ def run_nccl_benchmark(
             )
             procs.append(proc)
 
-        deadline = time.monotonic() + timeout
         while len(rank_results) < world_size:
-            if time.monotonic() > deadline:
-                _terminate_procs(procs)
-                detail = _collect_logs()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise CommBenchError(
-                    f"NCCL benchmark timed out after {timeout:.0f}s on GPUs {gpus}. "
-                    "Retry with --env NCCL_DEBUG=WARN or --cumem 0."
-                    + (f"\n{detail}" if detail else "")
+                    f"NCCL benchmark timed out after {timeout:g}s on GPUs {gpus}."
                 )
 
-            events = sel.select(timeout=0.2)
+            events = sel.select(timeout=min(0.2, remaining))
             for key, _ in events:
                 if key.fileobj is server:
                     conn, _ = server.accept()
@@ -854,15 +856,11 @@ def run_nccl_benchmark(
 
                 conn = key.fileobj
                 assert isinstance(conn, socket.socket)
-                try:
-                    chunk = conn.recv(65536)
-                except OSError:
-                    chunk = b""
+                chunk = conn.recv(65536)
                 if not chunk:
-                    sel.unregister(conn)
-                    conns.pop(conn, None)
-                    conn.close()
-                    continue
+                    raise CommBenchError(
+                        "NCCL worker disconnected before sending results."
+                    )
 
                 buf = conns[conn]
                 buf.extend(chunk)
@@ -874,14 +872,9 @@ def run_nccl_benchmark(
                         continue
                     msg = json.loads(raw_line.decode("utf-8"))
                     mtype = msg.get("type")
-                    if mtype == "uid":
-                        uid_value = msg["uid"]
-                        uid_waiters.append(conn)
-                        if len(uid_waiters) == world_size:
-                            for w in uid_waiters:
-                                _send_json_line(w, {"uid": uid_value})
-                            uid_waiters.clear()
-                    elif mtype == "wait_uid":
+                    if mtype in {"uid", "wait_uid"}:
+                        if mtype == "uid":
+                            uid_value = msg["uid"]
                         uid_waiters.append(conn)
                         if uid_value is not None and len(uid_waiters) == world_size:
                             for w in uid_waiters:
@@ -897,52 +890,50 @@ def run_nccl_benchmark(
                             barriers.pop(tag, None)
                     elif mtype == "result":
                         rank_results[int(msg["rank"])] = msg["records"]
-                    elif mtype == "error":
-                        worker_error = f"Rank {msg.get('rank')}: {msg.get('message')}"
+                        sel.unregister(conn)
+                        del conns[conn]
+                        conn.close()
                         break
-                if worker_error:
-                    break
+                    elif mtype == "error":
+                        raise CommBenchError(
+                            f"NCCL worker failed: rank {msg['rank']}: {msg['message']}"
+                        )
 
-            if worker_error:
-                _terminate_procs(procs)
-                detail = _collect_logs()
-                raise CommBenchError(
-                    f"NCCL worker failed: {worker_error}\n"
-                    "Tip: retry with --env NCCL_DEBUG=WARN (or --cumem 0 / check /dev/shm)."
-                    + (f"\n{detail}" if detail else "")
-                )
-
-            # Fail fast if any worker died without sending results.
             for idx, p in enumerate(procs):
                 rc = p.poll()
                 if rc is not None and rc != 0:
-                    _terminate_procs(procs)
-                    detail = _collect_logs()
                     raise CommBenchError(
-                        f"NCCL rank {idx} exited with code {rc} on GPUs {gpus}. "
-                        "Tip: retry with --env NCCL_DEBUG=WARN (or --cumem 0 / check /dev/shm)."
-                        + (f"\n{detail}" if detail else "")
+                        f"NCCL rank {idx} exited with code {rc} on GPUs {gpus}."
                     )
 
-        for p in procs:
-            p.wait(timeout=10.0)
-        if nccl_debug_requested and log_files:
+        for idx, p in enumerate(procs):
+            try:
+                rc = p.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired as exc:
+                raise CommBenchError(
+                    f"NCCL rank {idx} timed out after {timeout:g}s on GPUs {gpus}."
+                ) from exc
+            if rc:
+                raise CommBenchError(
+                    f"NCCL rank {idx} exited with code {rc} on GPUs {gpus}."
+                )
+        if env.get("NCCL_DEBUG") and log_files:
             log_files[0].flush()
             log_files[0].seek(0)
             dbg = log_files[0].read().strip()
             if dbg:
                 print(dbg, file=sys.stderr)
-    except KeyboardInterrupt:
-        _terminate_procs(procs)
-        raise
+    except (CommBenchError, OSError) as exc:
+        detail = _collect_logs()
+        raise CommBenchError(
+            f"{exc}\nTip: retry with --env NCCL_DEBUG=WARN or check /dev/shm."
+            + (f"\n{detail}" if detail else "")
+        ) from exc
     finally:
-        for conn in list(conns):
-            try:
-                sel.unregister(conn)
-            except Exception:
-                pass
-            conn.close()
+        _terminate_procs(procs)
         sel.close()
+        for conn in conns:
+            conn.close()
         server.close()
         for lf in log_files:
             try:
@@ -958,7 +949,7 @@ def run_nccl_benchmark(
         "world_size": world_size,
         "ops": list(ops),
         "dtype": dtype,
-        "cumem": cumem,
+        "cumem": env.get("NCCL_CUMEM_HOST_ENABLE", cumem),
         "iters": iters,
         "warmup": warmup,
         "records": records,

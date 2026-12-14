@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from ai_infra_bench.comm_bench.cuda_driver import (
@@ -211,28 +211,26 @@ def parse_topo_matrix(raw_output: str) -> dict[str, Any]:
     cleaned = ANSI_ESCAPE_RE.sub("", raw_output)
     lines = cleaned.splitlines()
 
-    header_tokens: list[str] = []
-    header_line_idx = -1
     gpu_col_indices: dict[int, int] = {}
-    cpu_col_idx: int | None = None
-    numa_col_idx: int | None = None
-
+    cpu_col_idx = numa_col_idx = None
+    header_line_idx = -1
     for line_idx, line in enumerate(lines):
-        if "GPU0" in line and "\t" in line:
-            header_tokens = [c.strip() for c in line.split("\t") if c.strip()]
-        elif re.match(r"^\s*GPU\d+\s+GPU\d+", line):
-            header_tokens = re.split(r"\s{2,}|\t", line.strip())
-        if header_tokens:
-            header_line_idx = line_idx
-            for idx, col in enumerate(header_tokens):
-                m = re.fullmatch(r"GPU(\d+)", col)
-                if m:
-                    gpu_col_indices[int(m.group(1))] = idx
-                elif col.lower() == "cpu affinity":
-                    cpu_col_idx = idx
-                elif col.lower() == "numa affinity":
-                    numa_col_idx = idx
-            break
+        if not re.match(
+            r"^\s*GPU\d+\s+(?:GPU\d+|NIC\d+|CPU\s+Affinity|NUMA\s+Affinity)\b", line
+        ):
+            continue
+        header_line_idx = line_idx
+        # Keep multi-word column names together even if tabs were expanded to spaces.
+        header = " ".join(line.split())
+        columns = re.findall(r"CPU Affinity|NUMA Affinity|GPU NUMA ID|\S+", header)
+        for idx, col in enumerate(columns):
+            if match := re.fullmatch(r"GPU(\d+)", col):
+                gpu_col_indices[int(match.group(1))] = idx
+            elif col == "CPU Affinity":
+                cpu_col_idx = idx
+            elif col == "NUMA Affinity":
+                numa_col_idx = idx
+        break
 
     links: dict[int, dict[int, str]] = {}
     cpu_affinity: dict[int, str] = {}
@@ -245,12 +243,7 @@ def parse_topo_matrix(raw_output: str) -> dict[str, Any]:
             continue
         if stripped.startswith("Legend:"):
             break
-        if "\t" in line:
-            cells = [c.strip() for c in line.split("\t") if c.strip()]
-        else:
-            cells = stripped.split()
-        if not cells:
-            continue
+        cells = stripped.split()
         m = re.fullmatch(r"GPU(\d+)", cells[0])
         if not m:
             continue
@@ -371,48 +364,39 @@ def infer_locality_islands(
 def select_representative_pairs(
     cuda_ids: list[int],
     cuda_links: dict[int, dict[int, str]],
+    islands: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Pick representative GPU pairs covering best intra-link, mid intra-link, and SYS."""
+    """Pick fast and slow local pairs plus a cross-NUMA pair when available."""
     if len(cuda_ids) < 2:
         return []
 
-    candidates: list[tuple[int, int, str, int]] = []
+    locality = {gpu: island["id"] for island in islands or [] for gpu in island["gpus"]}
+    local = []
+    cross = []
     for i_idx, src in enumerate(cuda_ids):
         for dst in cuda_ids[i_idx + 1 :]:
             rel = cuda_links.get(src, {}).get(dst, "N/A")
-            candidates.append((src, dst, rel, link_rank(rel)))
+            pair = {"src": src, "dst": dst, "link": rel}
+            # NVLink may span CPU NUMA nodes without a SYS entry in topo -m.
+            if rel == "SYS" or (
+                rel != "N/A" and locality.get(src) != locality.get(dst)
+            ):
+                cross.append(pair)
+            else:
+                local.append(pair)
 
-    if not candidates:
-        return []
+    def rank(pair):
+        return link_rank(pair["link"])
 
-    selected: list[dict[str, Any]] = []
-    seen_pairs: set[tuple[int, int]] = set()
-
-    def _add(src: int, dst: int, rel: str, role: str) -> None:
-        if (src, dst) in seen_pairs:
-            return
-        seen_pairs.add((src, dst))
-        selected.append({"src": src, "dst": dst, "link": rel, "role": role})
-
-    # 1. Fastest pair (NV# > PIX > PXB > PHB > NODE > SYS)
-    best = max(candidates, key=lambda item: (item[3], -item[0], -item[1]))
-    _add(best[0], best[1], best[2], "best_intra")
-
-    # 2. Distinct slower intra-NUMA tier if present (e.g. PXB when best is PIX)
-    intra_others = [
-        c
-        for c in candidates
-        if is_intra_numa_link(c[2]) and c[2] != best[2] and c[3] < best[3]
-    ]
-    if intra_others:
-        mid = min(intra_others, key=lambda item: (item[3], item[0], item[1]))
-        _add(mid[0], mid[1], mid[2], "intra_other")
-
-    # 3. Cross-NUMA (SYS) pair if present
-    sys_pairs = [c for c in candidates if c[2].upper() == "SYS"]
-    if sys_pairs:
-        sp = min(sys_pairs, key=lambda item: (item[0], item[1]))
-        _add(sp[0], sp[1], sp[2], "cross_numa")
+    best = max(local or cross, key=rank)
+    selected = [{**best, "role": "best_intra"}]
+    known_local = [pair for pair in local if rank(pair)]
+    if known_local:
+        slow = min(known_local, key=rank)
+        if rank(slow) < rank(best):
+            selected.append({**slow, "role": "intra_other"})
+    if local and cross:
+        selected.append({**max(cross, key=rank), "role": "cross_numa"})
 
     return selected
 
@@ -427,7 +411,7 @@ def select_suite_nccl_groups(
     if n < 2:
         return []
 
-    pairs = select_representative_pairs(cuda_ids, cuda_links)
+    pairs = select_representative_pairs(cuda_ids, cuda_links, islands)
     groups: list[dict[str, Any]] = []
     seen_sets: set[tuple[int, ...]] = set()
 
@@ -454,19 +438,19 @@ def select_suite_nccl_groups(
             "best_pair",
         )
 
-    sys_pair = next((p for p in pairs if p["role"] == "cross_numa"), None)
-    if sys_pair:
+    cross_pair = next((p for p in pairs if p["role"] == "cross_numa"), None)
+    if cross_pair:
         _add(
-            [sys_pair["src"], sys_pair["dst"]],
-            f"Cross-NUMA 2-GPU ({sys_pair['link']})",
-            sys_pair["link"],
+            [cross_pair["src"], cross_pair["dst"]],
+            f"Cross-NUMA 2-GPU ({cross_pair['link']})",
+            cross_pair["link"],
             "cross_numa_pair",
         )
 
     # Largest single-NUMA / locality island (e.g., 4 GPUs on an 8-GPU dual-NUMA host).
     if islands:
         largest = max(islands, key=lambda isl: len(isl["gpus"]))
-        if 4 <= len(largest["gpus"]) < n:
+        if 3 <= len(largest["gpus"]) < n:
             _add(
                 largest["gpus"],
                 f"Intra-{largest['label']} {len(largest['gpus'])}-GPU",
@@ -475,11 +459,13 @@ def select_suite_nccl_groups(
             )
 
     # On single-island 8-GPU NVLink systems, add a 4-GPU midpoint for TP=2/4/8 scaling.
-    if n >= 8 and not any(g["role"] == "intra_numa_group" for g in groups):
+    if n >= 8 and len(islands) == 1:
         _add(cuda_ids[:4], "Half-node 4-GPU", "INTRA", "half_node_group")
 
     if n > 2:
-        all_link = "MIXED/SYS" if sys_pair else "INTRA"
+        all_link = "INTRA" if len(islands) == 1 else "MIXED"
+        if cross_pair:
+            all_link = f"MIXED/{cross_pair['link']}"
         _add(cuda_ids, f"All {n}-GPU", all_link, "all_gpus")
 
     return groups
@@ -489,11 +475,10 @@ def collect_environment_info(driver: CudaDriver | None = None) -> dict[str, Any]
     """Collect full read-only GPU status, /dev/shm, topology, P2P, and runtime info."""
     from ai_infra_bench.comm_bench.nccl import discover_nccl_library
 
-    own_driver = driver is None
     cuda_error: str | None = None
     driver_version: str | None = None
     cuda_devices = []
-    if own_driver:
+    if driver is None:
         try:
             driver = CudaDriver()
         except CommBenchError as exc:
@@ -515,19 +500,9 @@ def collect_environment_info(driver: CudaDriver | None = None) -> dict[str, Any]
         for dev in cuda_devices:
             matched = smi_by_bus.get(dev.pci_bus_id)
             if matched is not None:
-                status = GpuStatus(
+                status = replace(
+                    matched,
                     cuda_index=dev.cuda_index,
-                    physical_index=matched.physical_index,
-                    name=matched.name,
-                    pci_bus_id=dev.pci_bus_id,
-                    util_pct=matched.util_pct,
-                    mem_used_mib=matched.mem_used_mib,
-                    mem_total_mib=matched.mem_total_mib,
-                    temp_c=matched.temp_c,
-                    pcie_gen_current=matched.pcie_gen_current,
-                    pcie_gen_max=matched.pcie_gen_max,
-                    pcie_width_current=matched.pcie_width_current,
-                    pcie_width_max=matched.pcie_width_max,
                     numa_node=topo["numa_affinity"].get(matched.physical_index),
                     cpu_affinity=topo["cpu_affinity"].get(matched.physical_index),
                 )
@@ -555,20 +530,13 @@ def collect_environment_info(driver: CudaDriver | None = None) -> dict[str, Any]
             g.cpu_affinity = topo["cpu_affinity"].get(g.physical_index)
             visible_gpus.append(g)
 
-    # Map topology links from physical nvidia-smi GPU IDs to visible CUDA ordinals.
-    cuda_ids = [
-        g.cuda_index if g.cuda_index is not None else g.physical_index
-        for g in visible_gpus
-    ]
+    # nvidia-smi can still list physical devices when CUDA is unavailable.
+    cuda_ids = [dev.cuda_index for dev in cuda_devices]
     phys_by_cuda = {
-        (
-            g.cuda_index if g.cuda_index is not None else g.physical_index
-        ): g.physical_index
-        for g in visible_gpus
+        g.cuda_index: g.physical_index for g in visible_gpus if g.cuda_index is not None
     }
     numa_by_cuda = {
-        (g.cuda_index if g.cuda_index is not None else g.physical_index): g.numa_node
-        for g in visible_gpus
+        g.cuda_index: g.numa_node for g in visible_gpus if g.cuda_index is not None
     }
     cuda_links: dict[int, dict[int, str]] = {}
     for ci in cuda_ids:
@@ -615,6 +583,10 @@ def collect_environment_info(driver: CudaDriver | None = None) -> dict[str, Any]
     rdma_devices = query_rdma_devices()
 
     warnings: list[str] = []
+    if not cuda_ids:
+        warnings.append(cuda_error or "No visible CUDA devices.")
+    if topo.get("error"):
+        warnings.append(f"GPU topology unavailable: {topo['error']}")
     busy_gpus = [g for g in visible_gpus if g.is_busy]
     if busy_gpus:
         busy_desc = ", ".join(
@@ -645,7 +617,9 @@ def collect_environment_info(driver: CudaDriver | None = None) -> dict[str, Any]
         for i_idx, ci in enumerate(cuda_ids):
             for cj in cuda_ids[i_idx + 1 :]:
                 rel = cuda_links.get(ci, {}).get(cj, "")
-                if is_intra_numa_link(rel) and not p2p_matrix.get(ci, {}).get(cj, True):
+                if is_intra_numa_link(rel) and not (
+                    p2p_matrix[ci][cj] and p2p_matrix[cj][ci]
+                ):
                     blocked_intra.append(f"GPU{ci}<->GPU{cj}({rel})")
         if blocked_intra:
             sample = ", ".join(blocked_intra[:4])
@@ -660,7 +634,7 @@ def collect_environment_info(driver: CudaDriver | None = None) -> dict[str, Any]
     return {
         "cuda_driver_api_version": driver_version,
         "cuda_error": cuda_error,
-        "visible_gpu_count": len(visible_gpus),
+        "visible_gpu_count": len(cuda_ids),
         "gpus": [
             {
                 **asdict(g),

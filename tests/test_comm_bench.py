@@ -153,7 +153,7 @@ class FakeCudaLib:
 
     def _alloc_host(self, ptr, nbytes):
         # Allocate a real small buffer so ct.memset doesn't segfault in tests.
-        self._host_buf = ct.create_string_buffer(max(1, min(nbytes, 1024 * 1024)))
+        self._host_buf = ct.create_string_buffer(nbytes)
         return _write_val(ptr, ct.addressof(self._host_buf))
 
     def _alloc_handle(self, ptr, flags):
@@ -210,7 +210,8 @@ def test_parse_gpu_list_and_pairs():
     assert len(cb_cli.parse_pairs_spec(None, [0, 1, 2], matrix=True)) == 6
 
 
-def test_parse_ops_and_visible_gpu_mapping():
+def test_parse_ops_and_visible_gpu_mapping(monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     assert cb_cli.parse_ops_spec("all_reduce,all_to_all,all_reduce") == [
         "all_reduce",
         "all_to_all",
@@ -229,6 +230,8 @@ def test_parse_ops_and_visible_gpu_mapping():
     ]
     with pytest.raises(cd.CommBenchError):
         cb_nccl.resolve_visible_gpu_tokens([4], env_visible="4,5,6,7")
+    with pytest.raises(cd.CommBenchError):
+        cb_nccl.resolve_visible_gpu_tokens([0], env_visible="")
 
 
 def test_normalize_pci_bus_id():
@@ -283,6 +286,47 @@ def test_parse_topo_nvlink_with_nic_column():
     assert (
         cb_topo.link_rank("NV18") > cb_topo.link_rank("NV12") > cb_topo.link_rank("PIX")
     )
+
+
+def test_nvlink_group_selection_respects_numa_affinity():
+    topo = cb_topo.parse_topo_matrix(NVLINK_4GPU_WITH_NIC_TOPO)
+    ids, links = topo["gpu_ids"], topo["links"]
+    islands = cb_topo.infer_locality_islands(ids, links, {0: 0, 1: 1, 2: 0, 3: 1})
+    groups = cb_topo.select_suite_nccl_groups(ids, links, islands)
+    assert [(g["role"], g["gpus"]) for g in groups] == [
+        ("best_pair", [0, 2]),
+        ("cross_numa_pair", [0, 1]),
+        ("all_gpus", [0, 1, 2, 3]),
+    ]
+
+
+def test_topo_space_separated_nonzero_indices():
+    topo = cb_topo.parse_topo_matrix(
+        " GPU2 GPU5 CPU Affinity NUMA Affinity GPU NUMA ID\n"
+        "GPU2 X SYS 0-15 0 N/A\nGPU5 SYS X 16-31 1 N/A\n"
+    )
+    assert topo["links"][2] == {2: "X", 5: "SYS"}
+    assert topo["numa_affinity"] == {2: 0, 5: 1}
+
+
+def test_info_does_not_count_physical_gpus_as_cuda_devices(monkeypatch):
+    monkeypatch.setattr(
+        cb_topo, "CudaDriver", lambda: cd.CudaDriver(FakeCudaLib(count=0))
+    )
+    gpu = cb_topo.GpuStatus(
+        None, 4, "L40", "0000:01:00.0", 0, 0, 4096, 35, 1, 4, 16, 16
+    )
+    with (
+        patch.object(cb_topo, "query_nvidia_smi_gpus", return_value=[gpu]),
+        patch.object(
+            cb_topo, "query_topology", return_value=cb_topo.parse_topo_matrix("")
+        ),
+        patch.object(cb_nccl, "discover_nccl_library", return_value={}),
+    ):
+        env = cb_topo.collect_environment_info()
+    assert env["visible_gpu_count"] == 0
+    assert env["topology"]["cuda_ids"] == []
+    assert env["warnings"]
 
 
 def test_infer_locality_islands_without_numa_column():
@@ -416,6 +460,51 @@ def test_p2p_vram_guard():
         )
 
 
+def test_p2p_partial_context_failure_releases_previous_gpu():
+    drv = cd.CudaDriver(FakeCudaLib())
+    with (
+        patch.object(
+            drv, "retain_primary_ctx", side_effect=[object(), cd.CommBenchError("busy")]
+        ),
+        patch.object(drv, "release_primary_ctx") as release,
+        pytest.raises(cd.CommBenchError, match="busy"),
+    ):
+        cb_p2p.run_p2p_benchmark([(0, 1)], [1024], driver=drv)
+    release.assert_called_once_with(0)
+
+
+def test_p2p_matrix_only_shows_measured_directions(capsys):
+    lib = FakeCudaLib(elapsed_ms_fn=iter([1.0, 2.0]).__next__)
+    result = cb_p2p.run_p2p_benchmark(
+        [(0, 1)],
+        [1_000_000],
+        mode="unidir",
+        p2p_mode="compare",
+        iters=1,
+        warmup=0,
+        driver=cd.CudaDriver(lib),
+    )
+    cb_report.print_p2p_report(result, show_matrix=True)
+    output = capsys.readouterr().out
+    assert output.count("P2P BW Matrix") == 2
+    reverse_rows = [line for line in output.splitlines() if line.startswith("| GPU1 ")]
+    assert len(reverse_rows) == 2
+    assert all("N/A" in row for row in reverse_rows)
+
+
+def test_suite_does_not_report_host_staged_copies_as_direct():
+    result = cb_p2p.run_p2p_benchmark(
+        [(0, 1)],
+        [1024],
+        iters=1,
+        warmup=0,
+        driver=cd.CudaDriver(FakeCudaLib(p2p_allowed=False)),
+    )
+    summary = cb_report.build_suite_summary({}, result, [])
+    assert any(item["level"] == "WARN" for item in summary["findings"])
+    assert not any(item["level"] == "OK" for item in summary["findings"])
+
+
 def test_nccl_busbw_factors_and_version_decode():
     assert cb_nccl.busbw_factor("all_reduce", 4) == pytest.approx(1.5)
     assert cb_nccl.busbw_factor("all_reduce", 8) == pytest.approx(1.75)
@@ -429,6 +518,15 @@ def test_nccl_busbw_factors_and_version_decode():
     assert cb_nccl.decode_nccl_version(23004) == "2.30.4"
     assert cb_nccl.decode_nccl_version(21803) == "2.18.3"
     assert cb_nccl.decode_nccl_version(2708) == "2.7.8"
+
+
+@pytest.mark.parametrize("op", cb_nccl.SUPPORTED_OPS)
+def test_nccl_aligns_only_partitioned_operations(op):
+    elems, chunk, actual = cb_nccl._align_counts(8, 2, 3, op)
+    if op in {"all_gather", "reduce_scatter", "all_to_all"}:
+        assert (elems, chunk, actual) == (3, 1, 6)
+    else:
+        assert (elems, actual) == (4, 8)
 
 
 def test_nccl_rank_aggregation_uses_per_iter_max():
@@ -462,6 +560,39 @@ def test_nccl_rank_aggregation_uses_per_iter_max():
     assert row["algbw_p50_gb_s"] == pytest.approx(expected_algbw)
     # world_size=2 -> all_reduce BusBW factor = 2*(2-1)/2 = 1.0
     assert row["busbw_p50_gb_s"] == pytest.approx(expected_algbw)
+
+
+def test_nccl_partial_launch_failure_reaps_workers(monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    with (
+        patch.object(cb_nccl, "resolve_nccl_backend", return_value=("nccl", "fake")),
+        patch.object(cb_nccl.subprocess, "Popen") as launch,
+        pytest.raises(cd.CommBenchError, match="launch failed"),
+    ):
+        worker = launch.return_value
+        worker.poll.return_value = None
+        launch.side_effect = [worker, OSError("launch failed")]
+        cb_nccl.run_nccl_benchmark([0, 1], ["all_reduce"], [1024])
+    worker.terminate.assert_called_once()
+    worker.wait.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["=empty", "INVALID", "CUDA_VISIBLE_DEVICES=2,3", "CUDA_DEVICE_ORDER=PCI_BUS_ID"],
+)
+def test_nccl_bad_worker_env_cannot_change_gpu_selection(entry, monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    with (
+        patch.object(cb_nccl, "resolve_nccl_backend", return_value=("nccl", "fake")),
+        patch.object(
+            cb_nccl.subprocess,
+            "Popen",
+            side_effect=AssertionError("unexpected worker launch"),
+        ),
+        pytest.raises(ValueError),
+    ):
+        cb_nccl.run_nccl_benchmark([0, 1], ["all_reduce"], [1024], extra_envs=[entry])
 
 
 def test_resolve_nccl_backend_selection():
@@ -514,6 +645,98 @@ def test_resolve_nccl_backend_selection():
 # =========================
 # Suite diagnosis & CLI tests
 # =========================
+@pytest.mark.parametrize("cmd", ["p2p", "suite"])
+def test_cli_single_gpu_host_transfers(cmd, capsys):
+    lib = FakeCudaLib(count=1)
+    env = {
+        "warnings": [],
+        "visible_gpu_count": 1,
+        "topology": {"cuda_ids": [0], "links": {}, "islands": []},
+    }
+    with (
+        patch.object(cd, "CudaDriver", return_value=cd.CudaDriver(lib)),
+        patch.object(cb_topo, "collect_environment_info", return_value=env),
+    ):
+        rc = aib_main(
+            [
+                "gpu-comm",
+                cmd,
+                "--h2d",
+                "--sizes",
+                "1K,2K",
+                "--warmup",
+                "1",
+                "--iters",
+                "21",
+                "--json",
+            ]
+        )
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)["p2p"]
+    assert report["records"] == []
+    assert [(r["direction"], r["size_bytes"]) for r in report["h2d_d2h"]] == [
+        ("H2D", 1024),
+        ("D2H", 1024),
+        ("H2D", 2048),
+        ("D2H", 2048),
+    ]
+    assert lib.htod_calls == lib.dtoh_calls == 44
+
+
+@pytest.mark.parametrize(
+    "args", [["--gpus", "0"], ["--pairs", ""], ["--pairs", "0:1", "--gpus", "0"]]
+)
+def test_cli_rejects_empty_or_conflicting_gpu_selection(args, capsys):
+    with (
+        patch.object(cd, "CudaDriver", return_value=cd.CudaDriver(FakeCudaLib())),
+        patch.object(
+            cb_topo,
+            "collect_environment_info",
+            return_value={"warnings": [], "topology": {"links": {}}},
+        ),
+    ):
+        assert aib_main(["comm-bench", "p2p", *args]) == 1
+    assert "comm-bench:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "0"])
+def test_cli_rejects_invalid_timeout(value):
+    with (
+        patch.object(
+            cd, "CudaDriver", side_effect=AssertionError("unexpected CUDA init")
+        ),
+        pytest.raises(SystemExit) as exc,
+    ):
+        cb_cli.main(["nccl", "--timeout", value])
+    assert exc.value.code == 2
+
+
+def test_cli_output_io_error(tmp_path, capsys):
+    with patch.object(cb_topo, "collect_environment_info", return_value={}):
+        assert cb_cli.main(["info", "-o", str(tmp_path)]) == 1
+    assert str(tmp_path) in capsys.readouterr().err
+
+
+def test_suite_keeps_nccl_results_after_p2p_failure(capsys):
+    env = {
+        "warnings": [],
+        "visible_gpu_count": 2,
+        "topology": {"cuda_ids": [0, 1], "links": {}, "islands": []},
+    }
+    with (
+        patch.object(cd, "CudaDriver"),
+        patch.object(cb_topo, "collect_environment_info", return_value=env),
+        patch.object(
+            cb_p2p, "run_p2p_benchmark", side_effect=cd.CommBenchError("P2P error")
+        ),
+        patch.object(cb_nccl, "run_nccl_benchmark", return_value={"records": []}),
+    ):
+        assert cb_cli.main(["suite", "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["p2p_error"] == "P2P error"
+    assert payload["nccl_groups"][0]["result"] == {"records": []}
+
+
 def test_suite_summary_dual_numa_recommendation():
     env = {
         "visible_gpu_count": 8,
@@ -568,6 +791,10 @@ def test_suite_summary_dual_numa_recommendation():
     assert "Cross-NUMA" in messages
     assert "2x TP=4" in messages
     assert "[0,1,2,3] & [4,5,6,7]" in messages
+
+    nccl_runs[2]["error"] = "timeout"
+    summary = cb_report.build_suite_summary(env, None, nccl_runs)
+    assert not any("TP=4" in item["message"] for item in summary["findings"])
 
 
 def test_cli_info_json_and_file_output(tmp_path, capsys):

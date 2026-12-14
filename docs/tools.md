@@ -104,6 +104,9 @@ aib comm-bench p2p --pairs 0:1,0:2,0:4 --p2p compare --h2d
 
 # 输出完整 N x N 物理带宽矩阵
 aib comm-bench p2p --gpus 0-3 --matrix --sizes 128M
+
+# 单卡按指定大小和轮次测试 H2D/D2H
+aib comm-bench p2p --gpus 0 --h2d --sizes 64K,2M --iters 30
 ```
 
 ```bash [4. NCCL 集合通信压测]
@@ -118,6 +121,10 @@ aib comm-bench nccl --gpus all --cumem 0 --env NCCL_DEBUG=WARN
 
 - 支持算子：`all_reduce`、`all_gather`、`reduce_scatter`、`all_to_all`、`broadcast`、`reduce`、`send_recv`；带宽统一采用十进制 `GB/s = 10^9 bytes/s` 与 `nccl-tests` / `nvbandwidth` 口径一致。
 - 默认优先加载系统或虚拟环境内的原生 `libnccl.so.2`（不导入 PyTorch），若未找到则自动回退到 `torch.distributed`，也可通过 `--backend nccl|torch` 显式指定。
+- `--gpus` 使用当前进程可见的 CUDA 序号，`--pairs` 中的两张卡都要包含在所选范围内。请在启动命令前设置 `CUDA_VISIBLE_DEVICES` 和 `CUDA_DEVICE_ORDER`。
+- `--matrix` 默认测单向传输，按最大尺寸展示 P50 带宽。未测方向显示 `N/A`，`--p2p compare` 分表展示开关两种结果。双向带宽按两个方向的总字节数除以两次拷贝全部完成的耗时计算。
+- NCCL 的 JSON 记录同时包含请求大小 `requested_size_bytes` 和实际大小 `size_bytes`。仅 `all_gather`、`reduce_scatter` 和 `all_to_all` 要求元素数能被卡数整除。
+- `suite` 在单卡上仍可通过 `--h2d` 测试主机传输。若 P2P 或某个 NCCL 组测试失败，命令保留其余结果并返回退出码 1。
 
 | 子命令 / 选项 | 说明 |
 | --- | --- |

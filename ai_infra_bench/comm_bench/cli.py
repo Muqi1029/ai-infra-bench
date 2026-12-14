@@ -1,27 +1,29 @@
-"""Stdlib-only CLI entry point for `aib comm-bench` (lazy imports)."""
+"""Stdlib-only CLI entry point for `aib comm-bench` (loaded on demand)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Sequence
+
+from ai_infra_bench.comm_bench import (
+    CommBenchError,
+    cuda_driver,
+    nccl,
+    p2p,
+    report,
+    topology,
+)
 
 DEFAULT_SIZES = "64K,2M,128M"
 DEFAULT_ITERS = 30
 DEFAULT_WARMUP = 5
 DEFAULT_TIMEOUT = 120.0
-SUPPORTED_OPS = (
-    "all_reduce",
-    "all_gather",
-    "reduce_scatter",
-    "all_to_all",
-    "broadcast",
-    "reduce",
-    "send_recv",
-)
-SUPPORTED_DTYPES = ("fp16", "bf16", "fp32", "int8")
+SUPPORTED_OPS = nccl.SUPPORTED_OPS
+SUPPORTED_DTYPES = tuple(nccl.DTYPE_SPECS)
 
 
 def parse_gpu_list(spec: str, available_count: int) -> list[int]:
@@ -61,7 +63,7 @@ def parse_pairs_spec(
     gpus: list[int],
     matrix: bool = False,
 ) -> list[tuple[int, int]]:
-    if pairs_str:
+    if pairs_str is not None:
         pairs: list[tuple[int, int]] = []
         for token in pairs_str.split(","):
             token = token.strip()
@@ -70,7 +72,10 @@ def parse_pairs_spec(
             if ":" not in token:
                 raise ValueError(f"Invalid pair {token!r}; expected SRC:DST like 0:1")
             a_s, b_s = token.split(":", 1)
-            pairs.append((int(a_s), int(b_s)))
+            src, dst = int(a_s), int(b_s)
+            if src not in gpus or dst not in gpus:
+                raise ValueError(f"Pair {token!r} is outside the selected GPUs {gpus}")
+            pairs.append((src, dst))
         if not pairs:
             raise ValueError("--pairs must not be empty")
         return pairs
@@ -94,14 +99,14 @@ def parse_ops_spec(raw: str) -> list[str]:
 
 
 def _emit_output(payload: dict[str, Any], args, render_fn) -> None:
+    if args.output or args.json:
+        encoded = json.dumps(payload, indent=2, ensure_ascii=False)
     if args.output:
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        out_path.write_text(encoded + "\n", encoding="utf-8")
     if args.json:
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        print(encoded)
     else:
         render_fn()
         if args.output:
@@ -109,92 +114,51 @@ def _emit_output(payload: dict[str, Any], args, render_fn) -> None:
 
 
 def _cmd_info(args) -> int:
-    from ai_infra_bench.comm_bench.report import print_info_report
-    from ai_infra_bench.comm_bench.topology import collect_environment_info
-
-    env = collect_environment_info()
-    _emit_output(env, args, lambda: print_info_report(env))
+    env = topology.collect_environment_info()
+    _emit_output(env, args, lambda: report.print_info_report(env))
     return 0
 
 
 def _cmd_p2p(args) -> int:
-    from ai_infra_bench.comm_bench.cuda_driver import CommBenchError, CudaDriver
-    from ai_infra_bench.comm_bench.p2p import run_p2p_benchmark
-    from ai_infra_bench.comm_bench.report import (
-        print_p2p_report,
-        print_units_footer,
-        print_warnings,
-    )
-    from ai_infra_bench.comm_bench.topology import (
-        collect_environment_info,
-        parse_sizes_list,
-    )
-
-    sizes = parse_sizes_list(args.sizes)
-    drv = CudaDriver()
-    count = drv.device_count()
-    if count < 2 and not args.h2d:
+    sizes = topology.parse_sizes_list(args.sizes)
+    drv = cuda_driver.CudaDriver()
+    gpus = parse_gpu_list(args.gpus, drv.device_count())
+    pairs = parse_pairs_spec(args.pairs, gpus, matrix=args.matrix)
+    if not gpus:
+        raise CommBenchError("No visible CUDA devices.")
+    if not pairs and not args.h2d:
         raise CommBenchError(
-            f"P2P benchmark requires at least 2 visible GPUs (found {count}). "
-            "Pass --h2d to test Host<->Device PCIe bandwidth on a single GPU."
+            "P2P requires at least 2 selected GPUs. Pass --h2d for host transfers on a single GPU."
         )
 
-    env = collect_environment_info(driver=drv)
-    selected_gpus = parse_gpu_list(args.gpus, count)
-    pairs = (
-        parse_pairs_spec(args.pairs, selected_gpus, matrix=args.matrix)
-        if count >= 2
-        else []
-    )
-    mode = "unidir" if args.matrix and args.mode == "both" else args.mode
-    result = run_p2p_benchmark(
+    env = topology.collect_environment_info(driver=drv)
+    result = p2p.run_p2p_benchmark(
         pairs=pairs,
         sizes=sizes,
-        mode=mode,
+        mode=args.mode or ("unidir" if args.matrix else "both"),
         p2p_mode=args.p2p,
         iters=args.iters,
         warmup=args.warmup,
         links=env["topology"]["links"],
         include_h2d=args.h2d,
-        h2d_gpus=selected_gpus,
+        h2d_gpus=gpus,
         driver=drv,
     )
     payload = {"environment_warnings": env["warnings"], "p2p": result}
 
     def _render() -> None:
-        print_warnings(env["warnings"])
-        print_p2p_report(result, show_matrix=args.matrix)
-        print_units_footer()
+        report.print_warnings(env["warnings"])
+        report.print_p2p_report(result, show_matrix=args.matrix)
+        report.print_units_footer()
 
     _emit_output(payload, args, _render)
     return 0
 
 
-def _cmd_nccl(args) -> int:
-    from ai_infra_bench.comm_bench.cuda_driver import CommBenchError, CudaDriver
-    from ai_infra_bench.comm_bench.nccl import run_nccl_benchmark
-    from ai_infra_bench.comm_bench.report import (
-        print_nccl_report,
-        print_units_footer,
-        print_warnings,
-    )
-    from ai_infra_bench.comm_bench.topology import (
-        collect_environment_info,
-        parse_sizes_list,
-    )
-
-    ops = parse_ops_spec(args.op)
-    sizes = parse_sizes_list(args.sizes)
-    drv = CudaDriver()
-    count = drv.device_count()
-    if count < 2:
-        raise CommBenchError(
-            f"NCCL benchmark requires at least 2 visible GPUs (found {count})."
-        )
-    gpus = parse_gpu_list(args.gpus, count)
-    env = collect_environment_info(driver=drv)
-
-    result = run_nccl_benchmark(
+def _run_nccl(
+    args, gpus: list[int], ops: list[str], sizes: list[int]
+) -> dict[str, Any]:
+    return nccl.run_nccl_benchmark(
         gpus=gpus,
         ops=ops,
         sizes=sizes,
@@ -206,116 +170,89 @@ def _cmd_nccl(args) -> int:
         extra_envs=args.env,
         timeout=args.timeout,
     )
+
+
+def _cmd_nccl(args) -> int:
+    ops = parse_ops_spec(args.op)
+    sizes = topology.parse_sizes_list(args.sizes)
+    drv = cuda_driver.CudaDriver()
+    gpus = parse_gpu_list(args.gpus, drv.device_count())
+    if len(gpus) < 2:
+        raise CommBenchError(f"NCCL requires at least 2 selected GPUs, got {gpus}.")
+    env = topology.collect_environment_info(driver=drv)
+    result = _run_nccl(args, gpus, ops, sizes)
     payload = {"environment_warnings": env["warnings"], "nccl": result}
 
     def _render() -> None:
-        print_warnings(env["warnings"])
-        print_nccl_report(result)
-        print_units_footer()
+        report.print_warnings(env["warnings"])
+        report.print_nccl_report(result)
+        report.print_units_footer()
 
     _emit_output(payload, args, _render)
     return 0
 
 
 def _cmd_suite(args) -> int:
-    from ai_infra_bench.comm_bench.cuda_driver import CommBenchError, CudaDriver
-    from ai_infra_bench.comm_bench.nccl import run_nccl_benchmark
-    from ai_infra_bench.comm_bench.p2p import run_p2p_benchmark
-    from ai_infra_bench.comm_bench.report import (
-        build_suite_summary,
-        print_info_report,
-        print_nccl_report,
-        print_p2p_report,
-        print_suite_summary,
-        print_units_footer,
-    )
-    from ai_infra_bench.comm_bench.topology import (
-        collect_environment_info,
-        parse_sizes_list,
-        select_representative_pairs,
-        select_suite_nccl_groups,
-    )
-
     ops = parse_ops_spec(args.op)
-    sizes = parse_sizes_list(args.sizes)
-    drv = CudaDriver()
-    env = collect_environment_info(driver=drv)
-
+    sizes = topology.parse_sizes_list(args.sizes)
+    drv = cuda_driver.CudaDriver()
+    env = topology.collect_environment_info(driver=drv)
     if not args.json:
-        print_info_report(env)
+        report.print_info_report(env)
 
-    cuda_ids = env["topology"]["cuda_ids"]
-    links_str = env["topology"]["links"]
+    topo = env["topology"]
+    cuda_ids = topo["cuda_ids"]
+    if not cuda_ids:
+        raise CommBenchError("No visible CUDA devices.")
     cuda_links = {
-        int(k): {int(k2): v2 for k2, v2 in v.items()} for k, v in links_str.items()
+        int(src): {int(dst): link for dst, link in row.items()}
+        for src, row in topo["links"].items()
     }
-    islands = env["topology"]["islands"]
 
-    if len(cuda_ids) < 2:
-        payload = {
-            "info": env,
-            "p2p": None,
-            "nccl_groups": [],
-            "summary": {
-                "comparison": [],
-                "findings": [
-                    {
-                        "level": "WARN",
-                        "message": f"Only {len(cuda_ids)} visible GPU(s); skipping multi-GPU benchmarks.",
-                    }
-                ],
-            },
-        }
-        _emit_output(payload, args, lambda: print_suite_summary(payload["summary"]))
-        return 0
-
-    p2p_result = None
+    pairs = []
     if not args.skip_p2p:
-        rep_pairs = select_representative_pairs(cuda_ids, cuda_links)
-        pair_tuples = [(p["src"], p["dst"]) for p in rep_pairs] or [
-            (cuda_ids[0], cuda_ids[1])
+        pairs = [
+            (pair["src"], pair["dst"])
+            for pair in topology.select_representative_pairs(
+                cuda_ids, cuda_links, topo["islands"]
+            )
         ]
-        p2p_result = run_p2p_benchmark(
-            pairs=pair_tuples,
-            sizes=sizes,
-            mode="both",
-            p2p_mode="enable",
-            iters=args.iters,
-            warmup=args.warmup,
-            links=links_str,
-            include_h2d=args.h2d,
-            h2d_gpus=cuda_ids,
-            driver=drv,
-        )
-        if not args.json:
-            print_p2p_report(p2p_result)
+    p2p_result = None
+    p2p_error = None
+    if pairs or args.h2d:
+        try:
+            p2p_result = p2p.run_p2p_benchmark(
+                pairs=pairs,
+                sizes=sizes,
+                iters=args.iters,
+                warmup=args.warmup,
+                links=topo["links"],
+                include_h2d=args.h2d,
+                h2d_gpus=cuda_ids,
+                driver=drv,
+            )
+        except CommBenchError as exc:
+            p2p_error = str(exc)
+        if not args.json and p2p_result:
+            report.print_p2p_report(p2p_result)
 
     nccl_runs: list[dict[str, Any]] = []
     if not args.skip_nccl:
-        groups = select_suite_nccl_groups(cuda_ids, cuda_links, islands)
+        groups = topology.select_suite_nccl_groups(
+            cuda_ids, cuda_links, topo["islands"]
+        )
         for idx, grp in enumerate(groups, start=1):
             entry: dict[str, Any] = {**grp, "ops": ops}
             try:
-                res = run_nccl_benchmark(
-                    gpus=grp["gpus"],
-                    ops=ops,
-                    sizes=sizes,
-                    dtype=args.dtype,
-                    iters=args.iters,
-                    warmup=args.warmup,
-                    backend=args.backend,
-                    cumem=args.cumem,
-                    extra_envs=args.env,
-                    timeout=args.timeout,
-                )
+                res = _run_nccl(args, grp["gpus"], ops, sizes)
                 entry["result"] = res
                 if not args.json:
                     gpu_str = ",".join(str(g) for g in grp["gpus"])
                     title = (
                         f"Group {idx}: {grp['name']} | GPUs=[{gpu_str}] | "
-                        f"dtype={args.dtype} | backend={res['backend']} | cumem={args.cumem}"
+                        f"dtype={args.dtype} | backend={res['backend']} | cumem={res['cumem']}"
                     )
-                    print_nccl_report(res, title=title)
+                    report.print_nccl_report(res, title=title)
             except CommBenchError as exc:
                 entry["error"] = str(exc)
                 if not args.json:
@@ -324,21 +261,32 @@ def _cmd_suite(args) -> int:
                     )
             nccl_runs.append(entry)
 
-    summary = build_suite_summary(env, p2p_result, nccl_runs)
+    summary = report.build_suite_summary(env, p2p_result, nccl_runs)
     payload = {
         "info": env,
         "p2p": p2p_result,
         "nccl_groups": nccl_runs,
         "summary": summary,
     }
+    if len(cuda_ids) == 1:
+        summary["findings"].append(
+            {
+                "level": "WARN",
+                "message": "Only 1 visible GPU; skipping multi-GPU benchmarks.",
+            }
+        )
+    if p2p_error:
+        payload["p2p_error"] = p2p_error
+        summary["findings"].append(
+            {"level": "WARN", "message": f"P2P failed: {p2p_error}"}
+        )
 
     def _render_tail() -> None:
-        print_suite_summary(summary)
-        print_units_footer()
+        report.print_suite_summary(summary)
+        report.print_units_footer()
 
     _emit_output(payload, args, _render_tail)
-    failed = any(run.get("error") for run in nccl_runs)
-    return 1 if failed else 0
+    return int(bool(p2p_error) or any(run.get("error") for run in nccl_runs))
 
 
 def _add_output_args(parser: argparse.ArgumentParser) -> None:
@@ -440,7 +388,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_p2p.add_argument(
         "--gpus",
         default="all",
-        help="GPU ordinals to include when --pairs is omitted (e.g. all, 0,1,2,3, 0-3; default: all)",
+        help="GPU ordinals for pair selection and host transfers (e.g. all, 0,1,2,3, 0-3; default: all)",
     )
     p_p2p.add_argument(
         "--pairs",
@@ -449,9 +397,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_p2p.add_argument(
         "--mode",
-        default="both",
         choices=["unidir", "bidir", "both"],
-        help="Transfer direction mode (default: both)",
+        help="Transfer direction mode (default: unidir with --matrix, both otherwise)",
     )
     p_p2p.add_argument(
         "--p2p",
@@ -462,7 +409,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_p2p.add_argument(
         "--matrix",
         action="store_true",
-        help="Benchmark full directed N x N pair matrix and render bandwidth grid",
+        help="Show P50 bandwidth grids at the largest size (all directed pairs unless --pairs is set)",
     )
     p_p2p.add_argument(
         "--h2d",
@@ -521,14 +468,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--iters must be >= 1")
     if hasattr(args, "warmup") and args.warmup < 0:
         parser.error("--warmup must be >= 0")
-    if hasattr(args, "timeout") and args.timeout <= 0:
-        parser.error("--timeout must be > 0")
-
-    from ai_infra_bench.comm_bench.cuda_driver import CommBenchError
+    if hasattr(args, "timeout") and not (0 < args.timeout < math.inf):
+        parser.error("--timeout must be finite and > 0")
 
     try:
         return args._handler(args)
-    except (CommBenchError, ValueError) as exc:
+    except (CommBenchError, ValueError, OSError) as exc:
         print(f"comm-bench: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

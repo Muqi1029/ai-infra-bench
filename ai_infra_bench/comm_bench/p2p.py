@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from typing import Any
 
 from ai_infra_bench.comm_bench.cuda_driver import CommBenchError, CudaDriver
@@ -70,7 +71,8 @@ def _configure_peer_access(
         ok_ab = driver.enable_peer_access(ctx_dst)
         driver.set_ctx(ctx_dst)
         ok_ba = driver.enable_peer_access(ctx_src)
-        return True, bool(ok_ab and ok_ba)
+        if ok_ab and ok_ba:
+            return True, True
 
     # Explicitly disable peer access so we measure host-staged transfer when requested.
     driver.set_ctx(ctx_src)
@@ -80,7 +82,7 @@ def _configure_peer_access(
     return can_peer, False
 
 
-def _bench_pair_unidir(
+def _bench_pair(
     driver: CudaDriver,
     src: int,
     dst: int,
@@ -89,128 +91,62 @@ def _bench_pair_unidir(
     size_bytes: int,
     iters: int,
     warmup: int,
+    bidir: bool,
 ) -> list[float]:
-    buf_src = buf_dst = None
-    stream = ev_start = ev_end = None
-    try:
-        driver.set_ctx(ctx_src)
-        _check_vram(driver, src, size_bytes)
-        buf_src = driver.alloc_device(size_bytes, fill_byte=0x3C)
-        stream = driver.create_stream()
-        ev_start = driver.create_event()
-        ev_end = driver.create_event()
-
-        driver.set_ctx(ctx_dst)
-        _check_vram(driver, dst, size_bytes)
-        buf_dst = driver.alloc_device(size_bytes, fill_byte=0x00)
-
-        driver.set_ctx(ctx_src)
-        for _ in range(warmup):
-            driver.memcpy_peer_async(
-                buf_dst, ctx_dst, buf_src, ctx_src, size_bytes, stream
-            )
-        driver.stream_synchronize(stream)
-
-        times_ms: list[float] = []
-        for _ in range(iters):
-            driver.record_event(ev_start, stream)
-            driver.memcpy_peer_async(
-                buf_dst, ctx_dst, buf_src, ctx_src, size_bytes, stream
-            )
-            driver.record_event(ev_end, stream)
-            driver.synchronize_event(ev_end)
-            times_ms.append(driver.elapsed_ms(ev_start, ev_end))
-        return times_ms
-    finally:
-        driver.set_ctx(ctx_src)
-        driver.destroy_event(ev_start)
-        driver.destroy_event(ev_end)
-        driver.destroy_stream(stream)
-        driver.free_device(buf_src)
-        driver.set_ctx(ctx_dst)
-        driver.free_device(buf_dst)
-
-
-def _bench_pair_bidir(
-    driver: CudaDriver,
-    src: int,
-    dst: int,
-    ctx_src,
-    ctx_dst,
-    size_bytes: int,
-    iters: int,
-    warmup: int,
-) -> list[float]:
+    """Time the whole transfer on the source GPU, including both streams for bidir."""
+    needed = size_bytes * (2 if bidir else 1)
     src_a = dst_a = src_b = dst_b = None
-    stream_a = stream_b = None
-    ev_a0 = ev_a1 = ev_b0 = ev_b1 = None
+    stream_a = stream_b = start = end = done_b = None
     try:
         driver.set_ctx(ctx_src)
-        _check_vram(driver, src, size_bytes * 2)
+        _check_vram(driver, src, needed)
         src_a = driver.alloc_device(size_bytes, fill_byte=0x3C)
-        dst_a = driver.alloc_device(size_bytes, fill_byte=0x00)
+        if bidir:
+            dst_a = driver.alloc_device(size_bytes, fill_byte=0x00)
         stream_a = driver.create_stream()
-        ev_a0 = driver.create_event()
-        ev_a1 = driver.create_event()
+        start = driver.create_event()
+        end = driver.create_event()
 
         driver.set_ctx(ctx_dst)
-        _check_vram(driver, dst, size_bytes * 2)
-        src_b = driver.alloc_device(size_bytes, fill_byte=0x5A)
+        _check_vram(driver, dst, needed)
         dst_b = driver.alloc_device(size_bytes, fill_byte=0x00)
-        stream_b = driver.create_stream()
-        ev_b0 = driver.create_event()
-        ev_b1 = driver.create_event()
+        if bidir:
+            src_b = driver.alloc_device(size_bytes, fill_byte=0x5A)
+            stream_b = driver.create_stream()
+            done_b = driver.create_event()
+        driver.ctx_synchronize()
 
-        for _ in range(warmup):
-            driver.set_ctx(ctx_src)
-            driver.memcpy_peer_async(
-                dst_b, ctx_dst, src_a, ctx_src, size_bytes, stream_a
-            )
-            driver.set_ctx(ctx_dst)
-            driver.memcpy_peer_async(
-                dst_a, ctx_src, src_b, ctx_dst, size_bytes, stream_b
-            )
-            driver.set_ctx(ctx_src)
-            driver.stream_synchronize(stream_a)
-            driver.set_ctx(ctx_dst)
-            driver.stream_synchronize(stream_b)
-
+        driver.set_ctx(ctx_src)
         times_ms: list[float] = []
-        for _ in range(iters):
-            driver.set_ctx(ctx_src)
-            driver.record_event(ev_a0, stream_a)
+        for i in range(warmup + iters):
+            driver.record_event(start, stream_a)
             driver.memcpy_peer_async(
                 dst_b, ctx_dst, src_a, ctx_src, size_bytes, stream_a
             )
-            driver.record_event(ev_a1, stream_a)
-
-            driver.set_ctx(ctx_dst)
-            driver.record_event(ev_b0, stream_b)
-            driver.memcpy_peer_async(
-                dst_a, ctx_src, src_b, ctx_dst, size_bytes, stream_b
-            )
-            driver.record_event(ev_b1, stream_b)
-
-            driver.set_ctx(ctx_src)
-            driver.synchronize_event(ev_a1)
-            ms_a = driver.elapsed_ms(ev_a0, ev_a1)
-
-            driver.set_ctx(ctx_dst)
-            driver.synchronize_event(ev_b1)
-            ms_b = driver.elapsed_ms(ev_b0, ev_b1)
-
-            times_ms.append(max(ms_a, ms_b))
+            if bidir:
+                # Both copies must fall inside [start, end], even with launch skew.
+                driver.set_ctx(ctx_dst)
+                driver.stream_wait_event(stream_b, start)
+                driver.memcpy_peer_async(
+                    dst_a, ctx_src, src_b, ctx_dst, size_bytes, stream_b
+                )
+                driver.record_event(done_b, stream_b)
+                driver.set_ctx(ctx_src)
+                driver.stream_wait_event(stream_a, done_b)
+            driver.record_event(end, stream_a)
+            driver.synchronize_event(end)
+            if i >= warmup:
+                times_ms.append(driver.elapsed_ms(start, end))
         return times_ms
     finally:
         driver.set_ctx(ctx_src)
-        driver.destroy_event(ev_a0)
-        driver.destroy_event(ev_a1)
+        driver.destroy_event(start)
+        driver.destroy_event(end)
         driver.destroy_stream(stream_a)
         driver.free_device(src_a)
         driver.free_device(dst_a)
         driver.set_ctx(ctx_dst)
-        driver.destroy_event(ev_b0)
-        driver.destroy_event(ev_b1)
+        driver.destroy_event(done_b)
         driver.destroy_stream(stream_b)
         driver.free_device(src_b)
         driver.free_device(dst_b)
@@ -318,10 +254,13 @@ def run_p2p_benchmark(
     p2p_flags = [True, False] if p2p_mode == "compare" else [p2p_mode == "enable"]
 
     involved_gpus = sorted({g for pair in pairs for g in pair})
-    contexts = {g: drv.retain_primary_ctx(g) for g in involved_gpus}
-
     records: list[dict[str, Any]] = []
-    try:
+    with ExitStack() as stack:
+        contexts = {}
+        for gpu in involved_gpus:
+            contexts[gpu] = drv.retain_primary_ctx(gpu)
+            stack.callback(drv.release_primary_ctx, gpu)
+
         for enable_p2p in p2p_flags:
             for src, dst in pairs:
                 ctx_src, ctx_dst = contexts[src], contexts[dst]
@@ -333,33 +272,20 @@ def run_p2p_benchmark(
                 )
                 for size_bytes in sizes:
                     for cur_mode in modes:
-                        if cur_mode == "unidir":
-                            times_ms = _bench_pair_unidir(
-                                drv,
-                                src,
-                                dst,
-                                ctx_src,
-                                ctx_dst,
-                                size_bytes,
-                                iters,
-                                warmup,
-                            )
-                            bw_mult = 1.0
-                        else:
-                            times_ms = _bench_pair_bidir(
-                                drv,
-                                src,
-                                dst,
-                                ctx_src,
-                                ctx_dst,
-                                size_bytes,
-                                iters,
-                                warmup,
-                            )
-                            bw_mult = 2.0
-
+                        bidir = cur_mode == "bidir"
+                        times_ms = _bench_pair(
+                            drv,
+                            src,
+                            dst,
+                            ctx_src,
+                            ctx_dst,
+                            size_bytes,
+                            iters,
+                            warmup,
+                            bidir,
+                        )
                         stats = summarize_latency_bw(
-                            times_ms, size_bytes, bw_multiplier=bw_mult
+                            times_ms, size_bytes, 2.0 if bidir else 1.0
                         )
                         records.append(
                             {
@@ -375,21 +301,13 @@ def run_p2p_benchmark(
                                 **stats,
                             }
                         )
-    finally:
-        for g in involved_gpus:
-            drv.release_primary_ctx(g)
 
     h2d_records: list[dict[str, Any]] = []
     if include_h2d:
         target_gpus = h2d_gpus if h2d_gpus is not None else involved_gpus
-        if target_gpus:
-            h2d_size = max(sizes)
-            h2d_records = run_h2d_d2h_benchmark(
-                drv,
-                target_gpus,
-                size_bytes=h2d_size,
-                iters=min(iters, 20),
-                warmup=warmup,
+        for size_bytes in sizes:
+            h2d_records.extend(
+                run_h2d_d2h_benchmark(drv, target_gpus, size_bytes, iters, warmup)
             )
 
     return {
