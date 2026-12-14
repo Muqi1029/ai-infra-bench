@@ -1,6 +1,6 @@
 # Requests & Tools
 
-Single-request stdin debugging, local Prometheus + Grafana telemetry, zero-dependency GPU detection, and weight inspection.
+Single-request stdin debugging, local Prometheus + Grafana telemetry, zero-PyTorch inter-GPU comm benchmarks, GPU detection, and weight inspection.
 
 ## Request Debugging (`aib req`)
 
@@ -80,6 +80,54 @@ curl -X POST http://<monitor-ip>:9091/api/register -d '{"url":"http://10.12.8.5:
 | `--dashboard PATH` | Provision a custom Grafana `.json` file or folder; UI edits persist across restarts |
 | `--runtime auto\|system\|download` | Use system binaries or download SHA256-verified Prometheus / Grafana |
 | `--no-prometheus` / `--no-grafana` | Run Studio Web UI + SQLite + Registry without Prometheus/Grafana binaries / disable Grafana only |
+
+## Inter-GPU Communication Benchmark (`aib comm-bench` / `aib gpu-comm`)
+
+Stdlib-only multi-GPU communication diagnostics over CUDA Driver (`libcuda.so.1`) and native `libnccl.so.2` (zero PyTorch required by default, optional `--backend torch` fallback), covering topology health checks, direct P2P copies, NCCL collectives, and NUMA-aware TP deployment advice:
+
+::: code-group
+
+```bash [1. One-Click Suite (Recommended)]
+# Inspects GPU load, PCIe width, /dev/shm, topology, P2P, and compares intra-NUMA vs cross-NUMA vs all-GPU NCCL
+aib comm-bench suite
+aib comm-bench suite --op all_reduce,all_to_all --sizes 64K,2M,128M --h2d -o comm-report.json
+```
+
+```bash [2. Read-Only Topology Check]
+# Zero VRAM allocation; safe on busy production hosts
+aib comm-bench info
+aib comm-bench info --json
+```
+
+```bash [3. Direct P2P & H2D/D2H]
+# Unidirectional & bidirectional P2P, P2P on/off comparison, plus pinned H2D/D2H PCIe DMA
+aib comm-bench p2p --pairs 0:1,0:2,0:4 --p2p compare --h2d
+
+# Full directed N x N bandwidth matrix
+aib comm-bench p2p --gpus 0-3 --matrix --sizes 128M
+```
+
+```bash [4. NCCL Collectives]
+# Benchmark TP (all_reduce) and MoE EP (all_to_all) with Min/P50/P95/Avg latency + AlgBW/BusBW
+aib comm-bench nccl --gpus 0-3 --op all_reduce,all_to_all --dtype bf16 --sizes 64K,2M,128M
+
+# Pass custom NCCL tuning/debug env vars (defaults to NCCL_CUMEM_HOST_ENABLE=0 for cross-NUMA stability)
+aib comm-bench nccl --gpus all --cumem 0 --env NCCL_DEBUG=WARN
+```
+
+:::
+
+- Supported collectives: `all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all`, `broadcast`, `reduce`, `send_recv`. Bandwidth uses decimal `GB/s = 10^9 bytes/s` and official `nccl-tests` BusBW factors.
+- `--backend auto` discovers native `libnccl.so.2` without importing PyTorch and falls back to `torch.distributed` only when needed.
+
+| Subcommand / Option | Description |
+| --- | --- |
+| `info` | Read-only health check: GPU load/VRAM/PCIe width, `/dev/shm`, topology matrix, NUMA islands, and CUDA P2P access matrix |
+| `p2p` | Direct `libcuda` P2P latency & bandwidth; supports `--pairs`, `--mode unidir\|bidir\|both`, `--p2p enable\|disable\|compare`, `--matrix`, and `--h2d` |
+| `nccl` | Multi-process NCCL collective benchmark; supports `--gpus 0-3\|all`, comma-separated `--op`, `--dtype fp16\|bf16\|fp32\|int8`, `--cumem 0\|1\|auto`, `--env KEY=VALUE`, `--timeout` |
+| `suite` | One-click `info` + representative `p2p` + intra-NUMA vs cross-NUMA vs all-GPU `nccl` comparison with TP placement advice |
+| `--sizes` / `--iters` / `--warmup` | Transfer size list (e.g. `64K,2M,128M` or bare MiB ints `2,128`), measured iterations, and warmup rounds |
+| `--json` / `-o PATH` | Print or write the full structured JSON diagnostic report |
 
 ## Hardware, Weights & Utilities
 

@@ -37,11 +37,12 @@ aib bench \
   --goodput ttft:500 tpot:50 --metric-path metrics.yaml --label baseline
 aib plot-metrics metrics.yaml --labels baseline -o metrics.html
 
-# 3. SLO binary search, multi-turn session replay & evaluation
+# 3. SLO binary search, multi-turn session replay, evaluation & GPU comm diagnostics
 aib slo examples/slo.yaml -o slo-result.yaml
 aib session-bench 'sessions/**/*.jsonl' --max-concurrency 16 --num-warmup-sessions 0
 aib eval-dataset --evals gsm8k --base-url http://127.0.0.1:30000 --model your-model --num-questions 20
 aib eval-logits --base-urls http://127.0.0.1:30000 http://127.0.0.1:30001 --model your-model
+aib comm-bench suite  # zero-PyTorch topology, P2P & NCCL bandwidth diagnostics
 ```
 
 ## Commands
@@ -57,6 +58,7 @@ aib eval-logits --base-urls http://127.0.0.1:30000 http://127.0.0.1:30001 --mode
 | `eval-logits` / `eval-hidden-states` | Multi-endpoint Top-K logprobs and hidden-states numerical diff |
 | `monitor` | Cross-cluster Prometheus + Grafana server & `--server ... -- <cmd>` zero-intrusion auto-registration |
 | `check-device` / `check-weight` | Stdlib-only GPU hardware check and safetensors parameter count |
+| `comm-bench` (`gpu-comm`) | Zero-PyTorch inter-GPU topology, P2P (unidir/bidir/H2D), and NCCL collective benchmark |
 | `token` / `profile-sgl` / `reply` | Tokenizer encode/decode, SGLang profiling, and token-ID replay export |
 
 Full guides: **[简体中文](https://muqi1029.github.io/ai-infra-bench/)** · **[English](https://muqi1029.github.io/ai-infra-bench/en/)** · Local preview: [`docs/README.md`](docs/README.md)

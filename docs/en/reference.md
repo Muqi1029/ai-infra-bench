@@ -16,6 +16,7 @@ Run `aib <subcommand> --help` for full live flags; all `--help` handlers load wi
 | `eval-hidden-states` | Multi-endpoint hidden states comparison |
 | `monitor` | Cross-cluster Prometheus + Grafana server & `--server ... -- <cmd>` auto-registration |
 | `check-device` | Stdlib-only NVIDIA GPU & VRAM inspection |
+| `comm-bench` | Zero-PyTorch inter-GPU topology, P2P (unidir/bidir/H2D), and NCCL collective benchmark (alias `gpu-comm`) |
 | `check-weight` | Lightweight safetensors / `.bin` parameter audit |
 | `token` | Hugging Face tokenizer encode/decode (alias `tokenize`) |
 | `profile-sgl` | Start or stop SGLang profiling |

@@ -54,5 +54,5 @@ aib plot-metrics metrics.yaml -o metrics.html
 
 - [压测与 SLO](/benchmark)：随机负载、前缀缓存、多轮会话回放与 SLO 二分搜索
 - [正确性评测](/evaluation)：数据集评测、Logits 与 Hidden States 对齐
-- [请求与诊断工具](/tools)：管道请求调试、监控看板与 GPU / 权重检查
-- [命令与指标参考](/reference)：全部 14 个子命令、指标公式与常见问题
+- [请求与诊断工具](/tools)：管道请求调试、监控看板、多卡通信压测与 GPU / 权重检查
+- [命令与指标参考](/reference)：全部 15 个子命令、指标公式与常见问题

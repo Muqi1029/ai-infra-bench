@@ -1,6 +1,6 @@
 # 请求与诊断工具
 
-覆盖单请求管道调试、本地实时监控面板、零依赖 GPU 检测与模型权重审计。
+覆盖单请求管道调试、本地实时监控面板、零 PyTorch 多卡通信压测、GPU 检测与模型权重审计。
 
 ## 单次请求调试 (`aib req`)
 
@@ -79,6 +79,54 @@ curl -X POST http://<monitor-ip>:9091/api/register -d '{"url":"http://10.12.8.5:
 | `--dashboard PATH` | 导入自定义 Grafana JSON 文件或目录；浏览器内修改保存后重启不丢失 |
 | `--runtime auto\|system\|download` | 自动复用系统二进制或下载经 SHA256 校验的 Prometheus / Grafana |
 | `--no-prometheus` / `--no-grafana` | 仅启动轻量 Web 工作台与注册中心（无需外部二进制）/ 仅关闭 Grafana |
+
+## 多卡互联通信压测 (`aib comm-bench` / `aib gpu-comm`)
+
+纯标准库 + CUDA Driver (`libcuda.so.1`) + 原生 `libnccl.so.2`（无需 PyTorch，亦可按需切换 `--backend torch`）的一键多卡通信诊断工具，覆盖环境拓扑体检、卡间物理 P2P 拷贝、NCCL 集合通信与跨 NUMA 部署决策：
+
+::: code-group
+
+```bash [1. 一键全套诊断 (推荐)]
+# 自动体检 GPU 负载/PCIe 带宽位宽/SHM/拓扑/P2P，并对比同 NUMA vs 跨 NUMA vs 全卡 NCCL 性能
+aib comm-bench suite
+aib comm-bench suite --op all_reduce,all_to_all --sizes 64K,2M,128M --h2d -o comm-report.json
+```
+
+```bash [2. 只读环境与拓扑体检]
+# 零显存分配，可安全运行于线上业务节点
+aib comm-bench info
+aib comm-bench info --json
+```
+
+```bash [3. 卡间物理 P2P & H2D/D2H]
+# 测单向/双向 P2P 物理带宽，对比 P2P 开关差异并检查 Host<->Device PCIe DMA
+aib comm-bench p2p --pairs 0:1,0:2,0:4 --p2p compare --h2d
+
+# 输出完整 N x N 物理带宽矩阵
+aib comm-bench p2p --gpus 0-3 --matrix --sizes 128M
+```
+
+```bash [4. NCCL 集合通信压测]
+# 模拟 TP (all_reduce) 与 MoE EP (all_to_all)，输出 Min/P50/P95/Avg 延迟与 AlgBW/BusBW
+aib comm-bench nccl --gpus 0-3 --op all_reduce,all_to_all --dtype bf16 --sizes 64K,2M,128M
+
+# 支持透传 NCCL 调优/调试变量（默认注入 NCCL_CUMEM_HOST_ENABLE=0 防跨 NUMA 崩溃）
+aib comm-bench nccl --gpus all --cumem 0 --env NCCL_DEBUG=WARN
+```
+
+:::
+
+- 支持算子：`all_reduce`、`all_gather`、`reduce_scatter`、`all_to_all`、`broadcast`、`reduce`、`send_recv`；带宽统一采用十进制 `GB/s = 10^9 bytes/s` 与 `nccl-tests` / `nvbandwidth` 口径一致。
+- 默认优先加载系统或虚拟环境内的原生 `libnccl.so.2`（不导入 PyTorch），若未找到则自动回退到 `torch.distributed`，也可通过 `--backend nccl|torch` 显式指定。
+
+| 子命令 / 选项 | 说明 |
+| --- | --- |
+| `info` | 只读体检：GPU 负载/显存/PCIe 当前与最大位宽、`/dev/shm`、拓扑矩阵、NUMA 分组与 CUDA P2P 访问矩阵 |
+| `p2p` | 直连 `libcuda` 测量单向/双向 P2P 带宽与延迟；支持 `--pairs`、`--mode unidir\|bidir\|both`、`--p2p enable\|disable\|compare`、`--matrix`、`--h2d` |
+| `nccl` | 多进程 NCCL 集合通信压测；支持 `--gpus 0-3\|all`、`--op`（逗号多选）、`--dtype fp16\|bf16\|fp32\|int8`、`--cumem 0\|1\|auto`、`--env KEY=VALUE`、`--timeout` |
+| `suite` | 一键串联 `info` + 代表性 `p2p` + 同 NUMA/跨 NUMA/全卡 `nccl` 对比，并输出 TP 切分建议 |
+| `--sizes` / `--iters` / `--warmup` | 数据大小列表（如 `64K,2M,128M` 或纯 MiB 数字 `2,128`）、统计轮次与预热次数 |
+| `--json` / `-o PATH` | 向标准输出打印或持久化保存完整结构化 JSON 诊断报告 |
 
 ## 硬件、权重与辅助工具
 

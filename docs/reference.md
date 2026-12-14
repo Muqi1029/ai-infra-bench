@@ -16,6 +16,7 @@
 | `eval-hidden-states` | 多端点隐藏状态对齐校验 |
 | `monitor` | 跨集群实时监控、自动注册中心与持久化压测/正确性对比工作台（别名 `studio`、`platform`） |
 | `check-device` | 零第三方依赖检测 GPU 型号、显存与驱动 |
+| `comm-bench` | 零 PyTorch 多卡拓扑体检、P2P（单向/双向/H2D）与 NCCL 集合通信带宽压测（别名 `gpu-comm`） |
 | `check-weight` | 统计 safetensors / `.bin` 权重参数量 |
 | `token` | Hugging Face tokenizer 编码/解码（别名 `tokenize`） |
 | `profile-sgl` | 触发或停止 SGLang profiling |

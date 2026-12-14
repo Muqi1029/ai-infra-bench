@@ -35,6 +35,11 @@ _COMMANDS: dict[str, SubcommandSpec] = {
         "ai_infra_bench.check_device:main",
         "Inspect NVIDIA GPU capabilities without torch",
     ),
+    "comm-bench": SubcommandSpec(
+        "ai_infra_bench.comm_bench.cli:main",
+        "Benchmark inter-GPU topology, P2P, and NCCL communication bandwidth",
+        aliases=["gpu-comm"],
+    ),
     "check-weight": SubcommandSpec(
         "ai_infra_bench.check_weight:main",
         "Check model weights from safetensors",
