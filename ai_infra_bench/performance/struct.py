@@ -1,12 +1,20 @@
+import math
 import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any, Dict, List, Mapping
 
+from ai_infra_bench.performance.stats import (
+    aggregate_histogram,
+    compute_cached_token_totals,
+    compute_stat_summary,
+    output_meets_goodput,
+)
 from ai_infra_bench.utils.color import Color, color_print
 from ai_infra_bench.utils.req import (
     SPEC_METRIC_KEYS,
     USAGE_METRIC_KEYS,
+    compute_execution_status,
     extract_response_metrics,
 )
 from ai_infra_bench.utils.table import (
@@ -15,6 +23,7 @@ from ai_infra_bench.utils.table import (
     format_percentile,
     mean_value,
     percentile_value,
+    summarize_series,
 )
 
 
@@ -82,6 +91,11 @@ class OutputMetric:
     spec_verify_ct: int = 0
     spec_correct_drafts_histogram: List[int] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        # Track the cumulative elapsed timestamp (ms) of the last non-empty SSE
+        # chunk outside dataclass fields so dataclasses.asdict() output is unchanged.
+        self._last_stream_ms: float | None = None
+
     def update_output(
         self,
         text_or_tool_calls: Any,
@@ -127,12 +141,24 @@ class OutputMetric:
         if not text_or_tool_calls:
             return
 
+        # Measure inter-chunk latency in O(1) using the previous valid chunk
+        # timestamp. Note that a single SSE chunk may carry multiple tokens, so
+        # ITL reflects inter-chunk intervals rather than strict per-token gaps.
         elapsed_ms = (time.perf_counter() - start_time) * 1000
         if self.ttft_ms == 0.0:
             self.ttft_ms = elapsed_ms
+            self._last_stream_ms = elapsed_ms
         else:
-            prev_ms = self.ttft_ms + sum(self.itl_ms)
-            self.itl_ms.append(max(0.0, elapsed_ms - prev_ms))
+            prev_ms = self._last_stream_ms
+            if prev_ms is None:
+                prev_ms = self.ttft_ms + math.fsum(self.itl_ms)
+            delta_ms = elapsed_ms - prev_ms
+            if delta_ms > 0.0:
+                self.itl_ms.append(delta_ms)
+                self._last_stream_ms = elapsed_ms
+            else:
+                self.itl_ms.append(0.0)
+                self._last_stream_ms = prev_ms
         self.update_output(text_or_tool_calls, text_type, render_content)
 
     def update_non_stream_response(
@@ -247,6 +273,18 @@ class _OutputStats:
         return self.num_total_requests - self.num_success_requests
 
     @property
+    def execution_status(self) -> str:
+        return compute_execution_status(
+            self.num_total_requests,
+            self.num_success_requests,
+            self.num_failed_requests,
+        )
+
+    @property
+    def num_truncated_requests(self) -> int:
+        return sum(1 for output in self.outputs if output.finish_reason == "length")
+
+    @property
     def cached_token_ratios(self) -> List[float]:
         return [
             output.cached_tokens / max(output.prompt_tokens - 1, 1)
@@ -298,32 +336,10 @@ class _OutputStats:
         ]
 
     def agg_histogram(self, histogram: List[List[int]]) -> List[int]:
-        max_histogram_length = max((len(o) for o in histogram), default=0)
-        total_histogram = [
-            sum(o[i] for o in histogram if i < len(o))
-            for i in range(max_histogram_length)
-        ]
-        return total_histogram
+        return aggregate_histogram(histogram)
 
     def _cached_token_totals(self) -> tuple[int, int, int, int, List[str]]:
-        total_cached = sum(output.cached_tokens for output in self.outputs)
-        total_device = sum(output.cached_tokens_device for output in self.outputs)
-        total_host = sum(output.cached_tokens_host for output in self.outputs)
-        total_storage = sum(output.cached_tokens_storage for output in self.outputs)
-        storage_backends = list(
-            dict.fromkeys(
-                output.cached_tokens_storage_backend
-                for output in self.outputs
-                if output.cached_tokens_storage_backend
-            )
-        )
-        return (
-            total_cached,
-            total_device,
-            total_host,
-            total_storage,
-            storage_backends,
-        )
+        return compute_cached_token_totals(self.outputs)
 
     def build_cached_tokens_table(self) -> MetricTable | None:
         (
@@ -440,25 +456,7 @@ class _OutputStats:
         return table
 
     def _meets_goodput(self, output: OutputMetric) -> bool:
-        if not self.goodput_thresholds:
-            return True
-        for metric, limit in self.goodput_thresholds.items():
-            if metric == "ttft":
-                if output.ttft_ms <= 0 or output.ttft_ms > limit:
-                    return False
-            elif metric == "tpot":
-                tpot = output.calculate_tpot_ms()
-                if output.completion_tokens > 1 and (tpot is None or tpot > limit):
-                    return False
-                if tpot is not None and tpot > limit:
-                    return False
-            elif metric == "itl":
-                if any(val > limit for val in output.itl_ms):
-                    return False
-            elif metric == "e2el":
-                if output.latency_ms > limit:
-                    return False
-        return True
+        return output_meets_goodput(output, self.goodput_thresholds)
 
     def build_finish_reason_table(self):
         counts: Dict[str, int] = {str(reason): 0 for reason in FinishReason}
@@ -595,10 +593,9 @@ class _OutputStats:
 
     def build_latency_token_table(self):
         ratios = self.cached_token_ratios
-        ratio_mean = mean_value(ratios)
-        ratio_p50 = percentile_value(ratios, 50)
-        ratio_p95 = percentile_value(ratios, 95)
-        ratio_p99 = percentile_value(ratios, 99)
+        ratio_mean, (ratio_p50, ratio_p95, ratio_p99) = summarize_series(
+            ratios, (50, 95, 99)
+        )
         return (
             "Latency & Token Metrics",
             [
@@ -620,27 +617,14 @@ class _OutputStats:
 
     @staticmethod
     def compute_metrics(values: List[float | int]) -> List[str]:
+        avg, (p50, p95, p99) = summarize_series(values, (50, 95, 99))
         return [
-            format_mean(values),
-            format_percentile(values, 50),
-            format_percentile(values, 95),
-            format_percentile(values, 99),
+            f"{val:.2f}" if val is not None else "N/A" for val in (avg, p50, p95, p99)
         ]
 
     @staticmethod
     def _stat_dict(values: List[float | int], scale: float = 1.0) -> Dict[str, float]:
-        avg = mean_value(values)
-        p50 = percentile_value(values, 50)
-        p95 = percentile_value(values, 95)
-        p99 = percentile_value(values, 99)
-        if avg is None or p50 is None or p95 is None or p99 is None:
-            return {}
-        return {
-            "mean": round(avg * scale, 2),
-            "p50": round(p50 * scale, 2),
-            "p95": round(p95 * scale, 2),
-            "p99": round(p99 * scale, 2),
-        }
+        return compute_stat_summary(values, scale=scale)
 
     def build_yaml_record(self) -> Dict[str, Any]:
         is_qps_mode = self.request_rate != float("inf") and self.max_concurrency is None
@@ -659,13 +643,16 @@ class _OutputStats:
             if self.request_rate == float("inf")
             else round(float(self.request_rate), 4)
         )
+        record["status"] = self.execution_status
+        record["passed"] = None
 
         if not self.outputs:
             record["summary"] = {
                 "total_requests": self.num_total_requests,
                 "successful_requests": 0,
                 "failed_requests": self.num_failed_requests,
-                "status": "No successful requests",
+                "truncated_requests": 0,
+                "status": "error",
             }
             return record
 
@@ -690,6 +677,8 @@ class _OutputStats:
             "total_requests": self.num_total_requests,
             "successful_requests": self.num_success_requests,
             "failed_requests": self.num_failed_requests,
+            "truncated_requests": self.num_truncated_requests,
+            "status": self.execution_status,
             "duration_s": round(self.duration_s, 4),
             "request_throughput_rps": round(
                 self.num_success_requests / self.duration_s, 4

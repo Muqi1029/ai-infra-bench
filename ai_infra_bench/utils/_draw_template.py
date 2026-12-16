@@ -1430,27 +1430,63 @@ function deltaBadgeHtml(candidateVal, baseVal, lowerBetter = false, prefix = "")
   return `<span class="delta-pill ${cls}">${prefix}${sign}${pct.toFixed(1)}%</span>`;
 }
 
+function medianValue(values) {
+  if (!values || !values.length) return undefined;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function runMatchKey(run) {
+  if (run.match_key) return run.match_key;
+  return `${run.workload_group || ""}::${run.axis_mode || run.mode || ""}::${run.concurrency ?? ""}::${run.qps ?? ""}`;
+}
+
 function aggregateRunsByLabelLoad(runs) {
   const buckets = new Map();
   runs.forEach((run) => {
     const load = runLoadValue(run);
-    const key = `${run.label}::${load}`;
+    const matchKey = runMatchKey(run);
+    const key = `${run.label}::${matchKey}::${load}`;
     if (!buckets.has(key)) {
-      buckets.set(key, { label: run.label, load, conc: run.concurrency, qps: run.qps, storage_backend: run.storage_backend || "", sums: {}, counts: {} });
+      buckets.set(key, {
+        label: run.label,
+        load,
+        matchKey,
+        workload_group: run.workload_group || "",
+        axis_mode: run.axis_mode || run.mode || "",
+        conc: run.concurrency,
+        qps: run.qps,
+        storage_backend: run.storage_backend || "",
+        rounds: 0,
+        lists: {}
+      });
     }
     const bucket = buckets.get(key);
+    bucket.rounds += 1;
     if (!bucket.storage_backend && run.storage_backend) bucket.storage_backend = run.storage_backend;
     Object.entries(run).forEach(([k, v]) => {
+      if (k === "concurrency" || k === "qps" || k === "x" || k === "load" || k === "rounds") return;
       if (typeof v === "number" && Number.isFinite(v)) {
-        bucket.sums[k] = (bucket.sums[k] || 0) + v;
-        bucket.counts[k] = (bucket.counts[k] || 0) + 1;
+        if (!bucket.lists[k]) bucket.lists[k] = [];
+        bucket.lists[k].push(v);
       }
     });
   });
   return [...buckets.values()].map((b) => {
-    const avg = { label: b.label, load: b.load, concurrency: b.conc, qps: b.qps, storage_backend: b.storage_backend };
-    Object.keys(b.sums).forEach((k) => { avg[k] = b.sums[k] / b.counts[k]; });
-    return avg;
+    const med = {
+      label: b.label,
+      load: b.load,
+      matchKey: b.matchKey,
+      workload_group: b.workload_group,
+      axis_mode: b.axis_mode,
+      concurrency: b.conc,
+      qps: b.qps,
+      rounds: b.rounds,
+      storage_backend: b.storage_backend
+    };
+    Object.keys(b.lists).forEach((k) => { med[k] = medianValue(b.lists[k]); });
+    return med;
   });
 }
 
@@ -1896,8 +1932,8 @@ function renderBaselineDeltaSection(labels, navItems) {
   if (!base || !candidates.length) return;
 
   const runs = aggregateRunsByLabelLoad((DATA.runs || []).filter((r) => labels.includes(r.label)));
-  const baseByLoad = new Map(runs.filter((r) => r.label === base).map((r) => [r.load, r]));
-  if (!baseByLoad.size) return;
+  const baseByKey = new Map(runs.filter((r) => r.label === base).map((r) => [r.matchKey, r]));
+  if (!baseByKey.size) return;
 
   const statKey = primaryStatKey();
   const c = themeColors();
@@ -1906,24 +1942,25 @@ function renderBaselineDeltaSection(labels, navItems) {
     ? `TPOT(ecl the ttft) / ${statKey}`
     : "TPOT(ecl the ttft) / Mean";
 
-  const matchedLoads = [...new Set(runs.filter((r) => r.label !== base && baseByLoad.has(r.load)).map((r) => r.load))]
-    .sort((a, b) => a - b);
-  if (!matchedLoads.length) return;
+  const matchedKeys = [...new Set(runs.filter((r) => r.label !== base && baseByKey.has(r.matchKey)).map((r) => r.matchKey))]
+    .sort((a, b) => (baseByKey.get(a)?.load ?? 0) - (baseByKey.get(b)?.load ?? 0));
+  if (!matchedKeys.length) return;
 
   navItems.push({ id: "sec-delta", label: "Baseline Delta" });
 
   const section = document.createElement("section");
   section.className = "dashboard-section";
   section.id = "sec-delta";
-  section.innerHTML = `<div class="section-head"><h2 class="section-title">Relative Comparison vs. ${escapeHtml(base)}</h2><p class="section-desc">Percentage gain or regression at matched operating loads (0% = baseline parity)</p></div>`;
+  section.innerHTML = `<div class="section-head"><h2 class="section-title">Relative Comparison vs. ${escapeHtml(base)}</h2><p class="section-desc">Percentage gain or regression at matched operating loads (median across rounds; 0% = baseline parity)</p></div>`;
   const grid = document.createElement("div");
   grid.className = "chart-grid";
   section.append(grid);
   dashboard.append(section);
 
-  const loadLabels = matchedLoads.map((load) => {
-    const sample = baseByLoad.get(load);
-    return formatLoadTag(sample?.concurrency, sample?.qps) || String(load);
+  const loadLabels = matchedKeys.map((mk) => {
+    const sample = baseByKey.get(mk);
+    const loadTag = formatLoadTag(sample?.concurrency, sample?.qps) || String(sample?.load ?? mk);
+    return sample?.workload_group ? `${sample.workload_group} (${loadTag})` : loadTag;
   });
 
   const buildDeltaPanel = (panelId, title, subtitle, fieldKey, lowerBetter) => {
@@ -1932,9 +1969,9 @@ function renderBaselineDeltaSection(labels, navItems) {
       const ys = [];
       const texts = [];
       const custom = [];
-      matchedLoads.forEach((load, idx) => {
-        const bRun = baseByLoad.get(load);
-        const cRun = runs.find((r) => r.label === cand && r.load === load);
+      matchedKeys.forEach((mk, idx) => {
+        const bRun = baseByKey.get(mk);
+        const cRun = runs.find((r) => r.label === cand && r.matchKey === mk);
         if (!bRun || !cRun) return;
         const bv = bRun[fieldKey];
         const cv = cRun[fieldKey];
@@ -2622,10 +2659,11 @@ function renderSummaryTable(labels, navItems) {
 
   const base = effectiveBaseline(labels);
   const aggBase = base
-    ? new Map(aggregateRunsByLabelLoad(runs.filter((r) => r.label === base)).map((r) => [r.load, r]))
+    ? new Map(aggregateRunsByLabelLoad(runs.filter((r) => r.label === base)).map((r) => [r.matchKey, r]))
     : new Map();
   const maxOutTps = Math.max(...runs.map((r) => (typeof r["Output throughput"] === "number" ? r["Output throughput"] : 0)), 1);
   const hasCache = runs.some((r) => typeof r["Global cache ratio"] === "number" || typeof r["Total cached tokens storage"] === "number");
+  const hasGoodput = runs.some((r) => typeof r["Request goodput"] === "number");
 
   const section = document.createElement("section");
   section.className = "dashboard-section";
@@ -2660,11 +2698,11 @@ function renderSummaryTable(labels, navItems) {
     `<th scope="col" data-type="${type}"><button type="button" class="sort-btn" commandfor="run-ledger-table" command="--sort" aria-description="Sortable"><span>${escapeHtml(labelText)}</span>${sortChevron}</button></th>`;
 
   const rowsHtml = runs.map((r) => {
-    const load = runLoadValue(r);
-    const bRun = base && r.label !== base ? aggBase.get(load) : null;
+    const bRun = base && r.label !== base ? aggBase.get(runMatchKey(r)) : null;
     const outTps = r["Output throughput"];
     const totTps = r["Total token throughput"];
     const reqS = r["Request Throughput"] ?? r["Mean finished requests per second"];
+    const goodput = r["Request goodput"];
     const ttftM = r["TTFT / Mean"];
     const ttft99 = r["TTFT / P99"];
     const tpotM = r["TPOT(ecl the ttft) / Mean"];
@@ -2695,6 +2733,7 @@ function renderSummaryTable(labels, navItems) {
       </td>
       <td class="cell-num" data-value="${typeof totTps === "number" ? totTps : ""}">${fmtNum(totTps)}</td>
       <td class="cell-num" data-value="${typeof reqS === "number" ? reqS : ""}">${fmtNum(reqS)}</td>
+      ${hasGoodput ? `<td class="cell-num" data-value="${typeof goodput === "number" ? goodput : ""}">${typeof goodput === "number" ? fmtNum(goodput) : "未配置"}</td>` : ""}
       <td class="cell-num" data-value="${typeof ttftM === "number" ? ttftM : ""}">${fmtNum(ttftM)}<span class="cell-sub">/ ${fmtNum(ttft99)}</span></td>
       <td class="cell-num" data-value="${typeof tpotM === "number" ? tpotM : ""}">${fmtNum(tpotM)}<span class="cell-sub">/ ${fmtNum(tpot99)}</span> ${tpotDelta}</td>
       <td class="cell-num" data-value="${typeof latM === "number" ? latM : ""}">${fmtNum(latM)}<span class="cell-sub">/ ${fmtNum(lat99)}</span></td>
@@ -2711,6 +2750,7 @@ function renderSummaryTable(labels, navItems) {
       ${sortHeader("Output tok/s", "number")}
       ${sortHeader("Total tok/s", "number")}
       ${sortHeader("Req/s", "number")}
+      ${hasGoodput ? sortHeader("Goodput (req/s)", "number") : ""}
       ${sortHeader("TTFT Mean / P99 (ms)", "number")}
       ${sortHeader("TPOT Mean / P99 (ms)", "number")}
       ${sortHeader("E2E Mean / P99 (ms)", "number")}

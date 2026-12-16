@@ -1,118 +1,187 @@
 import * as React from "react";
 import {
+  AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
+  FileCode2,
   GitCompareArrows,
+  History,
   Play,
   Radar,
+  RefreshCw,
   SlidersHorizontal,
   Terminal,
   XCircle,
 } from "lucide-react";
-import type { JobRecord, LiveTarget } from "../types";
-import { api, cn, parseNumList } from "../lib/utils";
+import type { JobRecord, LiveTarget, PlatformInfo, ServiceSession } from "../types";
+import { probeBackend, submitJobPayload, validateJobPayload } from "../lib/api";
+import {
+  applyQuickPreset,
+  buildJobSubmission,
+  buildRedactedCliSnippet,
+  buildRedactedCurlSnippet,
+  detectActivePreset,
+  formatPreservedStepSummary,
+  MANUAL_TARGET_VALUE,
+  type LaunchFormState,
+  type LaunchTargetPreset,
+  type PreservedSuiteStep,
+  type QuickPresetId,
+} from "../lib/launchForm";
+import { ApiError, cn } from "../lib/utils";
 import { Button } from "../components/ui/button";
 import { Input, Label } from "../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
 import { Switch } from "../components/ui/switch";
+import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { Badge, Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "../components/ui/sheet";
 
-export const MANUAL_TARGET_VALUE = "__manual__";
-
-export interface LaunchPreset {
-  onlineTarget: string;
-  baseUrl: string;
-  sessionName: string;
-  model: string;
-}
+export { MANUAL_TARGET_VALUE };
+export type { LaunchTargetPreset };
 
 interface LaunchViewProps {
   targets: LiveTarget[];
-  jobs: JobRecord[];
-  preset: LaunchPreset;
-  onPresetChange: (next: LaunchPreset) => void;
-  onJobSubmitted: (jobId: string) => Promise<void>;
+  sessions: ServiceSession[];
+  platformInfo: PlatformInfo;
+  preset: LaunchTargetPreset;
+  onPresetChange: (next: LaunchTargetPreset) => void;
+  form: LaunchFormState;
+  onFormChange: React.Dispatch<React.SetStateAction<LaunchFormState>>;
+  reusedFromJob: JobRecord | null;
+  onClearReusedBanner: () => void;
+  onJobCreated: (job: JobRecord) => Promise<{ refreshError?: string }>;
+  onRetryRefreshAfterSubmit: () => Promise<{ refreshError?: string }>;
   onOpenJobConsole: (jobId: string) => void;
-  onOpenSessionInCompare: (sessionId: string) => void;
+  onOpenHistory: () => void;
+  onOpenSessionInCompare: (sessionId: string, jobId?: string, tab?: "perf" | "correctness") => void;
 }
 
 export function LaunchView({
   targets,
-  jobs,
+  sessions,
+  platformInfo,
   preset,
   onPresetChange,
-  onJobSubmitted,
+  form,
+  onFormChange,
+  reusedFromJob,
+  onClearReusedBanner,
+  onJobCreated,
+  onRetryRefreshAfterSubmit,
   onOpenJobConsole,
+  onOpenHistory,
   onOpenSessionInCompare,
 }: LaunchViewProps) {
-  const [forceNew, setForceNew] = React.useState(false);
   const [probeBusy, setProbeBusy] = React.useState(false);
   const [probeInfo, setProbeInfo] = React.useState<any | null>(null);
   const [probeError, setProbeError] = React.useState<string | null>(null);
-
-  // Suite switches
-  const [enableBench, setEnableBench] = React.useState(true);
-  const [enableEvalDs, setEnableEvalDs] = React.useState(false);
-  const [enableLogits, setEnableLogits] = React.useState(false);
-  const [enableHidden, setEnableHidden] = React.useState(false);
-  const [enableSlo, setEnableSlo] = React.useState(false);
-
-  // Bench core & advanced parameters
-  const [bDataset, setBDataset] = React.useState("random");
-  const [bConc, setBConc] = React.useState("1 8 32");
-  const [bNumReq, setBNumReq] = React.useState("64");
-  const [bInLen, setBInLen] = React.useState("1024");
-  const [bOutLen, setBOutLen] = React.useState("256");
-  const [bWarmup, setBWarmup] = React.useState("5");
-  const [bQps, setBQps] = React.useState("");
-  const [bCacheRatio, setBCacheRatio] = React.useState("0.0");
-  const [bGoodput, setBGoodput] = React.useState("");
-  const [bNoFlush, setBNoFlush] = React.useState(false);
   const [advOpen, setAdvOpen] = React.useState(false);
+  const [showStepsJson, setShowStepsJson] = React.useState(false);
+  const [stepsJsonText, setStepsJsonText] = React.useState("");
+  const [stepsJsonError, setStepsJsonError] = React.useState<string | null>(null);
+  const [confirmSimpleLoss, setConfirmSimpleLoss] = React.useState(false);
 
-  // Eval dataset parameters
-  const [dsSelected, setDsSelected] = React.useState<string[]>(["gsm8k"]);
-  const [edNumQ, setEdNumQ] = React.useState("50");
-  const [edConc, setEdConc] = React.useState("32");
-  const [edRepeat, setEdRepeat] = React.useState("1");
+  React.useEffect(() => {
+    if (form.preservedSteps) {
+      setStepsJsonText(JSON.stringify(form.preservedSteps, null, 2));
+      setStepsJsonError(null);
+    }
+  }, [form.preservedSteps]);
 
-  // Logits / hidden states parameters
-  const [elRefUrl, setElRefUrl] = React.useState("");
-  const [elPrompt, setElPrompt] = React.useState("The capital of France is");
-  const [elAtol, setElAtol] = React.useState("0.01");
-  const [elRtol, setElRtol] = React.useState("0.0");
-  const [elMaxTok, setElMaxTok] = React.useState("8");
-  const [elTopk, setElTopk] = React.useState("3");
+  React.useEffect(() => {
+    setConfirmSimpleLoss(false);
+    setFieldErrors((prev) => {
+      if (!prev["confirm-simple-loss"]) return prev;
+      const next = { ...prev };
+      delete next["confirm-simple-loss"];
+      return next;
+    });
+  }, [form.preservedStepMode, form.yamlMode, form.simpleFormLossWarnings, reusedFromJob]);
 
-  // SLO search parameters
-  const [sloParam, setSloParam] = React.useState("qps");
-  const [sloMin, setSloMin] = React.useState("1");
-  const [sloMax, setSloMax] = React.useState("32");
-  const [sloTtft, setSloTtft] = React.useState("800");
-
+  const [fieldErrors, setFieldErrors] = React.useState<Record<string, string>>({});
   const [submitBusy, setSubmitBusy] = React.useState(false);
-  const [submitStatus, setSubmitStatus] = React.useState<{ ok: boolean; msg: string } | null>(null);
+  const [validateBusy, setValidateBusy] = React.useState(false);
+  const [validateMsg, setValidateMsg] = React.useState<{ ok: boolean; msg: string } | null>(null);
+  const [submitError, setSubmitError] = React.useState<string | null>(null);
+  const [submittedJob, setSubmittedJob] = React.useState<JobRecord | null>(null);
+  const [refreshWarning, setRefreshWarning] = React.useState<string | null>(null);
+  const [retryingRefresh, setRetryingRefresh] = React.useState(false);
+  const [copiedKind, setCopiedKind] = React.useState<"cli" | "curl" | null>(null);
+
+  const selectedOnlineTarget = React.useMemo(
+    () => targets.find((t) => t.label === preset.onlineTarget) || null,
+    [targets, preset.onlineTarget]
+  );
+
+  // Detect whether current revision/model differs from existing online session on same URL (S01)
+  const matchingOnlineSession = React.useMemo(() => {
+    if (selectedOnlineTarget?.session_id) {
+      return sessions.find((s) => s.session_id === selectedOnlineTarget.session_id) || null;
+    }
+    const cleanUrl = preset.baseUrl.trim().replace(/\/+$/, "");
+    if (!cleanUrl) return null;
+    return sessions.find((s) => s.status === "online" && s.base_url === cleanUrl) || null;
+  }, [selectedOnlineTarget, sessions, preset.baseUrl]);
+
+  const versionMismatchHint = React.useMemo(() => {
+    if (!matchingOnlineSession) return null;
+    const curRev = matchingOnlineSession.revision || "";
+    const nextRev = preset.revision.trim();
+    if (nextRev && curRev && nextRev !== curRev) {
+      return `当前在线会话版本为 ${curRev}，新版本 ${nextRev} 将自动创建独立会话，不会混入旧版本结果`;
+    }
+    const curModel = matchingOnlineSession.model || "";
+    const nextModel = preset.model.trim();
+    if (nextModel && curModel && nextModel !== curModel) {
+      return `当前在线会话模型为 ${curModel}，新模型 ${nextModel} 将自动创建独立会话`;
+    }
+    return null;
+  }, [matchingOnlineSession, preset.revision, preset.model]);
+
+  const activePreset = React.useMemo(() => detectActivePreset(form), [form]);
+  const liveBuild = React.useMemo(() => buildJobSubmission(preset, form), [preset, form]);
 
   const advCustomizedCount = React.useMemo(() => {
     let n = 0;
-    if (bQps.trim()) n++;
-    if (parseFloat(bCacheRatio) > 0) n++;
-    if (bGoodput.trim()) n++;
-    if (bNoFlush) n++;
+    if (Number(form.bCacheRatio) > 0) n++;
+    if (Number(form.bRangeRatio) !== 1) n++;
+    if (Number(form.bBurstiness) !== 1) n++;
+    if (form.bGoodput.trim()) n++;
+    if (form.bNoFlush) n++;
+    if (form.bOverridePayload.trim()) n++;
+    if (form.apiKey.trim()) n++;
+    if (form.yamlMode) n++;
     return n;
-  }, [bQps, bCacheRatio, bGoodput, bNoFlush]);
+  }, [form]);
+
+  const hiddenStatesSupported = platformInfo.capabilities?.eval_hidden_states !== false;
+
+  const setField = <K extends keyof LaunchFormState>(key: K, val: LaunchFormState[K]) => {
+    onFormChange((prev) => ({ ...prev, [key]: val }));
+    setValidateMsg(null);
+  };
 
   const handleSelectOnline = (val: string) => {
+    setFieldErrors((prev) => {
+      const next = { ...prev };
+      delete next["job-base-url"];
+      return next;
+    });
     if (val === MANUAL_TARGET_VALUE) {
       onPresetChange({ ...preset, onlineTarget: MANUAL_TARGET_VALUE });
       return;
     }
     const found = targets.find((t) => t.label === val);
     if (found) {
+      // S07 bugfix: Push-only target MUST NOT reuse previous target's HTTP baseUrl!
+      const isPushOnly = found.base_url.startsWith("push://");
       onPresetChange({
         onlineTarget: val,
-        baseUrl: found.base_url.startsWith("push://") ? preset.baseUrl : found.base_url,
+        baseUrl: isPushOnly ? "" : found.base_url,
         sessionName: found.session_name || "",
-        model: found.labels?.model || found.server_info?.model || "",
+        model: found.model || found.labels?.model || found.server_info?.model || "",
+        revision: found.revision || found.labels?.revision || "",
       });
     }
   };
@@ -124,7 +193,7 @@ export function LaunchView({
     setProbeError(null);
     setProbeInfo(null);
     try {
-      const res = await api("/api/probe", { method: "POST", body: JSON.stringify({ base_url: url }) });
+      const res = await probeBackend(url, form.apiKey.trim() || undefined);
       setProbeInfo(res);
       if (res.server_info?.model && !preset.model) {
         onPresetChange({ ...preset, model: res.server_info.model });
@@ -137,148 +206,219 @@ export function LaunchView({
   };
 
   const toggleDataset = (name: string) => {
-    setDsSelected((prev) => (prev.includes(name) ? prev.filter((x) => x !== name) : [...prev, name]));
+    onFormChange((prev) => ({
+      ...prev,
+      dsSelected: prev.dsSelected.includes(name)
+        ? prev.dsSelected.filter((x) => x !== name)
+        : [...prev.dsSelected, name],
+    }));
+  };
+
+  const focusField = (fieldId?: string) => {
+    if (!fieldId) return;
+    const el = document.getElementById(fieldId);
+    if (el && typeof el.focus === "function") {
+      el.focus();
+    }
+  };
+
+  const handleServerValidate = async () => {
+    setValidateMsg(null);
+    const built = buildJobSubmission(preset, form);
+    if (!built.ok || !built.payload) {
+      setFieldErrors(built.errors);
+      focusField(built.firstErrorField);
+      return;
+    }
+    setFieldErrors({});
+    setValidateBusy(true);
+    try {
+      const res = await validateJobPayload(built.payload);
+      setValidateMsg({
+        ok: true,
+        msg: `参数校验通过：${res.preview.step_count} 个步骤，共 ${res.preview.total_load_points} 个性能负载点`,
+      });
+    } catch (err: any) {
+      setValidateMsg({
+        ok: false,
+        msg: err instanceof ApiError && err.field ? `[${err.field}] ${err.message}` : err?.message || "校验失败",
+      });
+    } finally {
+      setValidateBusy(false);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSubmitStatus(null);
+    setSubmitError(null);
+    setValidateMsg(null);
+    setRefreshWarning(null);
 
-    const onlineLbl = preset.onlineTarget !== MANUAL_TARGET_VALUE ? preset.onlineTarget : "";
-    const baseUrl = preset.baseUrl.trim();
-    const sessionName = preset.sessionName.trim();
-    const model = preset.model.trim() || undefined;
-
-    if (!onlineLbl && !baseUrl) {
-      setSubmitStatus({ ok: false, msg: "请选择已注册在线服务或填写 Target Backend URL" });
+    const built = buildJobSubmission(preset, form);
+    if (!built.ok || !built.payload) {
+      setFieldErrors(built.errors);
+      focusField(built.firstErrorField);
       return;
     }
-
-    const steps: any[] = [];
-    if (enableLogits) {
-      if (!elRefUrl.trim()) {
-        setSubmitStatus({ ok: false, msg: "启用 Logits 数值对齐时请填写 Reference 黄金基准服务 URL" });
-        return;
-      }
-      steps.push({
-        type: "eval_logits",
-        params: {
-          ref_base_url: elRefUrl.trim(),
-          model,
-          atol: parseFloat(elAtol) || 0.01,
-          rtol: parseFloat(elRtol) || 0.0,
-          max_tokens: parseInt(elMaxTok, 10) || 8,
-          top_logprobs: parseInt(elTopk, 10) || 3,
-          prompt: elPrompt,
-        },
-      });
-    }
-    if (enableHidden) {
-      if (!elRefUrl.trim()) {
-        setSubmitStatus({ ok: false, msg: "启用 Hidden States 对齐时请填写 Reference 黄金基准服务 URL" });
-        return;
-      }
-      steps.push({
-        type: "eval_hidden_states",
-        params: {
-          ref_base_url: elRefUrl.trim(),
-          model,
-          atol: parseFloat(elAtol) || 0.01,
-          rtol: parseFloat(elRtol) || 0.01,
-          max_tokens: parseInt(elMaxTok, 10) || 1,
-          prompt: elPrompt,
-        },
-      });
-    }
-    if (enableEvalDs) {
-      if (!dsSelected.length) {
-        setSubmitStatus({ ok: false, msg: "请至少勾选一个评测数据集" });
-        return;
-      }
-      const nq = parseInt(edNumQ, 10);
-      steps.push({
-        type: "eval_dataset",
-        params: {
-          evals: dsSelected,
-          model,
-          num_questions: Number.isFinite(nq) && nq > 0 ? nq : null,
-          max_concurrency: parseInt(edConc, 10) || 32,
-          repeat: parseInt(edRepeat, 10) || 1,
-        },
-      });
-    }
-    if (enableBench) {
-      const qpsList = parseNumList(bQps, true);
-      const concList = parseNumList(bConc, false);
-      steps.push({
-        type: "bench",
-        params: {
-          model,
-          label: sessionName || undefined,
-          dataset: bDataset,
-          max_concurrency: concList.length ? concList : qpsList.length ? null : [32],
-          qps: qpsList.length ? qpsList : null,
-          input_len: parseInt(bInLen, 10) || 1024,
-          output_len: parseInt(bOutLen, 10) || 256,
-          num_requests: parseInt(bNumReq, 10) || 64,
-          num_warmup_requests: parseInt(bWarmup, 10) || 0,
-          cache_ratio: parseFloat(bCacheRatio) || 0.0,
-          goodput: bGoodput.trim() || null,
-          disable_flush_cache: bNoFlush,
-        },
-      });
-    }
-    if (enableSlo) {
-      steps.push({
-        type: "slo",
-        params: {
-          model,
-          parameter: sloParam,
-          min: parseInt(sloMin, 10) || 1,
-          max: parseInt(sloMax, 10) || 32,
-          input_len: parseInt(bInLen, 10) || 1024,
-          output_len: parseInt(bOutLen, 10) || 256,
-          conditions: [
-            { metric: "success_rate", operator: ">=", value: 0.99 },
-            { metric: "p99_ttft_ms", operator: "<=", value: parseFloat(sloTtft) || 800 },
-          ],
-        },
-      });
-    }
-
-    if (!steps.length) {
-      setSubmitStatus({ ok: false, msg: "请至少开启一项压测或正确性校验套件" });
+    if (
+      !form.yamlMode &&
+      !form.preservedStepMode &&
+      form.simpleFormLossWarnings.length > 0 &&
+      !confirmSimpleLoss
+    ) {
+      setFieldErrors((prev) => ({
+        ...prev,
+        "confirm-simple-loss": "请先勾选确认丢弃原任务步骤/字段，或恢复完整复用步骤",
+      }));
+      focusField("confirm-simple-loss");
       return;
     }
-
-    const payload = {
-      target: onlineLbl || undefined,
-      base_url: baseUrl || undefined,
-      session_name: sessionName || undefined,
-      force_new_session: forceNew,
-      job_type: steps.length === 1 ? steps[0].type : "suite",
-      params: steps.length === 1 ? steps[0].params : { steps },
-    };
-
+    setFieldErrors({});
     setSubmitBusy(true);
+
+    let createdJob: JobRecord;
     try {
-      const job = await api<{ job_id: string }>("/api/jobs", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-      setSubmitStatus({ ok: true, msg: `已提交任务 ${job.job_id}` });
-      await onJobSubmitted(job.job_id);
+      createdJob = await submitJobPayload(built.payload);
     } catch (err: any) {
-      setSubmitStatus({ ok: false, msg: `提交失败: ${err?.message || "服务异常"}` });
-    } finally {
+      if (err instanceof ApiError && err.field) {
+        setSubmitError(`[${err.field}] ${err.message}`);
+      } else {
+        setSubmitError(err?.message || "提交任务失败");
+      }
       setSubmitBusy(false);
+      return;
+    }
+
+    // S06 critical rule: immediately lock in job_id once POST /api/jobs succeeds!
+    // If subsequent list refresh fails, NEVER report submit failure or trigger resubmission.
+    setSubmittedJob(createdJob);
+    setSubmitBusy(false);
+
+    try {
+      const res = await onJobCreated(createdJob);
+      if (res.refreshError) {
+        setRefreshWarning(res.refreshError);
+      }
+    } catch (err: any) {
+      setRefreshWarning(err?.message || "任务列表刷新失败");
     }
   };
 
+  const handleRetryRefresh = async () => {
+    setRetryingRefresh(true);
+    try {
+      const res = await onRetryRefreshAfterSubmit();
+      setRefreshWarning(res.refreshError || null);
+    } catch (err: any) {
+      setRefreshWarning(err?.message || "刷新仍失败");
+    } finally {
+      setRetryingRefresh(false);
+    }
+  };
+
+  const handleCopySnippet = (kind: "cli" | "curl") => {
+    if (!liveBuild.ok || !liveBuild.payload) return;
+    const text =
+      kind === "cli"
+        ? buildRedactedCliSnippet(liveBuild.payload, window.location.origin)
+        : buildRedactedCurlSnippet(liveBuild.payload, window.location.origin);
+    navigator.clipboard?.writeText(text);
+    setCopiedKind(kind);
+    setTimeout(() => setCopiedKind(null), 1500);
+  };
+
+  const errId = (id: string) => `${id}-error`;
+
   return (
     <div className="flex flex-col gap-5">
-      {/* Single Flat Unnested Workbench Form */}
+      {/* Reused Config Banner (S09: never auto-submits, never carries old credentials) */}
+      {reusedFromJob && (
+        <div
+          role="status"
+          className="rounded-[12px] border border-[var(--brand)] bg-[var(--brand-soft)] px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text)]"
+        >
+          <div className="flex flex-col gap-0.5">
+            <span className="font-semibold">
+              已从历史任务 <code className="tabular-mono">{reusedFromJob.job_id}</code> 复用脱敏配置（未携带旧凭据，未自动提交）
+            </span>
+            <span className="text-[var(--text-sec)]">
+              原目标：{reusedFromJob.session_name || reusedFromJob.session_id}
+              {reusedFromJob.revision ? ` · 版本 ${reusedFromJob.revision}` : ""}
+              {preset.baseUrl && reusedFromJob.base_url && preset.baseUrl !== reusedFromJob.base_url
+                ? ` → 已切换目标 ${preset.baseUrl}`
+                : " · 可更换目标服务或版本标识后提交复跑"}
+            </span>
+          </div>
+          <Button variant="ghost" size="sm" onClick={onClearReusedBanner}>
+            知道了
+          </Button>
+        </div>
+      )}
+
+      {/* Post-Submit Success & Isolated Refresh Warning Banner (S06) */}
+      {submittedJob && (
+        <div
+          role="status"
+          className="rounded-[12px] border border-[var(--emerald)] bg-[var(--emerald-soft)] px-4 py-3.5 flex flex-col gap-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-sm font-bold text-[var(--emerald)]">
+              <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              <span>
+                任务已提交：<code className="tabular-mono">{submittedJob.job_id}</code>
+              </span>
+              <Badge tone="neutral" className="tabular-mono">
+                {submittedJob.job_type} · {submittedJob.status}
+              </Badge>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="primary" size="sm" onClick={() => onOpenJobConsole(submittedJob.job_id)}>
+                <Terminal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span>打开任务日志</span>
+              </Button>
+              <Button variant="secondary" size="sm" onClick={onOpenHistory}>
+                <History className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span>查看任务历史</span>
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() =>
+                  onOpenSessionInCompare(
+                    submittedJob.session_id,
+                    submittedJob.job_id,
+                    submittedJob.job_type === "eval_dataset" ||
+                      submittedJob.job_type === "eval_logits" ||
+                      submittedJob.job_type === "eval_hidden_states"
+                      ? "correctness"
+                      : "perf"
+                  )
+                }
+              >
+                <GitCompareArrows className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span>进入对比页</span>
+              </Button>
+            </div>
+          </div>
+
+          {refreshWarning && (
+            <div className="rounded-[8px] border border-[var(--amber)] bg-[var(--amber-soft)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--amber)]">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>任务已成功入队，但刷新列表失败（{refreshWarning}）。请勿重复提交。</span>
+              </span>
+              <Button variant="secondary" size="sm" loading={retryingRefresh} onClick={handleRetryRefresh}>
+                <RefreshCw className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
+                <span>重试刷新</span>
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Main Flat Workbench Form */}
       <form
+        noValidate
         onSubmit={handleSubmit}
         aria-labelledby="launch-form-heading"
         className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]"
@@ -286,34 +426,36 @@ export function LaunchView({
         <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 id="launch-form-heading" className="text-base font-bold m-0 text-[var(--text)]">
-              发起性能压测与正确性校验
+              发起测试
             </h2>
             <p className="text-xs text-[var(--text-muted)] m-0 mt-0.5">
-              同一 Backend 的任务自动排队串行执行，避免并发压测相互干扰
+              选择服务与常用预设即可提交；同地址任务自动串行排队，不同服务并行互不干扰
             </p>
           </div>
-          {jobs.length > 0 && (
-            <Button variant="secondary" size="sm" onClick={() => onOpenJobConsole(jobs[0].job_id)}>
-              <Terminal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-              <span>打开实时日志控制台</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" size="sm" onClick={() => setAdvOpen(true)}>
+              <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+              <span>高级参数与 YAML</span>
+              {advCustomizedCount > 0 && <Badge tone="brand">{advCustomizedCount}</Badge>}
             </Button>
-          )}
+          </div>
         </div>
 
-        {/* Zone 1: Target & Session */}
+        {/* Zone 1: Service, Model, Version & Session Ownership */}
         <div className="p-5 flex flex-col gap-4">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="job-online-trigger">已注册在线服务</Label>
+              <Label htmlFor="job-online-trigger">在线服务</Label>
               <Select value={preset.onlineTarget} onValueChange={handleSelectOnline}>
                 <SelectTrigger id="job-online-trigger" className="tabular-mono">
-                  <SelectValue placeholder="选择在线实例或手动填写 URL" />
+                  <SelectValue placeholder="选择在线服务或手动填写" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value={MANUAL_TARGET_VALUE}>手动输入任意可达 Backend URL</SelectItem>
+                  <SelectItem value={MANUAL_TARGET_VALUE}>手动输入推理服务 URL</SelectItem>
                   {targets.map((t) => (
                     <SelectItem key={t.label} value={t.label} className="tabular-mono">
-                      {t.label} · {t.session_name || t.base_url}
+                      {t.label} · {t.model || t.session_name || t.base_url}
+                      {t.revision ? ` (${t.revision})` : ""}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -321,31 +463,82 @@ export function LaunchView({
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="job-base-url">Target Backend URL</Label>
+              <Label htmlFor="job-base-url">推理 Backend URL</Label>
               <div className="flex gap-2">
                 <Input
                   id="job-base-url"
                   type="url"
                   placeholder="http://127.0.0.1:30000"
                   value={preset.baseUrl}
-                  onChange={(e) => onPresetChange({ ...preset, baseUrl: e.target.value })}
+                  onChange={(e) => {
+                    onPresetChange({ ...preset, baseUrl: e.target.value });
+                    if (fieldErrors["job-base-url"]) {
+                      setFieldErrors((p) => {
+                        const n = { ...p };
+                        delete n["job-base-url"];
+                        return n;
+                      });
+                    }
+                  }}
+                  aria-invalid={fieldErrors["job-base-url"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["job-base-url"] ? errId("job-base-url") : undefined}
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
-                  className="tabular-mono flex-1"
+                  className={cn("tabular-mono flex-1", fieldErrors["job-base-url"] && "border-[var(--crimson)]")}
                 />
                 <Button variant="secondary" loading={probeBusy} onClick={handleProbe}>
                   <Radar className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                   <span>探测</span>
                 </Button>
               </div>
+              {fieldErrors["job-base-url"] && (
+                <span id={errId("job-base-url")} className="text-xs text-[var(--crimson)]">
+                  {fieldErrors["job-base-url"]}
+                </span>
+              )}
+              {selectedOnlineTarget?.base_url.startsWith("push://") && !preset.baseUrl.trim() && (
+                <span className="text-xs text-[var(--amber)]">
+                  该 Push 目标仅上报监控指标，请在此补充可直连的推理 HTTP 地址。
+                </span>
+              )}
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="job-session-name">归档会话名称 (便于 A/B 对比)</Label>
+              <Label htmlFor="job-model">模型名称 (留空自动探测)</Label>
+              <Input
+                id="job-model"
+                placeholder="例如: qwen3-32b"
+                value={preset.model}
+                onChange={(e) => onPresetChange({ ...preset, model: e.target.value })}
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                className="tabular-mono"
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="job-revision">版本标识 (Revision，建议填写)</Label>
+              <Input
+                id="job-revision"
+                placeholder="例如: rev-b / fp8-tp4"
+                value={preset.revision}
+                onChange={(e) => onPresetChange({ ...preset, revision: e.target.value })}
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                className="tabular-mono"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="job-session-name">归档会话名称 (可选)</Label>
               <Input
                 id="job-session-name"
-                placeholder="例如: glm5-nvfp4-cp-tp8"
+                placeholder="留空按模型、版本与目标自动命名"
                 value={preset.sessionName}
                 onChange={(e) => onPresetChange({ ...preset, sessionName: e.target.value })}
                 autoCorrect="off"
@@ -355,27 +548,33 @@ export function LaunchView({
               />
             </div>
 
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="job-model">Model 名称 (留空自动探测)</Label>
-              <Input
-                id="job-model"
-                placeholder="自动读取服务默认模型"
-                value={preset.model}
-                onChange={(e) => onPresetChange({ ...preset, model: e.target.value })}
-                autoCorrect="off"
-                autoCapitalize="none"
-                spellCheck={false}
-                className="tabular-mono"
-              />
+            <div className="flex flex-col gap-1.5 pt-2 md:pt-5">
+              <div className="flex items-center gap-2.5">
+                <Switch
+                  id="job-force-new"
+                  checked={form.forceNew}
+                  onCheckedChange={(v) => setField("forceNew", v)}
+                />
+                <Label htmlFor="job-force-new" className="cursor-pointer font-medium">
+                  强制新建独立会话（不复用当前在线会话）
+                </Label>
+              </div>
+              <div className="text-xs text-[var(--text-muted)]">
+                {form.forceNew
+                  ? "本次提交将创建新的会话归档。"
+                  : matchingOnlineSession
+                  ? `当前将归属会话「${matchingOnlineSession.name}」(${matchingOnlineSession.revision || "版本未知"})`
+                  : "提交时将为此服务创建新会话。"}
+              </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
-            <Switch id="job-force-new" checked={forceNew} onCheckedChange={setForceNew} />
-            <Label htmlFor="job-force-new" className="cursor-pointer font-medium">
-              强制新建独立归档会话（不合并至当前在线服务会话）
-            </Label>
-          </div>
+          {versionMismatchHint && (
+            <div className="rounded-[8px] border border-[var(--amber)] bg-[var(--amber-soft)] px-3 py-2 text-xs text-[var(--amber)] flex items-center gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              <span>{versionMismatchHint}</span>
+            </div>
+          )}
 
           {(probeInfo || probeError) && (
             <div
@@ -407,52 +606,333 @@ export function LaunchView({
           )}
         </div>
 
-        {/* Zone 2: Suite Switches */}
-        <div className="p-5">
-          <h3 className="text-[13px] font-bold text-[var(--text)] m-0 mb-3">选择要执行的测试套件（可组合串联）</h3>
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-2.5">
-            {[
-              { id: "sw-bench", label: "性能压测 (bench)", checked: enableBench, set: setEnableBench },
-              { id: "sw-eval-ds", label: "数据集评测 (eval-dataset)", checked: enableEvalDs, set: setEnableEvalDs },
-              { id: "sw-logits", label: "Logits 数值对齐", checked: enableLogits, set: setEnableLogits },
-              { id: "sw-hidden", label: "Hidden States 对齐", checked: enableHidden, set: setEnableHidden },
-              { id: "sw-slo", label: "SLO 容量搜索", checked: enableSlo, set: setEnableSlo },
-            ].map((item) => (
-              <label
-                key={item.id}
-                htmlFor={item.id}
+        {/* Zone 2: Quick Presets + 5 Capability Switches */}
+        <div className="p-5 flex flex-col gap-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[13px] font-bold text-[var(--text)]">常用入口：</span>
+              {(
+                [
+                  { id: "perf", label: "性能测试预设" },
+                  { id: "correctness", label: "正确性评测预设" },
+                  { id: "combined", label: "性能 + 正确性组合" },
+                ] as Array<{ id: QuickPresetId; label: string }>
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-pressed={activePreset === item.id}
+                  onClick={() => onFormChange((prev) => applyQuickPreset(prev, item.id))}
+                  className={cn(
+                    "px-3 py-1.5 rounded-[7px] border text-xs font-semibold cursor-pointer transition-colors",
+                    activePreset === item.id
+                      ? "border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]"
+                      : "border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text-sec)] hover:border-[var(--control-border-hover)]"
+                  )}
+                >
+                  {item.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                aria-pressed={form.yamlMode}
+                onClick={() =>
+                  onFormChange((prev) => ({
+                    ...prev,
+                    yamlMode: !prev.yamlMode,
+                    preservedStepMode: !prev.yamlMode ? false : prev.preservedStepMode,
+                  }))
+                }
                 className={cn(
-                  "flex items-center justify-between gap-2 rounded-[8px] border px-3 py-2.5 cursor-pointer transition-colors",
-                  item.checked
-                    ? "border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--text)]"
+                  "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] border text-xs font-semibold cursor-pointer transition-colors",
+                  form.yamlMode
+                    ? "border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]"
                     : "border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text-sec)] hover:border-[var(--control-border-hover)]"
                 )}
               >
-                <span className="text-xs font-semibold">{item.label}</span>
-                <Switch id={item.id} checked={item.checked} onCheckedChange={item.set} />
-              </label>
-            ))}
+                <FileCode2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span>YAML 套件模式</span>
+              </button>
+              {form.preservedSteps && form.preservedSteps.length > 0 && (
+                <button
+                  type="button"
+                  aria-pressed={form.preservedStepMode}
+                  onClick={() =>
+                    onFormChange((prev) => ({
+                      ...prev,
+                      yamlMode: false,
+                      preservedStepMode: !prev.preservedStepMode,
+                    }))
+                  }
+                  className={cn(
+                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] border text-xs font-semibold cursor-pointer transition-colors",
+                    form.preservedStepMode
+                      ? "border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]"
+                      : "border-[var(--amber)] bg-[var(--amber-soft)] text-[var(--amber)]"
+                  )}
+                >
+                  <span>完整复用步骤 ({form.preservedSteps.length} 步)</span>
+                </button>
+              )}
+            </div>
           </div>
+
+          {!form.yamlMode && !form.preservedStepMode && (
+            <div id="suite-switches" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-2.5">
+              {[
+                { id: "sw-bench", label: "性能压测 (bench)", checked: form.enableBench, key: "enableBench" as const, disabled: false },
+                { id: "sw-eval-ds", label: "数据集评测 (eval-dataset)", checked: form.enableEvalDs, key: "enableEvalDs" as const, disabled: false },
+                { id: "sw-logits", label: "Logits 数值对齐", checked: form.enableLogits, key: "enableLogits" as const, disabled: false },
+                {
+                  id: "sw-hidden",
+                  label: hiddenStatesSupported ? "Hidden States 对齐" : "Hidden States (缺 numpy)",
+                  checked: form.enableHidden,
+                  key: "enableHidden" as const,
+                  disabled: !hiddenStatesSupported,
+                },
+                { id: "sw-slo", label: "SLO 容量搜索", checked: form.enableSlo, key: "enableSlo" as const, disabled: false },
+              ].map((item) => (
+                <label
+                  key={item.id}
+                  htmlFor={item.id}
+                  className={cn(
+                    "flex items-center justify-between gap-2 rounded-[8px] border px-3 py-2.5 transition-colors",
+                    item.disabled ? "opacity-55 cursor-not-allowed" : "cursor-pointer",
+                    item.checked
+                      ? "border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--text)]"
+                      : "border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text-sec)] hover:border-[var(--control-border-hover)]"
+                  )}
+                >
+                  <span className="text-xs font-semibold">{item.label}</span>
+                  <Switch
+                    id={item.id}
+                    disabled={item.disabled}
+                    checked={item.checked}
+                    onCheckedChange={(v) => setField(item.key, v)}
+                  />
+                </label>
+              ))}
+            </div>
+          )}
+          {fieldErrors["suite-switches"] && (
+            <span className="text-xs text-[var(--crimson)]">{fieldErrors["suite-switches"]}</span>
+          )}
         </div>
 
-        {/* Zone 3: Bench Parameters */}
-        {enableBench && (
-          <div className="p-5">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-3.5">
-              <h3 className="text-[13.5px] font-bold m-0 text-[var(--text)]">
-                性能压测参数 (aib bench · 自动固化窗口 /metrics)
-              </h3>
-              <Button variant="secondary" size="sm" onClick={() => setAdvOpen(true)}>
-                <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                <span>高级压测参数</span>
-                {advCustomizedCount > 0 && <Badge tone="brand">{advCustomizedCount}</Badge>}
-              </Button>
+        {/* YAML Suite Editor Mode (S09) */}
+        {form.yamlMode && (
+          <div className="p-5 flex flex-col gap-2">
+            <Label htmlFor="job-yaml-config">YAML 测试套件配置（与 aib run 共享格式）</Label>
+            <textarea
+              id="job-yaml-config"
+              rows={11}
+              value={form.yamlText}
+              onChange={(e) => setField("yamlText", e.target.value)}
+              aria-invalid={fieldErrors["job-yaml-config"] ? "true" : "false"}
+              aria-describedby={fieldErrors["job-yaml-config"] ? errId("job-yaml-config") : undefined}
+              placeholder={`model: demo-model\nseed: 42\nrepeat: 3\nperformance:\n  - name: short\n    input_len: 1024\n    output_len: 256\n    num_requests: 24\n    concurrency: [1, 8]\ncorrectness:\n  - dataset: gsm8k\n    num_shots: 0\n    num_questions: 10`}
+              className="w-full rounded-[8px] border border-[var(--control-border)] bg-[var(--control-bg)] p-3 text-xs tabular-mono text-[var(--text)]"
+            />
+            {fieldErrors["job-yaml-config"] && (
+              <span id={errId("job-yaml-config")} className="text-xs text-[var(--crimson)]">
+                {fieldErrors["job-yaml-config"]}
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Preserved Full-Step Reuse Mode (F07) */}
+        {!form.yamlMode && form.preservedStepMode && form.preservedSteps && (
+          <div id="preserved-steps" className="p-5 flex flex-col gap-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-[13.5px] font-bold m-0 text-[var(--text)]">
+                  完整复用步骤计划（共 {form.preservedSteps.length} 步，严格保留原顺序与全部非敏感参数）
+                </h3>
+                <p className="text-xs text-[var(--text-muted)] m-0 mt-1">
+                  因以下原因自动启用完整步骤模式，避免普通表单悄悄删减测试内容：
+                  {form.preservedReasons.join("；")}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setShowStepsJson((v) => !v)}
+                >
+                  {showStepsJson ? "收起步骤 JSON" : "查看 / 编辑步骤 JSON"}
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setField("preservedStepMode", false)}
+                >
+                  改为普通表单编辑（有字段丢失提示）
+                </Button>
+              </div>
+            </div>
+
+            <ol className="m-0 pl-5 flex flex-col gap-1.5 text-xs tabular-mono text-[var(--text)]">
+              {form.preservedSteps.map((step, i) => (
+                <li
+                  key={i}
+                  className="rounded-[7px] border border-[var(--border)] bg-[var(--surface-subtle)]/55 px-3 py-2"
+                >
+                  {formatPreservedStepSummary(step, i)}
+                </li>
+              ))}
+            </ol>
+
+            {showStepsJson && (
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="preserved-steps-json">步骤列表 JSON（修改后点击“应用 JSON”）</Label>
+                <textarea
+                  id="preserved-steps-json"
+                  rows={10}
+                  value={stepsJsonText}
+                  onChange={(e) => {
+                    setStepsJsonText(e.target.value);
+                    setStepsJsonError(null);
+                  }}
+                  aria-invalid={stepsJsonError ? "true" : "false"}
+                  aria-describedby={stepsJsonError ? "preserved-steps-json-err" : undefined}
+                  className="w-full rounded-[8px] border border-[var(--control-border)] bg-[var(--control-bg)] p-3 text-xs tabular-mono text-[var(--text)]"
+                />
+                {stepsJsonError && (
+                  <span id="preserved-steps-json-err" role="alert" className="text-xs text-[var(--crimson)]">
+                    {stepsJsonError}
+                  </span>
+                )}
+                <div>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      try {
+                        const parsed = JSON.parse(stepsJsonText);
+                        if (
+                          !Array.isArray(parsed) ||
+                          parsed.length === 0 ||
+                          parsed.some((s: any) => !s || typeof s.type !== "string" || typeof s.params !== "object")
+                        ) {
+                          setStepsJsonError("必须为非空步骤数组，每项包含 type (string) 与 params (object)");
+                          return;
+                        }
+                        setField("preservedSteps", parsed as PreservedSuiteStep[]);
+                        setStepsJsonError(null);
+                      } catch {
+                        setStepsJsonError("JSON 解析失败，请检查语法");
+                      }
+                    }}
+                  >
+                    应用步骤 JSON
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {fieldErrors["preserved-steps"] && (
+              <span role="alert" className="text-xs text-[var(--crimson)]">
+                {fieldErrors["preserved-steps"]}
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Persistent screen-reader live region so switching to lossy simple-form mode always announces reliably */}
+        <div role="status" aria-live="polite" className="sr-only">
+          {!form.yamlMode && !form.preservedStepMode && form.simpleFormLossWarnings.length > 0
+            ? `已切回普通表单模式，存在 ${form.simpleFormLossWarnings.length} 项步骤或字段丢失提示，提交前需勾选确认或恢复完整步骤。`
+            : ""}
+        </div>
+
+        {/* Explicit Warning Before Submit if User Switched from Full-Step Mode to Simple Form (F07) */}
+        {!form.yamlMode && !form.preservedStepMode && form.simpleFormLossWarnings.length > 0 && (
+          <div className="mx-5 my-3 rounded-[10px] border border-[var(--amber)] bg-[var(--amber-soft)] px-4 py-3 text-xs text-[var(--amber)] flex flex-col gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-col gap-1.5">
+                <span className="inline-flex items-center gap-1.5 font-bold">
+                  <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  <span>注意：当前已切回普通表单模式，直接提交会丢失原历史任务中的以下步骤或字段：</span>
+                </span>
+                <ul className="m-0 pl-5 flex flex-col gap-0.5">
+                  {form.simpleFormLossWarnings.map((w, i) => (
+                    <li key={i}>{w}</li>
+                  ))}
+                </ul>
+              </div>
+              {form.preservedSteps && form.preservedSteps.length > 0 && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setField("preservedStepMode", true)}
+                >
+                  恢复完整复用步骤 ({form.preservedSteps.length} 步)
+                </Button>
+              )}
+            </div>
+            <div className="pt-1 border-t border-[var(--amber)]/30 flex flex-col gap-1">
+              <div className="flex items-center gap-2">
+                <input
+                  id="confirm-simple-loss"
+                  type="checkbox"
+                  checked={confirmSimpleLoss}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setConfirmSimpleLoss(checked);
+                    if (checked && fieldErrors["confirm-simple-loss"]) {
+                      setFieldErrors((prev) => {
+                        const next = { ...prev };
+                        delete next["confirm-simple-loss"];
+                        return next;
+                      });
+                    }
+                  }}
+                  aria-invalid={fieldErrors["confirm-simple-loss"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["confirm-simple-loss"] ? errId("confirm-simple-loss") : undefined}
+                  className="h-4 w-4 cursor-pointer accent-[var(--amber)]"
+                />
+                <label htmlFor="confirm-simple-loss" className="font-semibold cursor-pointer">
+                  我已确认上述步骤/字段会被丢弃，仍按普通表单提交
+                </label>
+              </div>
+              {fieldErrors["confirm-simple-loss"] && (
+                <span
+                  id={errId("confirm-simple-loss")}
+                  role="alert"
+                  className="text-xs font-semibold text-[var(--crimson)]"
+                >
+                  {fieldErrors["confirm-simple-loss"]}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Zone 3: Performance Bench Parameters (Explicit Concurrency vs QPS) */}
+        {!form.yamlMode && !form.preservedStepMode && form.enableBench && (
+          <div className="p-5 flex flex-col gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="text-[13.5px] font-bold m-0 text-[var(--text)]">性能压测参数</h3>
+              <Tabs
+                value={form.loadMode}
+                onValueChange={(v) => setField("loadMode", v as "concurrency" | "qps")}
+              >
+                <TabsList aria-label="负载施压模式">
+                  <TabsTrigger value="concurrency">闭环并发 (Concurrency)</TabsTrigger>
+                  <TabsTrigger value="qps">开环速率 (QPS)</TabsTrigger>
+                </TabsList>
+              </Tabs>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="b-dataset-trigger">数据集 (--dataset)</Label>
-                <Select value={bDataset} onValueChange={setBDataset}>
+                <Label htmlFor="b-dataset-trigger">负载数据集</Label>
+                <Select value={form.bDataset} onValueChange={(v) => setField("bDataset", v)}>
                   <SelectTrigger id="b-dataset-trigger">
                     <SelectValue />
                   </SelectTrigger>
@@ -465,80 +945,179 @@ export function LaunchView({
                 </Select>
               </div>
 
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="b-conc">并发度列表 (空格分隔)</Label>
-                <Input
-                  id="b-conc"
-                  value={bConc}
-                  onChange={(e) => setBConc(e.target.value)}
-                  placeholder="1 8 32 64"
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  className="tabular-mono"
-                />
-              </div>
+              {form.loadMode === "concurrency" ? (
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="b-conc">并发度列表 (空格或逗号分隔)</Label>
+                  <Input
+                    id="b-conc"
+                    value={form.bConc}
+                    onChange={(e) => setField("bConc", e.target.value)}
+                    aria-invalid={fieldErrors["b-conc"] ? "true" : "false"}
+                    aria-describedby={fieldErrors["b-conc"] ? errId("b-conc") : undefined}
+                    placeholder="1 8 32"
+                    className={cn("tabular-mono", fieldErrors["b-conc"] && "border-[var(--crimson)]")}
+                  />
+                  {fieldErrors["b-conc"] && (
+                    <span id={errId("b-conc")} className="text-xs text-[var(--crimson)]">
+                      {fieldErrors["b-conc"]}
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="b-qps">目标 QPS 列表 (req/s，默认不限并发)</Label>
+                  <Input
+                    id="b-qps"
+                    value={form.bQps}
+                    onChange={(e) => setField("bQps", e.target.value)}
+                    aria-invalid={fieldErrors["b-qps"] ? "true" : "false"}
+                    aria-describedby={fieldErrors["b-qps"] ? errId("b-qps") : undefined}
+                    placeholder="2 4 8"
+                    className={cn("tabular-mono", fieldErrors["b-qps"] && "border-[var(--crimson)]")}
+                  />
+                  {fieldErrors["b-qps"] && (
+                    <span id={errId("b-qps")} className="text-xs text-[var(--crimson)]">
+                      {fieldErrors["b-qps"]}
+                    </span>
+                  )}
+                  <div className="flex items-center gap-2 mt-1">
+                    <Switch
+                      id="b-qps-cap-sw"
+                      checked={form.bQpsCapEnabled}
+                      onCheckedChange={(v) => setField("bQpsCapEnabled", v)}
+                    />
+                    <Label htmlFor="b-qps-cap-sw" className="text-xs cursor-pointer">
+                      同时限制最大并发上限
+                    </Label>
+                  </div>
+                  {form.bQpsCapEnabled && (
+                    <>
+                      <Input
+                        id="b-qps-cap"
+                        value={form.bQpsConcCap}
+                        onChange={(e) => setField("bQpsConcCap", e.target.value)}
+                        aria-invalid={fieldErrors["b-qps-cap"] ? "true" : "false"}
+                        aria-describedby={fieldErrors["b-qps-cap"] ? errId("b-qps-cap") : undefined}
+                        placeholder="例如: 16"
+                        className={cn("tabular-mono", fieldErrors["b-qps-cap"] && "border-[var(--crimson)]")}
+                      />
+                      {fieldErrors["b-qps-cap"] && (
+                        <span id={errId("b-qps-cap")} className="text-xs text-[var(--crimson)]">
+                          {fieldErrors["b-qps-cap"]}
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
 
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="b-num-req">请求总数 (--num-requests)</Label>
+                <Label htmlFor="b-num-req">每轮请求数 (--num-requests)</Label>
                 <Input
                   id="b-num-req"
                   type="number"
                   min={1}
-                  value={bNumReq}
-                  onChange={(e) => setBNumReq(e.target.value)}
-                  className="tabular-mono"
+                  value={form.bNumReq}
+                  onChange={(e) => setField("bNumReq", e.target.value)}
+                  aria-invalid={fieldErrors["b-num-req"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["b-num-req"] ? errId("b-num-req") : undefined}
+                  className={cn("tabular-mono", fieldErrors["b-num-req"] && "border-[var(--crimson)]")}
                 />
+                {fieldErrors["b-num-req"] && (
+                  <span id={errId("b-num-req")} className="text-xs text-[var(--crimson)]">
+                    {fieldErrors["b-num-req"]}
+                  </span>
+                )}
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="b-in-len">输入长度 (Input Len)</Label>
+                <Label htmlFor="b-in-len">输入长度 (Input Tokens)</Label>
                 <Input
                   id="b-in-len"
                   type="number"
                   min={1}
-                  value={bInLen}
-                  onChange={(e) => setBInLen(e.target.value)}
-                  className="tabular-mono"
+                  value={form.bInLen}
+                  onChange={(e) => setField("bInLen", e.target.value)}
+                  aria-invalid={fieldErrors["b-in-len"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["b-in-len"] ? errId("b-in-len") : undefined}
+                  className={cn("tabular-mono", fieldErrors["b-in-len"] && "border-[var(--crimson)]")}
                 />
+                {fieldErrors["b-in-len"] && (
+                  <span id={errId("b-in-len")} className="text-xs text-[var(--crimson)]">
+                    {fieldErrors["b-in-len"]}
+                  </span>
+                )}
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="b-out-len">输出长度 (Output Len)</Label>
+                <Label htmlFor="b-out-len">输出长度 (Output Tokens)</Label>
                 <Input
                   id="b-out-len"
                   type="number"
-                  min={1}
-                  value={bOutLen}
-                  onChange={(e) => setBOutLen(e.target.value)}
-                  className="tabular-mono"
+                  min={0}
+                  value={form.bOutLen}
+                  onChange={(e) => setField("bOutLen", e.target.value)}
+                  aria-invalid={fieldErrors["b-out-len"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["b-out-len"] ? errId("b-out-len") : undefined}
+                  className={cn("tabular-mono", fieldErrors["b-out-len"] && "border-[var(--crimson)]")}
                 />
+                {fieldErrors["b-out-len"] && (
+                  <span id={errId("b-out-len")} className="text-xs text-[var(--crimson)]">
+                    {fieldErrors["b-out-len"]}
+                  </span>
+                )}
               </div>
 
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="b-warmup">预热请求数 (Warmup)</Label>
-                <Input
-                  id="b-warmup"
-                  type="number"
-                  min={0}
-                  value={bWarmup}
-                  onChange={(e) => setBWarmup(e.target.value)}
-                  className="tabular-mono"
-                />
+              <div className="grid grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="b-repeat">重复轮数</Label>
+                  <Input
+                    id="b-repeat"
+                    type="number"
+                    min={1}
+                    value={form.bRepeat}
+                    onChange={(e) => setField("bRepeat", e.target.value)}
+                    aria-invalid={fieldErrors["b-repeat"] ? "true" : "false"}
+                    aria-describedby={fieldErrors["b-repeat"] ? errId("b-repeat") : undefined}
+                    className={cn("tabular-mono", fieldErrors["b-repeat"] && "border-[var(--crimson)]")}
+                  />
+                  {fieldErrors["b-repeat"] && (
+                    <span id={errId("b-repeat")} className="text-xs text-[var(--crimson)]">
+                      {fieldErrors["b-repeat"]}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="b-warmup">预热请求数 (0 关闭)</Label>
+                  <Input
+                    id="b-warmup"
+                    type="number"
+                    min={0}
+                    value={form.bWarmup}
+                    onChange={(e) => setField("bWarmup", e.target.value)}
+                    aria-invalid={fieldErrors["b-warmup"] ? "true" : "false"}
+                    aria-describedby={fieldErrors["b-warmup"] ? errId("b-warmup") : undefined}
+                    className={cn("tabular-mono", fieldErrors["b-warmup"] && "border-[var(--crimson)]")}
+                  />
+                  {fieldErrors["b-warmup"] && (
+                    <span id={errId("b-warmup")} className="text-xs text-[var(--crimson)]">
+                      {fieldErrors["b-warmup"]}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
           </div>
         )}
 
-        {/* Zone 4: Eval Dataset Parameters */}
-        {enableEvalDs && (
-          <div className="p-5">
-            <h3 className="text-[13.5px] font-bold m-0 mb-3 text-[var(--text)]">
-              数据集正确性评测 (aib eval-dataset · 自动剥离 &lt;think&gt; 保存逐题明细)
-            </h3>
-            <div className="flex flex-wrap gap-2 mb-4">
+        {/* Zone 4: Eval Dataset */}
+        {!form.yamlMode && !form.preservedStepMode && form.enableEvalDs && (
+          <div className="p-5 flex flex-col gap-3.5">
+            <h3 className="text-[13.5px] font-bold m-0 text-[var(--text)]">数据集正确性评测</h3>
+            <div id="ed-datasets" className="flex flex-wrap gap-2">
               {["gsm8k", "gpqa", "aime25", "constrained_decoding"].map((ds) => {
-                const active = dsSelected.includes(ds);
+                const active = form.dsSelected.includes(ds);
                 return (
                   <button
                     key={ds}
@@ -557,17 +1136,45 @@ export function LaunchView({
                 );
               })}
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            {fieldErrors["ed-datasets"] && (
+              <span className="text-xs text-[var(--crimson)]">{fieldErrors["ed-datasets"]}</span>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="ed-num-q">抽样题数 (留空全量)</Label>
                 <Input
                   id="ed-num-q"
                   type="number"
                   min={1}
-                  value={edNumQ}
-                  onChange={(e) => setEdNumQ(e.target.value)}
+                  value={form.edNumQ}
+                  onChange={(e) => setField("edNumQ", e.target.value)}
+                  aria-invalid={fieldErrors["ed-num-q"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["ed-num-q"] ? errId("ed-num-q") : undefined}
                   className="tabular-mono"
                 />
+                {fieldErrors["ed-num-q"] && (
+                  <span id={errId("ed-num-q")} className="text-xs text-[var(--crimson)]">
+                    {fieldErrors["ed-num-q"]}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="ed-num-shots">Few-shot 数 (0 允许)</Label>
+                <Input
+                  id="ed-num-shots"
+                  type="number"
+                  min={0}
+                  value={form.edNumShots}
+                  onChange={(e) => setField("edNumShots", e.target.value)}
+                  aria-invalid={fieldErrors["ed-num-shots"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["ed-num-shots"] ? errId("ed-num-shots") : undefined}
+                  className="tabular-mono"
+                />
+                {fieldErrors["ed-num-shots"] && (
+                  <span id={errId("ed-num-shots")} className="text-xs text-[var(--crimson)]">
+                    {fieldErrors["ed-num-shots"]}
+                  </span>
+                )}
               </div>
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="ed-conc">评测并发度</Label>
@@ -575,83 +1182,123 @@ export function LaunchView({
                   id="ed-conc"
                   type="number"
                   min={1}
-                  value={edConc}
-                  onChange={(e) => setEdConc(e.target.value)}
+                  value={form.edConc}
+                  onChange={(e) => setField("edConc", e.target.value)}
+                  aria-invalid={fieldErrors["ed-conc"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["ed-conc"] ? errId("ed-conc") : undefined}
                   className="tabular-mono"
                 />
+                {fieldErrors["ed-conc"] && (
+                  <span id={errId("ed-conc")} className="text-xs text-[var(--crimson)]">
+                    {fieldErrors["ed-conc"]}
+                  </span>
+                )}
               </div>
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="ed-repeat">重复轮数 (Repeat)</Label>
+                <Label htmlFor="ed-repeat">重复轮数</Label>
                 <Input
                   id="ed-repeat"
                   type="number"
                   min={1}
-                  value={edRepeat}
-                  onChange={(e) => setEdRepeat(e.target.value)}
+                  value={form.edRepeat}
+                  onChange={(e) => setField("edRepeat", e.target.value)}
+                  aria-invalid={fieldErrors["ed-repeat"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["ed-repeat"] ? errId("ed-repeat") : undefined}
                   className="tabular-mono"
                 />
+                {fieldErrors["ed-repeat"] && (
+                  <span id={errId("ed-repeat")} className="text-xs text-[var(--crimson)]">
+                    {fieldErrors["ed-repeat"]}
+                  </span>
+                )}
               </div>
             </div>
           </div>
         )}
 
-        {/* Zone 5: Logits / Hidden States Parameters */}
-        {(enableLogits || enableHidden) && (
-          <div className="p-5">
-            <h3 className="text-[13.5px] font-bold m-0 mb-3.5 text-[var(--text)]">
-              跨端点数值对齐参数 (Reference vs Target)
+        {/* Zone 5: Logits / Hidden States */}
+        {!form.yamlMode && !form.preservedStepMode && (form.enableLogits || form.enableHidden) && (
+          <div className="p-5 flex flex-col gap-4">
+            <h3 className="text-[13.5px] font-bold m-0 text-[var(--text)]">
+              数值采集与对齐参数 ({form.enableHidden ? "Reference vs Target" : "支持无参考采集或在线对照"})
             </h3>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="el-ref-url">Reference 黄金基准服务 URL</Label>
+                <Label htmlFor="el-ref-url">
+                  {form.enableHidden
+                    ? "Reference 参考服务 URL (Hidden States 必填)"
+                    : "Reference 参考服务 URL (可选，留空为仅采集 Logits)"}
+                </Label>
                 <Input
                   id="el-ref-url"
                   type="url"
-                  placeholder="http://10.x.x.x:30001"
-                  value={elRefUrl}
-                  onChange={(e) => setElRefUrl(e.target.value)}
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  className="tabular-mono"
+                  placeholder={form.enableHidden ? "http://10.x.x.x:30001" : "留空表示仅采集；填写则实时对照"}
+                  value={form.elRefUrl}
+                  onChange={(e) => setField("elRefUrl", e.target.value)}
+                  required={form.enableHidden}
+                  aria-invalid={fieldErrors["el-ref-url"] ? "true" : "false"}
+                  aria-describedby={
+                    fieldErrors["el-ref-url"]
+                      ? `${errId("el-ref-url")} el-ref-url-hint`
+                      : "el-ref-url-hint"
+                  }
+                  className={cn("tabular-mono", fieldErrors["el-ref-url"] && "border-[var(--crimson)]")}
                 />
+                <span id="el-ref-url-hint" className="text-[11.5px] text-[var(--text-muted)]">
+                  {form.enableHidden
+                    ? "Hidden States 校验必须提供在线参考端点；Logits 留空时仅采集当前端点供后续离线对比。"
+                    : "留空将执行无参考 Logits 采集 (capture)，可在版本对比页与基线会话的采集结果离线比对。"}
+                </span>
+                {fieldErrors["el-ref-url"] && (
+                  <span id={errId("el-ref-url")} className="text-xs text-[var(--crimson)]">
+                    {fieldErrors["el-ref-url"]}
+                  </span>
+                )}
               </div>
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="el-prompt">测试 Prompt</Label>
                 <Input
                   id="el-prompt"
-                  value={elPrompt}
-                  onChange={(e) => setElPrompt(e.target.value)}
+                  value={form.elPrompt}
+                  onChange={(e) => setField("elPrompt", e.target.value)}
                   className="tabular-mono"
                 />
               </div>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="el-atol">绝对误差容限 (atol)</Label>
+                <Label htmlFor="el-atol">绝对容差 atol (0 允许)</Label>
                 <Input
                   id="el-atol"
-                  value={elAtol}
-                  onChange={(e) => setElAtol(e.target.value)}
+                  value={form.elAtol}
+                  onChange={(e) => setField("elAtol", e.target.value)}
+                  aria-invalid={fieldErrors["el-atol"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["el-atol"] ? errId("el-atol") : undefined}
                   inputMode="decimal"
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  className="tabular-mono"
+                  className={cn("tabular-mono", fieldErrors["el-atol"] && "border-[var(--crimson)]")}
                 />
+                {fieldErrors["el-atol"] && (
+                  <span id={errId("el-atol")} className="text-xs text-[var(--crimson)]">
+                    {fieldErrors["el-atol"]}
+                  </span>
+                )}
               </div>
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="el-rtol">相对误差容限 (rtol)</Label>
+                <Label htmlFor="el-rtol">相对容差 rtol (0 允许)</Label>
                 <Input
                   id="el-rtol"
-                  value={elRtol}
-                  onChange={(e) => setElRtol(e.target.value)}
+                  value={form.elRtol}
+                  onChange={(e) => setField("elRtol", e.target.value)}
+                  aria-invalid={fieldErrors["el-rtol"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["el-rtol"] ? errId("el-rtol") : undefined}
                   inputMode="decimal"
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  className="tabular-mono"
+                  className={cn("tabular-mono", fieldErrors["el-rtol"] && "border-[var(--crimson)]")}
                 />
+                {fieldErrors["el-rtol"] && (
+                  <span id={errId("el-rtol")} className="text-xs text-[var(--crimson)]">
+                    {fieldErrors["el-rtol"]}
+                  </span>
+                )}
               </div>
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="el-max-tok">Max Tokens</Label>
@@ -659,10 +1306,17 @@ export function LaunchView({
                   id="el-max-tok"
                   type="number"
                   min={1}
-                  value={elMaxTok}
-                  onChange={(e) => setElMaxTok(e.target.value)}
+                  value={form.elMaxTok}
+                  onChange={(e) => setField("elMaxTok", e.target.value)}
+                  aria-invalid={fieldErrors["el-max-tok"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["el-max-tok"] ? errId("el-max-tok") : undefined}
                   className="tabular-mono"
                 />
+                {fieldErrors["el-max-tok"] && (
+                  <span id={errId("el-max-tok")} className="text-xs text-[var(--crimson)]">
+                    {fieldErrors["el-max-tok"]}
+                  </span>
+                )}
               </div>
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="el-topk">Top-K Logprobs</Label>
@@ -671,25 +1325,30 @@ export function LaunchView({
                   type="number"
                   min={1}
                   max={20}
-                  value={elTopk}
-                  onChange={(e) => setElTopk(e.target.value)}
+                  value={form.elTopk}
+                  onChange={(e) => setField("elTopk", e.target.value)}
+                  aria-invalid={fieldErrors["el-topk"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["el-topk"] ? errId("el-topk") : undefined}
                   className="tabular-mono"
                 />
+                {fieldErrors["el-topk"] && (
+                  <span id={errId("el-topk")} className="text-xs text-[var(--crimson)]">
+                    {fieldErrors["el-topk"]}
+                  </span>
+                )}
               </div>
             </div>
           </div>
         )}
 
         {/* Zone 6: SLO Capacity Search */}
-        {enableSlo && (
+        {!form.yamlMode && !form.preservedStepMode && form.enableSlo && (
           <div className="p-5">
-            <h3 className="text-[13.5px] font-bold m-0 mb-3.5 text-[var(--text)]">
-              SLO 二分容量搜索参数 (aib slo)
-            </h3>
+            <h3 className="text-[13.5px] font-bold m-0 mb-3.5 text-[var(--text)]">SLO 二分容量搜索参数</h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="slo-param-trigger">搜索维度</Label>
-                <Select value={sloParam} onValueChange={setSloParam}>
+                <Select value={form.sloParam} onValueChange={(v) => setField("sloParam", v)}>
                   <SelectTrigger id="slo-param-trigger" className="tabular-mono">
                     <SelectValue />
                   </SelectTrigger>
@@ -700,24 +1359,33 @@ export function LaunchView({
                 </Select>
               </div>
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="slo-min">搜索下界 (Min)</Label>
+                <Label htmlFor="slo-min">搜索下界</Label>
                 <Input
                   id="slo-min"
                   type="number"
                   min={1}
-                  value={sloMin}
-                  onChange={(e) => setSloMin(e.target.value)}
+                  value={form.sloMin}
+                  onChange={(e) => setField("sloMin", e.target.value)}
+                  aria-invalid={fieldErrors["slo-min"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["slo-min"] ? errId("slo-min") : undefined}
                   className="tabular-mono"
                 />
+                {fieldErrors["slo-min"] && (
+                  <span id={errId("slo-min")} className="text-xs text-[var(--crimson)]">
+                    {fieldErrors["slo-min"]}
+                  </span>
+                )}
               </div>
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="slo-max">搜索上界 (Max)</Label>
+                <Label htmlFor="slo-max">搜索上界</Label>
                 <Input
                   id="slo-max"
                   type="number"
                   min={1}
-                  value={sloMax}
-                  onChange={(e) => setSloMax(e.target.value)}
+                  value={form.sloMax}
+                  onChange={(e) => setField("sloMax", e.target.value)}
+                  aria-invalid={fieldErrors["slo-max"] ? "true" : "false"}
+                  aria-describedby={fieldErrors["slo-max"] ? errId("slo-max") : undefined}
                   className="tabular-mono"
                 />
               </div>
@@ -727,8 +1395,8 @@ export function LaunchView({
                   id="slo-ttft"
                   type="number"
                   min={1}
-                  value={sloTtft}
-                  onChange={(e) => setSloTtft(e.target.value)}
+                  value={form.sloTtft}
+                  onChange={(e) => setField("sloTtft", e.target.value)}
                   className="tabular-mono"
                 />
               </div>
@@ -736,179 +1404,209 @@ export function LaunchView({
           </div>
         )}
 
+        {/* Pre-Submit Execution Preview Strip (S06 & S09) */}
+        <div className="px-5 py-3.5 bg-[var(--surface-subtle)]/55 flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold text-[var(--text-sec)]">
+              执行计划预览（按序执行）
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={!liveBuild.ok}
+                onClick={() => handleCopySnippet("cli")}
+              >
+                {copiedKind === "cli" ? (
+                  <Check className="w-3.5 h-3.5 text-[var(--emerald)]" strokeWidth={2} aria-hidden="true" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                )}
+                <span>复制 CLI</span>
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={!liveBuild.ok}
+                onClick={() => handleCopySnippet("curl")}
+              >
+                {copiedKind === "curl" ? (
+                  <Check className="w-3.5 h-3.5 text-[var(--emerald)]" strokeWidth={2} aria-hidden="true" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                )}
+                <span>复制 HTTP 请求</span>
+              </Button>
+            </div>
+          </div>
+          {liveBuild.previewLines.length > 0 ? (
+            <ol className="m-0 pl-5 text-xs text-[var(--text-sec)] tabular-mono flex flex-col gap-1">
+              {liveBuild.previewLines.map((line, i) => (
+                <li key={i}>{line}</li>
+              ))}
+            </ol>
+          ) : (
+            <div className="text-xs text-[var(--text-muted)]">
+              完善必填参数后将在此显示实际执行负载点与顺序
+            </div>
+          )}
+        </div>
+
         {/* Submit Bar */}
-        <div className="px-5 py-4 flex flex-wrap items-center gap-3 bg-[var(--surface-subtle)]/50">
+        <div className="px-5 py-4 flex flex-wrap items-center gap-3">
           <Button type="submit" variant="primary" size="lg" loading={submitBusy}>
             <Play className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            <span>提交并启动任务</span>
+            <span>提交测试任务</span>
           </Button>
-          {submitStatus && (
-            <div
+          <Button variant="secondary" size="md" loading={validateBusy} onClick={handleServerValidate}>
+            提交前校验
+          </Button>
+          {validateMsg && (
+            <span
               role="status"
               className={cn(
-                "inline-flex items-center gap-1.5 text-[13px] font-medium",
-                submitStatus.ok ? "text-[var(--emerald)]" : "text-[var(--crimson)]"
+                "text-xs font-medium",
+                validateMsg.ok ? "text-[var(--emerald)]" : "text-[var(--crimson)]"
               )}
             >
-              {submitStatus.ok ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-              ) : (
-                <XCircle className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-              )}
-              <span>{submitStatus.msg}</span>
-            </div>
+              {validateMsg.msg}
+            </span>
+          )}
+          {submitError && (
+            <span
+              role="alert"
+              className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--crimson)]"
+            >
+              <XCircle className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              <span>提交失败: {submitError}</span>
+            </span>
           )}
         </div>
       </form>
 
-      {/* Recent Jobs Queue Table (click row to open right-hand Live Console Drawer) */}
-      <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
-        <div className="px-5 py-3 border-b border-[var(--border)] flex items-center justify-between gap-2">
-          <h3 id="recent-jobs-heading" className="text-sm font-bold m-0 text-[var(--text)]">
-            任务执行队列 ({jobs.length})
-          </h3>
-          <span className="text-xs text-[var(--text-muted)]">点击任意任务滑出右侧实时日志抽屉</span>
-        </div>
-        <div tabIndex={0} role="region" aria-labelledby="recent-jobs-heading" className="overflow-x-auto max-h-72">
-          <table className="w-full border-collapse text-[13px] tabular-nums">
-            <thead className="sticky top-0 z-10 bg-[var(--surface-subtle)] text-[var(--text-muted)] text-[11.5px] uppercase tracking-wider border-b border-[var(--border)]">
-              <tr>
-                <th scope="col" className="py-2.5 px-4 text-left font-semibold">Job ID</th>
-                <th scope="col" className="py-2.5 px-3 text-left font-semibold">类型</th>
-                <th scope="col" className="py-2.5 px-3 text-left font-semibold">状态</th>
-                <th scope="col" className="py-2.5 px-3 text-left font-semibold">当前阶段与进度</th>
-                <th scope="col" className="py-2.5 px-4 text-right font-semibold">操作</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border)]">
-              {jobs.length === 0 ? (
-                <tr>
-                  <td colSpan={5} className="py-8 text-center text-xs text-[var(--text-muted)]">
-                    暂无执行记录，在上方提交任务后将在此实时更新队列与进度
-                  </td>
-                </tr>
-              ) : (
-                jobs.map((j) => {
-                  const pct = j.status === "succeeded" ? 100 : j.progress?.pct ?? 0;
-                  const tone =
-                    j.status === "succeeded"
-                      ? "success"
-                      : j.status === "failed"
-                      ? "danger"
-                      : j.status === "running"
-                      ? "brand"
-                      : "neutral";
-                  return (
-                    <tr
-                      key={j.job_id}
-                      onClick={(e) => {
-                        if ((e.target as HTMLElement).closest("button")) return;
-                        onOpenJobConsole(j.job_id);
-                      }}
-                      className="cursor-pointer hover:bg-[var(--surface-subtle)] transition-colors"
-                    >
-                      <td className="py-2.5 px-4 font-semibold tabular-mono">{j.job_id}</td>
-                      <td className="py-2.5 px-3 tabular-mono">{j.job_type}</td>
-                      <td className="py-2.5 px-3">
-                        <Badge tone={tone} className="tabular-mono">{j.status}</Badge>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <div className="flex items-center gap-2.5 max-w-xs">
-                          <div className="w-24 h-1.5 rounded-full bg-[var(--surface-subtle)] overflow-hidden shrink-0">
-                            <div className="h-full bg-[var(--brand)]" style={{ width: `${pct}%` }} />
-                          </div>
-                          <span className="text-xs tabular-mono text-[var(--text-sec)] truncate">
-                            {j.progress?.stage || "-"} ({pct}%)
-                          </span>
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-4 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <Button variant="secondary" size="sm" onClick={() => onOpenJobConsole(j.job_id)}>
-                            <Terminal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                            <span>日志</span>
-                          </Button>
-                          <Button variant="ghost" size="sm" onClick={() => onOpenSessionInCompare(j.session_id)}>
-                            <GitCompareArrows className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                            <span>查看对比</span>
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Right Slide-Over Sheet: Advanced Benchmark Configuration */}
+      {/* Right Slide-Over Drawer: Advanced Parameters */}
       <Sheet open={advOpen} onOpenChange={setAdvOpen}>
         <SheetContent side="right" className="max-w-md">
           <SheetHeader>
-            <SheetTitle>高级压测参数 (aib bench)</SheetTitle>
-            <SheetDescription>配置开环请求速率扫描、前缀缓存比例、SLO Goodput 阈值与缓存清理行为</SheetDescription>
+            <SheetTitle>高级测试参数</SheetTitle>
+            <SheetDescription>
+              缓存策略、到达分布、Goodput SLO、采样覆盖参数与调用凭据（凭据仅用于执行，不落盘）
+            </SheetDescription>
           </SheetHeader>
           <div className="p-5 flex-1 overflow-y-auto flex flex-col gap-4">
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="adv-qps">开环 QPS 列表 (空格分隔，留空则按并发闭环压测)</Label>
+              <Label htmlFor="b-workload-name">工作负载别名 (可选)</Label>
               <Input
-                id="adv-qps"
-                placeholder="如: 2 8 16 32"
-                value={bQps}
-                onChange={(e) => setBQps(e.target.value)}
-                autoCorrect="off"
-                autoCapitalize="none"
-                spellCheck={false}
+                id="b-workload-name"
+                value={form.bWorkloadName}
+                onChange={(e) => setField("bWorkloadName", e.target.value)}
+                placeholder="例如: short / long-prefill"
                 className="tabular-mono"
               />
             </div>
 
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="adv-cache-ratio">共享前缀比例 Cache Ratio (0.0 ~ 1.0)</Label>
-              <Input
-                id="adv-cache-ratio"
-                value={bCacheRatio}
-                onChange={(e) => setBCacheRatio(e.target.value)}
-                inputMode="decimal"
-                autoCorrect="off"
-                autoCapitalize="none"
-                spellCheck={false}
-                className="tabular-mono"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="adv-goodput">Goodput 达标阈值 (可选)</Label>
-              <Input
-                id="adv-goodput"
-                placeholder="ttft:500 tpot:50"
-                value={bGoodput}
-                onChange={(e) => setBGoodput(e.target.value)}
-                autoCorrect="off"
-                autoCapitalize="none"
-                spellCheck={false}
-                className="tabular-mono"
-              />
-            </div>
-
-            <div className="pt-2 border-t border-[var(--border)] flex items-center justify-between gap-3">
-              <div>
-                <Label htmlFor="adv-no-flush" className="cursor-pointer">
-                  跳过压测前 /flush_cache
-                </Label>
-                <p className="text-xs text-[var(--text-muted)] m-0 mt-0.5">
-                  保留服务端现有 KV 缓存状态，适用于热缓存回归测试
-                </p>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="b-seed">随机种子 (Seed)</Label>
+                <Input
+                  id="b-seed"
+                  type="number"
+                  value={form.bSeed}
+                  onChange={(e) => setField("bSeed", e.target.value)}
+                  className="tabular-mono"
+                />
               </div>
-              <Switch id="adv-no-flush" checked={bNoFlush} onCheckedChange={setBNoFlush} />
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="b-burstiness">Burstiness (0=定长, 1=泊松)</Label>
+                <Input
+                  id="b-burstiness"
+                  value={form.bBurstiness}
+                  onChange={(e) => setField("bBurstiness", e.target.value)}
+                  className="tabular-mono"
+                />
+              </div>
             </div>
-          </div>
-          <div className="px-5 py-3.5 border-t border-[var(--border)] flex justify-end">
-            <Button variant="primary" onClick={() => setAdvOpen(false)}>
-              完成配置
-            </Button>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="b-cache-ratio">前缀缓存比例 (0~1)</Label>
+                <Input
+                  id="b-cache-ratio"
+                  value={form.bCacheRatio}
+                  onChange={(e) => setField("bCacheRatio", e.target.value)}
+                  className="tabular-mono"
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="b-range-ratio">长度随机范围比例 (0~1)</Label>
+                <Input
+                  id="b-range-ratio"
+                  value={form.bRangeRatio}
+                  onChange={(e) => setField("bRangeRatio", e.target.value)}
+                  className="tabular-mono"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="b-goodput">Goodput SLO 阈值 (留空表示不设 SLO)</Label>
+              <Input
+                id="b-goodput"
+                value={form.bGoodput}
+                onChange={(e) => setField("bGoodput", e.target.value)}
+                placeholder="例如: ttft:500 tpot:50"
+                className="tabular-mono"
+              />
+            </div>
+
+            <div className="flex items-center gap-2.5 pt-1">
+              <Switch
+                id="b-no-flush"
+                checked={form.bNoFlush}
+                onCheckedChange={(v) => setField("bNoFlush", v)}
+              />
+              <Label htmlFor="b-no-flush" className="cursor-pointer font-medium">
+                禁用每轮前 /flush_cache（兼容通用 OpenAI 服务）
+              </Label>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="b-override">采样与覆盖参数 JSON (override_payload)</Label>
+              <Input
+                id="b-override"
+                value={form.bOverridePayload}
+                onChange={(e) => setField("bOverridePayload", e.target.value)}
+                placeholder='{"temperature": 0.0}'
+                className="tabular-mono"
+              />
+              {fieldErrors["b-override"] && (
+                <span className="text-xs text-[var(--crimson)]">{fieldErrors["b-override"]}</span>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="ed-dataset-path">本地评测集路径 (可选)</Label>
+              <Input
+                id="ed-dataset-path"
+                value={form.edDatasetPath}
+                onChange={(e) => setField("edDatasetPath", e.target.value)}
+                placeholder="/path/to/local-eval.jsonl"
+                className="tabular-mono"
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5 border-t border-[var(--border)] pt-4">
+              <Label htmlFor="job-api-key">模型调用 API Key (可选，不入库、不记日志)</Label>
+              <Input
+                id="job-api-key"
+                type="password"
+                autoComplete="off"
+                value={form.apiKey}
+                onChange={(e) => setField("apiKey", e.target.value)}
+                placeholder="仅执行期间在内存中透传"
+                className="tabular-mono"
+              />
+            </div>
           </div>
         </SheetContent>
       </Sheet>

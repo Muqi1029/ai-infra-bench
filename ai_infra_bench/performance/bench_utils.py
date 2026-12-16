@@ -47,7 +47,8 @@ def parse_goodput(items: Sequence[str] | None) -> Dict[str, float]:
 
 def prepare_warmup_requests(requests: List[Dict], args: Namespace) -> List[Dict]:
     """Build the warmup payloads requested by the benchmark configuration."""
-    if getattr(args, "disable_warmup", False):
+    num_warmup = getattr(args, "num_warmup_requests", 0)
+    if getattr(args, "disable_warmup", False) or num_warmup <= 0:
         return []
     cache_ratio = getattr(args, "cache_ratio", 0.0)
     prefix_len = compute_shared_prefix_len(getattr(args, "input_len", 0), cache_ratio)
@@ -59,11 +60,65 @@ def prepare_warmup_requests(requests: List[Dict], args: Namespace) -> List[Dict]
                 "max_tokens": 1,
                 "ignore_eos": True,
             }
-            for _ in range(args.num_warmup_requests)
+            for _ in range(num_warmup)
         ]
 
-    warmup_requests = requests[: args.num_warmup_requests]
+    warmup_requests = requests[:num_warmup]
     return warmup_requests
+
+
+def normalize_flush_cache_result(raw: Any, *, enabled: bool) -> Dict[str, Any]:
+    """Normalize a flush_cache() outcome into a uniform metadata dictionary."""
+    if not enabled:
+        return {
+            "enabled": False,
+            "attempted": False,
+            "status": "disabled",
+            "http_status": None,
+        }
+    if isinstance(raw, Mapping):
+        return {
+            "enabled": True,
+            "attempted": bool(raw.get("attempted", True)),
+            "status": str(raw.get("status") or "ok"),
+            "http_status": raw.get("http_status"),
+        }
+    return {
+        "enabled": True,
+        "attempted": True,
+        "status": "ok",
+        "http_status": None,
+    }
+
+
+def summarize_warmup_outputs(
+    outputs: Sequence[OutputMetric] | None,
+    *,
+    enabled: bool,
+    mode: str,
+    requested: int,
+) -> Dict[str, Any]:
+    """Build structured warmup metadata excluding warmup traffic from formal stats."""
+    if not enabled or requested <= 0:
+        return {
+            "enabled": False,
+            "mode": mode,
+            "requested": 0,
+            "executed": 0,
+            "succeeded": 0,
+            "failed": 0,
+        }
+    items = list(outputs or [])
+    succeeded = sum(1 for item in items if getattr(item, "success", False))
+    executed = len(items)
+    return {
+        "enabled": True,
+        "mode": mode,
+        "requested": int(requested),
+        "executed": executed,
+        "succeeded": succeeded,
+        "failed": executed - succeeded,
+    }
 
 
 def compute_random_lens(full_len: int, range_ratio: float, num: int) -> List[int]:
@@ -121,7 +176,19 @@ def add_output_args(
         help=metric_help,
     )
     parser.add_argument(
+        "--result-path",
+        type=str,
+        default=None,
+        help="Optional path to append unified machine-readable JSONL result records",
+    )
+    parser.add_argument(
         "--label", help="Label used to describe this benchmark, stored in metric files"
+    )
+    parser.add_argument(
+        "--service-version",
+        type=str,
+        default=None,
+        help="Optional tested inference service version recorded in result metadata",
     )
     parser.add_argument(
         "--goodput",
@@ -142,6 +209,11 @@ def validate_output_args(args: Namespace) -> None:
         for suffix in (".yaml", ".yml", ".json", ".jsonl")
     ):
         raise ValueError("--metric-path must end with .yaml, .yml, .json or .jsonl")
+
+    if (
+        result_path := getattr(args, "result_path", None)
+    ) and not result_path.lower().endswith(".jsonl"):
+        raise ValueError("--result-path must end with .jsonl")
 
     if getattr(args, "dump_finish_reason_length", False) and not args.dump_path:
         args.dump_path = "aib-dump.jsonl"
@@ -598,6 +670,8 @@ def handle_outputs(
     benchmark_mode: bool = True,
     goodput_thresholds: Mapping[str, float] | None = None,
     peak_concurrency: int | None = None,
+    warmup_info: Mapping[str, Any] | None = None,
+    flush_cache_info: Mapping[str, Any] | None = None,
 ) -> Dict:
     maybe_dump_outputs(outputs, dump_path, dump_content, dump_finish_reason_length)
 
@@ -631,6 +705,12 @@ def handle_outputs(
         goodput_thresholds=goodput_thresholds,
         peak_concurrency=peak_concurrency,
     )
+    metric_tables["status"] = stats.execution_status
+    metric_tables["passed"] = None
+    if warmup_info is not None:
+        metric_tables["warmup"] = dict(warmup_info)
+    if flush_cache_info is not None:
+        metric_tables["flush_cache"] = dict(flush_cache_info)
     if stats.num_failed_requests:
         logger.warning(f"Failed requests: {stats.num_failed_requests}")
 
@@ -639,6 +719,11 @@ def handle_outputs(
         emit_metric_table(title, rows)
 
     yaml_record = stats.build_yaml_record() if benchmark_mode else None
+    if yaml_record is not None:
+        if warmup_info is not None:
+            yaml_record["warmup"] = dict(warmup_info)
+        if flush_cache_info is not None:
+            yaml_record["flush_cache"] = dict(flush_cache_info)
     maybe_dump_metric_tables(metric_tables, metric_path, yaml_record=yaml_record)
 
     return metric_tables

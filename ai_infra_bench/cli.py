@@ -23,6 +23,14 @@ _COMMANDS: dict[str, SubcommandSpec] = {
         "ai_infra_bench.performance.bench:main",
         "Benchmark requests",
     ),
+    "run": SubcommandSpec(
+        "ai_infra_bench.suite:main",
+        "Run a reproducible YAML performance & correctness suite",
+    ),
+    "compare": SubcommandSpec(
+        "ai_infra_bench.compare_cli:main",
+        "Compare baseline and candidate performance & correctness results offline",
+    ),
     "slo": SubcommandSpec(
         "ai_infra_bench.slo:main",
         "Run a YAML-driven SLO search",

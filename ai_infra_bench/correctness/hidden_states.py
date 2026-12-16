@@ -41,6 +41,17 @@ PAYLOAD = {
 _USE_COLOR = False
 
 
+def _import_numpy():
+    try:
+        import numpy as np
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "eval-hidden-states requires numpy; install it with: "
+            "pip install 'ai-infra-bench[numerical]'"
+        ) from exc
+    return np
+
+
 @dataclass(frozen=True)
 class HiddenStateResult:
     base_url: str
@@ -109,6 +120,24 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Optional path to save hidden-state comparison (.json or .yaml)",
     )
     parser.add_argument(
+        "--result-path",
+        type=str,
+        default=None,
+        help="Optional path to append unified machine-readable JSONL result records",
+    )
+    parser.add_argument(
+        "--label",
+        type=str,
+        default=None,
+        help="Optional label describing this evaluation run",
+    )
+    parser.add_argument(
+        "--service-version",
+        type=str,
+        default=None,
+        help="Optional tested inference service version recorded in result metadata",
+    )
+    parser.add_argument(
         "--report-to",
         default=os.environ.get("AIB_REPORT_URL"),
         help="Optional AIB platform URL to upload comparison ($AIB_REPORT_URL)",
@@ -135,7 +164,7 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
 
 def extract_hidden_states(base_url: str, response: dict[str, Any]) -> HiddenStateResult:
     """Validate and normalize hidden states from a completion response."""
-    import numpy as np
+    np = _import_numpy()
 
     choices = response.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -168,7 +197,7 @@ def compare_results(
     rtol: float,
     atol: float,
 ) -> ComparisonResult:
-    import numpy as np
+    np = _import_numpy()
 
     if reference.shape != target.shape:
         return ComparisonResult(reference, target, shape_match=False, passed=False)
@@ -244,7 +273,7 @@ def print_endpoint_summary(
 
 
 def print_single_result(result: HiddenStateResult) -> None:
-    import numpy as np
+    np = _import_numpy()
 
     _section("Hidden states")
     print(f"  Shape: {_shape(result.shape)}")
@@ -366,6 +395,19 @@ async def run(args: argparse.Namespace) -> bool:
                 json.dumps(serialized, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
+    if getattr(args, "result_path", None) and serialized:
+        from ai_infra_bench.result import (
+            append_result_record,
+            build_eval_hidden_states_result_record,
+        )
+
+        rec = build_eval_hidden_states_result_record(
+            args=args,
+            serialized_comparisons=serialized,
+            passed=passed,
+            status="ok",
+        )
+        append_result_record(args.result_path, rec)
     if getattr(args, "report_to", None) and serialized:
         from ai_infra_bench.monitor.telemetry import report_to_platform
 

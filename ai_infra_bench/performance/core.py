@@ -266,19 +266,31 @@ async def request_func(
     return output
 
 
-async def flush_cache(session: aiohttp.ClientSession, flush_cache_endpoint: str):
+async def flush_cache(
+    session: aiohttp.ClientSession, flush_cache_endpoint: str
+) -> Dict[str, object]:
     successful_ct = 0
+    last_status: int | None = None
+    attempts = 0
     for i in range(FLUSH_CACHE_TRIES):
+        attempts = i + 1
         try:
             await asyncio.sleep(0.2)
             async with session.post(flush_cache_endpoint) as res:
+                last_status = res.status
                 response_text = await res.text()
                 if res.status in (404, 405):
                     logger.warning(
                         f"Cache flush endpoint {flush_cache_endpoint} returned "
                         f"HTTP {res.status}; skipping"
                     )
-                    return
+                    return {
+                        "attempted": True,
+                        "status": "unsupported",
+                        "http_status": res.status,
+                        "successful_tries": 0,
+                        "total_tries": attempts,
+                    }
                 if res.status != 200:
                     logger.warning(
                         f"Failed to send a flush_cache request in {i+1}/{FLUSH_CACHE_TRIES} tries. "
@@ -296,3 +308,10 @@ async def flush_cache(session: aiohttp.ClientSession, flush_cache_endpoint: str)
     logger.info(
         f"Successfully flush cache in count {successful_ct}/{FLUSH_CACHE_TRIES} tries"
     )
+    return {
+        "attempted": True,
+        "status": "ok" if successful_ct > 0 else "failed",
+        "http_status": 200 if successful_ct > 0 else last_status,
+        "successful_tries": successful_ct,
+        "total_tries": attempts,
+    }

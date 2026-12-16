@@ -782,3 +782,164 @@ def test_auto_register_falls_back_to_nat_push_when_pull_unreachable(tmp_path):
         pod.shutdown()
         pod.server_close()
         pod_thread.join(timeout=5)
+
+
+def test_s07_monitor_live_push_only_freshness_filters_and_deregister(tmp_path):
+    """S07: Push-only metadata, telemetry freshness vs true zero load, filters, and deregister retention."""
+    import time
+    import urllib.error
+    import urllib.request
+
+    layout = create_runtime_layout(tmp_path / "runtime")
+    write_runtime_config(layout, [], "127.0.0.1", 19090, 13000, "5s")
+    registry = TargetRegistry(
+        [],
+        layout.prometheus_config,
+        "5s",
+        "/metrics",
+        "http://127.0.0.1:19090",
+        sd_file_path=layout.targets_sd_path,
+    )
+    server = RegistryServer(registry, "127.0.0.1", 0)
+    server.start()
+    base = f"http://127.0.0.1:{server.port}"
+    opener = _opener_for_url(base)
+
+    def _req(path, method="GET", payload=None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        req = urllib.request.Request(
+            f"{base}{path}", data=data, method=method, headers=headers
+        )
+        try:
+            with opener.open(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    try:
+        # 1. Register pull target with true zero load sample (fresh)
+        st, reg = _req(
+            "/api/register",
+            "POST",
+            {
+                "url": "http://10.20.0.1:30000",
+                "target": "svc-idle",
+                "model": "qwen3-32b",
+                "revision": "rev-a",
+                "labels": {"cluster": "hz"},
+                "server_info": {"reachable": True, "models": ["qwen3-32b"]},
+            },
+        )
+        assert st == 200
+        idle_sess_id = reg["sessions"][0]["session_id"]
+        now = time.time()
+        server.store.record_live_point(
+            "svc-idle",
+            {
+                "ts": now,
+                "kv_cache_pct": 0.0,
+                "running_reqs": 0,
+                "waiting_reqs": 0,
+                "gen_throughput_tps": 0.0,
+            },
+        )
+
+        # 2. Register second pull target with stale telemetry sample (>30s old)
+        st, _ = _req(
+            "/api/register",
+            "POST",
+            {
+                "url": "http://10.20.0.2:30000",
+                "target": "svc-stale",
+                "model": "qwen3-32b",
+                "revision": "rev-b",
+                "labels": {"cluster": "sh"},
+                "server_info": {"reachable": True, "models": ["qwen3-32b"]},
+            },
+        )
+        assert st == 200
+        server.store.record_live_point(
+            "svc-stale",
+            {
+                "ts": now - 120.0,
+                "kv_cache_pct": 12.5,
+                "running_reqs": 2,
+                "waiting_reqs": 0,
+                "gen_throughput_tps": 50.0,
+            },
+        )
+
+        # 3. Push-only target (missing inference HTTP URL)
+        push_req = urllib.request.Request(
+            f"{base}/api/push?target=nat-push&labels=cluster=nat,model=llama3,revision=rev-p",
+            data=b"sglang:token_usage 0.25\nsglang:num_running_reqs 0\n",
+            method="POST",
+            headers={"Content-Type": "text/plain"},
+        )
+        with opener.open(push_req, timeout=5) as resp:
+            assert resp.status == 200
+
+        # Check /api/monitor/live metadata
+        st, live = _req("/api/monitor/live")
+        assert st == 200
+        by_label = {t["label"]: t for t in live["targets"]}
+        assert set(by_label.keys()) == {"svc-idle", "svc-stale", "nat-push"}
+
+        assert by_label["svc-idle"]["telemetry_freshness"] == "fresh"
+        assert by_label["svc-idle"]["latest"]["gen_throughput_tps"] == 0.0
+        assert by_label["svc-idle"]["latest"]["running_reqs"] == 0
+        assert by_label["svc-idle"]["inference_reachable"] is True
+
+        assert by_label["svc-stale"]["telemetry_freshness"] == "stale"
+        assert by_label["svc-stale"]["telemetry_age_s"] >= 100.0
+
+        assert by_label["nat-push"]["inference_reachable"] == "missing_url"
+        assert by_label["nat-push"]["base_url"].startswith("push://")
+
+        # Attempting to submit a job against push-only target without base_url returns 400
+        st, err = _req(
+            "/api/jobs",
+            "POST",
+            {
+                "target": "nat-push",
+                "job_type": "bench",
+                "params": {
+                    "dataset": "random",
+                    "num_requests": 2,
+                    "max_concurrency": [1],
+                },
+            },
+        )
+        assert st == 400
+        assert err["code"] == "missing_inference_url"
+        assert err["field"] == "base_url"
+
+        # Filters work on /api/targets and /api/monitor/live
+        st, filt_targets = _req(
+            "/api/targets?model=qwen3-32b&revision=rev-a&cluster=hz"
+        )
+        assert st == 200
+        assert [t["label"] for t in filt_targets["targets"]] == ["svc-idle"]
+
+        st, filt_live = _req("/api/monitor/live?cluster=sh")
+        assert st == 200
+        assert [t["label"] for t in filt_live["targets"]] == ["svc-stale"]
+
+        # Timeseries returns coverage metadata
+        st, ts_doc = _req("/api/monitor/timeseries?target=svc-idle&minutes=15")
+        assert st == 200
+        assert ts_doc["sample_count"] == 1
+        assert ts_doc["window_start_ts"] is not None
+        assert ts_doc["last_sample_at"] == ts_doc["window_end_ts"]
+
+        # Deregister removes from online targets but preserves historical session (offline)
+        st, _ = _req("/api/targets/svc-idle", "DELETE")
+        assert st == 200
+        st, after_targets = _req("/api/targets")
+        assert "svc-idle" not in {t["label"] for t in after_targets["targets"]}
+        st, hist_detail = _req(f"/api/sessions/{idle_sess_id}")
+        assert st == 200
+        assert hist_detail["status"] == "offline"
+    finally:
+        server.stop()

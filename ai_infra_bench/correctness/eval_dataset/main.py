@@ -58,6 +58,24 @@ def parse_args(argv=None):
         help="Optional path to save evaluation summary (.json or .yaml)",
     )
     parser.add_argument(
+        "--result-path",
+        type=str,
+        default=None,
+        help="Optional path to append unified machine-readable JSONL result records",
+    )
+    parser.add_argument(
+        "--label",
+        type=str,
+        default=None,
+        help="Optional label describing this evaluation run",
+    )
+    parser.add_argument(
+        "--service-version",
+        type=str,
+        default=None,
+        help="Optional tested inference service version recorded in result metadata",
+    )
+    parser.add_argument(
         "--report-to",
         default=os.environ.get("AIB_REPORT_URL"),
         help="Optional AIB platform URL to upload evaluation results ($AIB_REPORT_URL)",
@@ -101,6 +119,8 @@ def parse_args(argv=None):
         parser.error("--repeat must be positive")
     if args.num_questions is not None and args.num_questions < 1:
         parser.error("--num-questions must be positive")
+    if args.result_path and not args.result_path.lower().endswith(".jsonl"):
+        parser.error("--result-path must end with .jsonl")
 
     if DEEPSWE_EVAL in args.evals:
         if len(args.evals) != 1:
@@ -149,7 +169,14 @@ def main(argv=None):
     if runtime_args.metric_path and records:
         out_path = Path(runtime_args.metric_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        export_records = [{k: v for k, v in r.items() if k != "cases"} for r in records]
+        export_records = [
+            {
+                k: v
+                for k, v in r.items()
+                if k not in {"cases", "round_details", "eval_meta"}
+            }
+            for r in records
+        ]
         if out_path.suffix.lower() in {".yaml", ".yml"}:
             import yaml
 
@@ -162,16 +189,74 @@ def main(argv=None):
                 json.dumps(export_records, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
+    if getattr(runtime_args, "result_path", None) and records:
+        from ai_infra_bench.result import (
+            append_result_record,
+            build_eval_dataset_result_records,
+        )
+
+        for rec in build_eval_dataset_result_records(records, runtime_args):
+            append_result_record(runtime_args.result_path, rec)
     if runtime_args.report_to and records:
         from ai_infra_bench.monitor.telemetry import report_to_platform
+        from ai_infra_bench.result import (
+            compute_file_digest,
+            compute_override_payload_digest,
+            compute_prompt_template_digest,
+        )
+        from ai_infra_bench.utils.req import sanitize_sampling_params
 
+        override_sampling, override_digest = compute_override_payload_digest(
+            getattr(runtime_args, "override_payload", None)
+        )
+        ds_digest = compute_file_digest(getattr(runtime_args, "dataset_path", None))
+        report_runs = []
+        for r in records:
+            eval_meta = r.get("eval_meta") or {}
+            default_sampling = sanitize_sampling_params(
+                eval_meta.get("default_payload")
+            )
+            merged_sampling = {**default_sampling, **override_sampling}
+            merged_sampling.pop("model", None)
+            clean_r = {
+                k: v for k, v in r.items() if k not in {"round_details", "eval_meta"}
+            }
+            clean_r["dataset_version"] = ds_digest
+            clean_r["config_snapshot"] = {
+                "model": runtime_args.model,
+                "suite_name": r.get("suite_name"),
+                "dataset": str(
+                    eval_meta.get("dataset")
+                    or str(r.get("suite_name") or "dataset").lower().replace(" ", "_")
+                ),
+                "dataset_version": ds_digest,
+                "num_shots": (
+                    int(eval_meta["num_shots"])
+                    if eval_meta.get("num_shots") is not None
+                    else getattr(runtime_args, "num_shots", None)
+                ),
+                "num_questions": (
+                    int(eval_meta["num_questions"])
+                    if eval_meta.get("num_questions") is not None
+                    else getattr(runtime_args, "num_questions", None)
+                ),
+                "prompt_template_digest": compute_prompt_template_digest(
+                    eval_meta.get("prompt_template")
+                ),
+                "sampling": merged_sampling,
+                "override_payload_digest": override_digest,
+                "seed": getattr(runtime_args, "seed", None),
+                "max_concurrency": runtime_args.max_concurrency,
+                "repeat": runtime_args.repeat,
+            }
+            report_runs.append(clean_r)
         report_to_platform(
             runtime_args.report_to,
             {
                 "kind": "correctness",
                 "base_url": runtime_args.base_url,
                 "model": runtime_args.model,
-                "runs": records,
+                "runs": report_runs,
             },
         )
     return rc

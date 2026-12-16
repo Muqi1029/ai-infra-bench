@@ -74,19 +74,37 @@ def parse_override_payload(override_payload: str) -> Dict[str, Any]:
     return override
 
 
+def _copy_payload_value(value: Any) -> Any:
+    """Copy request values without per-element deepcopy on flat primitive lists."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, list):
+        if not value or all(
+            item is None or isinstance(item, (str, int, float, bool)) for item in value
+        ):
+            return list(value)
+        return [_copy_payload_value(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _copy_payload_value(v) for k, v in value.items()}
+    return deepcopy(value)
+
+
 def prepare_payload(
     payload: Mapping[str, Any],
     model: Optional[str] = None,
-    override_payload: Optional[str] = None,
+    override_payload: Optional[str | Mapping[str, Any]] = None,
     stream: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Copy and normalize a payload before request-specific fields are added."""
-    prepared = normalize_payload(deepcopy(dict(payload)))
+    prepared = normalize_payload(_copy_payload_value(dict(payload)))
     if model:
         prepared["model"] = model
 
     if override_payload is not None:
-        prepared.update(parse_override_payload(override_payload))
+        if isinstance(override_payload, Mapping):
+            prepared.update(_copy_payload_value(dict(override_payload)))
+        else:
+            prepared.update(parse_override_payload(override_payload))
 
     if stream is not None:
         if stream:
@@ -100,7 +118,7 @@ def prepare_payload(
             ):
                 prepared.pop(key, None)
             payload_extra = NO_STREAM_RETURN_PAYLOAD
-        prepared.update(deepcopy(payload_extra))
+        prepared.update(_copy_payload_value(payload_extra))
     return prepared
 
 
@@ -263,3 +281,87 @@ def add_common_args(parser: ArgumentParser) -> None:
     parser.add_argument(
         "--seed", type=int, default=42, help="Random request generation seed"
     )
+
+
+_SENSITIVE_KEY_MARKERS = (
+    "api_key",
+    "apikey",
+    "authorization",
+    "secret",
+    "password",
+    "cookie",
+    "bearer",
+    "credential",
+)
+_RAW_BODY_KEYS = frozenset({"messages", "prompt", "input", "headers"})
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lowered = key.lower()
+    return any(marker in lowered for marker in _SENSITIVE_KEY_MARKERS)
+
+
+def sanitize_mapping_allowlist(
+    data: Mapping[str, Any], allowed_keys: Sequence[str]
+) -> Dict[str, Any]:
+    """Return a copy containing only explicitly allowlisted keys with no secrets."""
+    result: Dict[str, Any] = {}
+    for key in allowed_keys:
+        if key not in data or _is_sensitive_key(key):
+            continue
+        value = data[key]
+        if isinstance(value, Mapping):
+            result[key] = sanitize_sampling_params(value)
+        else:
+            result[key] = value
+    return result
+
+
+def sanitize_sampling_params(
+    payload: Mapping[str, Any] | str | None,
+) -> Dict[str, Any]:
+    """Extract non-sensitive request/sampling parameters, excluding keys and raw bodies."""
+    if payload is None:
+        return {}
+    if isinstance(payload, str):
+        try:
+            parsed = json.loads(payload)
+        except json.JSONDecodeError:
+            return {}
+        if not isinstance(parsed, Mapping):
+            return {}
+        source: Mapping[str, Any] = parsed
+    elif isinstance(payload, Mapping):
+        source = payload
+    else:
+        return {}
+
+    cleaned: Dict[str, Any] = {}
+    for key, value in source.items():
+        key_str = str(key)
+        if _is_sensitive_key(key_str) or key_str.lower() in _RAW_BODY_KEYS:
+            continue
+        if isinstance(value, Mapping):
+            cleaned[key_str] = sanitize_sampling_params(value)
+        elif isinstance(value, list):
+            cleaned[key_str] = [
+                sanitize_sampling_params(item) if isinstance(item, Mapping) else item
+                for item in value
+            ]
+        else:
+            cleaned[key_str] = value
+    return cleaned
+
+
+def compute_execution_status(total: int, succeeded: int, failed: int) -> str:
+    """Classify execution completeness separately from pass/fail quality rules.
+
+    - ``"error"``: empty workload (0 requests) or zero successful requests.
+    - ``"partial"``: at least one request succeeded and at least one failed.
+    - ``"ok"``: all executed requests succeeded.
+    """
+    if total <= 0 or succeeded <= 0:
+        return "error"
+    if failed > 0:
+        return "partial"
+    return "ok"

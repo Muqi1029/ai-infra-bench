@@ -64,10 +64,8 @@ def mean_value(values: Sequence[float | int]) -> float | None:
     return math.fsum(values) / len(values)
 
 
-def percentile_value(values: Sequence[float | int], percentile: float) -> float | None:
-    if not values:
-        return None
-    sorted_vals = sorted(float(v) for v in values)
+def _percentile_from_sorted(sorted_vals: Sequence[float], percentile: float) -> float:
+    """Linearly interpolate a percentile from a non-empty pre-sorted sequence."""
     n = len(sorted_vals)
     if n == 1:
         return sorted_vals[0]
@@ -77,6 +75,34 @@ def percentile_value(values: Sequence[float | int], percentile: float) -> float 
     if lo == hi:
         return sorted_vals[lo]
     return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
+
+
+def percentile_value(values: Sequence[float | int], percentile: float) -> float | None:
+    if not values:
+        return None
+    sorted_vals = sorted(float(v) for v in values)
+    return _percentile_from_sorted(sorted_vals, percentile)
+
+
+def percentiles_value(
+    values: Sequence[float | int], percentiles: Sequence[float]
+) -> List[float | None]:
+    """Compute multiple percentiles from ``values`` with a single sort."""
+    if not values:
+        return [None for _ in percentiles]
+    sorted_vals = sorted(float(v) for v in values)
+    return [_percentile_from_sorted(sorted_vals, p) for p in percentiles]
+
+
+def summarize_series(
+    values: Sequence[float | int], percentiles: Sequence[float] = (50, 95, 99)
+) -> tuple[float | None, List[float | None]]:
+    """Compute mean and multiple percentiles for a series using one sort."""
+    if not values:
+        return None, [None for _ in percentiles]
+    sorted_vals = sorted(float(v) for v in values)
+    avg = math.fsum(sorted_vals) / len(sorted_vals)
+    return avg, [_percentile_from_sorted(sorted_vals, p) for p in percentiles]
 
 
 def format_mean(values: Sequence[float | int], precision: int = 2) -> str:

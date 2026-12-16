@@ -14,6 +14,31 @@ on:
   workflow_dispatch:
 
 jobs:
+  minimal-install:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install minimal core dependencies only (no numpy/torch/datasets)
+        run: |
+          pip install -U pip setuptools wheel
+          pip install -e . pytest
+
+      - name: Verify minimal core CLI and tests without optional extras
+        run: |
+          python -m pytest tests/test_cli.py tests/test_t07_t08_refactor_and_deps.py tests/test_result.py tests/test_compare.py tests/test_t01_t02_status_warmup.py -q
+
   test-mode:
     runs-on: ubuntu-latest
     strategy:
@@ -34,7 +59,7 @@ jobs:
         run: |
           pip install -U pip setuptools wheel
           pip install -e ./aib-dataset
-          pip install -e '.[weight]' pytest
+          pip install -e '.[weight,numerical]' pytest
 
       - name: Run tests
         run: |

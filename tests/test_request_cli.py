@@ -187,7 +187,7 @@ def test_bench_payload_path_selects_completion_endpoint(tmp_path, endpoint):
                 str(tmp_path / "metrics.yaml"),
             ]
         )
-        is None
+        == 0
     )
     assert len(received) == 1
     assert received[0][0] == "/v1/completions"

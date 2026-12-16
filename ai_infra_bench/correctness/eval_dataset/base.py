@@ -12,8 +12,12 @@ from ai_infra_bench.correctness.eval_dataset.utils import (
     resolve_config_path,
     strip_thinking,
 )
-from ai_infra_bench.utils.req import extract_response_metrics
-from ai_infra_bench.utils.table import format_mean, format_percentile, print_table
+from ai_infra_bench.utils.req import (
+    compute_execution_status,
+    extract_response_metrics,
+    sanitize_sampling_params,
+)
+from ai_infra_bench.utils.table import print_table, summarize_series
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
@@ -80,6 +84,12 @@ class EvalRuntime:
         self.api_key = runtime_args.api_key
         self.repeat = runtime_args.repeat
         self.num_questions = runtime_args.num_questions
+        self.model = getattr(runtime_args, "model", None)
+        self.num_shots = getattr(runtime_args, "num_shots", None)
+        self.dataset_path = getattr(runtime_args, "dataset_path", None)
+        self.seed = getattr(runtime_args, "seed", None)
+        self.label = getattr(runtime_args, "label", None)
+        self.service_version = getattr(runtime_args, "service_version", None)
 
         self.sem: Semaphore | None = None
         self.session: "ClientSession | None" = None
@@ -97,7 +107,13 @@ class EvalRuntime:
             self.override_payload["model"] = model
         if runtime_args.override_payload:
             self.override_payload.update(json.loads(runtime_args.override_payload))
-            logging.info(f"[All] Override Payload: {self.override_payload}")
+            logger.info(
+                "[All] Override Payload: %s",
+                json.dumps(
+                    sanitize_sampling_params(self.override_payload),
+                    ensure_ascii=False,
+                ),
+            )
         self.maybe_truncate_eval()
 
     def maybe_truncate_eval(self):
@@ -180,6 +196,10 @@ class EvalRuntime:
         self.recorded_runs: List[Dict[str, Any]] = []
 
         total = self.repeat * sum(e.get_length() for e in self.evals)
+        if total == 0:
+            logger.error("No evaluation questions available to execute.")
+            return 2
+
         pbar = tqdm(total=total)
         any_success = False
         try:
@@ -187,7 +207,7 @@ class EvalRuntime:
                 for eval in self.evals:
                     round_rates: List[float] = []
                     round_records: List[Dict[str, Any]] = []
-                    last_cases: List[Dict[str, Any]] = []
+                    all_cases: List[Dict[str, Any]] = []
                     eval_t_start = time.time()
                     for i in range(self.repeat):
                         if self.repeat == 1:
@@ -219,31 +239,38 @@ class EvalRuntime:
                             1 for r in eval.results if r.is_right and not r.is_failed
                         )
                         round_failed = sum(1 for r in eval.results if r.is_failed)
+                        round_wrong = round_total - round_correct - round_failed
                         round_trunc = sum(
                             1
                             for r in eval.results
                             if r.is_truncated and not r.is_failed
                         )
+                        round_status = compute_execution_status(
+                            round_total, round_success, round_failed
+                        )
                         if round_total:
                             round_rates.append(round_correct / round_total)
 
-                        last_cases = eval.snapshot_cases()
+                        round_cases = eval.snapshot_cases(round_number=i + 1)
+                        all_cases.extend(round_cases)
                         round_tok = eval.token_usage()
+                        round_tok_numeric = eval.token_usage_numeric()
                         round_records.append(
                             {
                                 "round": i + 1,
+                                "status": round_status,
+                                "passed": None,
                                 "total_requests": round_total,
                                 "successful_requests": round_success,
                                 "failed_requests": round_failed,
+                                "correct_count": round_correct,
+                                "wrong_count": round_wrong,
                                 "truncated_requests": round_trunc,
                                 "correct_rate": (
                                     round_correct / round_total if round_total else 0.0
                                 ),
                                 "wrong_rate": (
-                                    (round_total - round_correct - round_failed)
-                                    / round_total
-                                    if round_total
-                                    else 0.0
+                                    round_wrong / round_total if round_total else 0.0
                                 ),
                                 "failed_rate": (
                                     round_failed / round_total if round_total else 0.0
@@ -258,6 +285,8 @@ class EvalRuntime:
                                     2,
                                 ),
                                 "token_usage": round_tok,
+                                "token_usage_numeric": round_tok_numeric,
+                                "cases": round_cases,
                             }
                         )
 
@@ -298,39 +327,86 @@ class EvalRuntime:
                         )
 
                     if round_records:
-                        final_round = round_records[-1]
-                        primary_rate = (
-                            multi_round["mean_correct_rate"]
-                            if multi_round
-                            else final_round["correct_rate"]
+                        # Aggregate all metrics over the unified multi-round scope
+                        # so accuracy, wrong rate, failure rate, and truncation rate
+                        # are strictly consistent across all executed rounds.
+                        agg_total = sum(r["total_requests"] for r in round_records)
+                        agg_success = sum(
+                            r["successful_requests"] for r in round_records
                         )
+                        agg_failed = sum(r["failed_requests"] for r in round_records)
+                        agg_correct = sum(r["correct_count"] for r in round_records)
+                        agg_wrong = sum(r["wrong_count"] for r in round_records)
+                        agg_trunc = sum(r["truncated_requests"] for r in round_records)
+                        agg_status = compute_execution_status(
+                            agg_total, agg_success, agg_failed
+                        )
+                        export_rounds = [
+                            {
+                                k: v
+                                for k, v in r.items()
+                                if k not in {"cases", "token_usage_numeric"}
+                            }
+                            for r in round_records
+                        ]
                         self.recorded_runs.append(
                             {
                                 "eval_type": "dataset",
                                 "suite_name": eval.name,
-                                "passed": final_round["successful_requests"] > 0,
-                                "correct_rate": round(primary_rate, 6),
-                                "wrong_rate": round(final_round["wrong_rate"], 6),
-                                "failed_rate": round(final_round["failed_rate"], 6),
-                                "truncated_rate": round(
-                                    final_round["truncated_rate"], 6
+                                "status": agg_status,
+                                "passed": None,
+                                "total_requests": agg_total,
+                                "successful_requests": agg_success,
+                                "failed_requests": agg_failed,
+                                "correct_count": agg_correct,
+                                "wrong_count": agg_wrong,
+                                "truncated_requests": agg_trunc,
+                                "correct_rate": (
+                                    round(agg_correct / agg_total, 6)
+                                    if agg_total
+                                    else 0.0
+                                ),
+                                "wrong_rate": (
+                                    round(agg_wrong / agg_total, 6)
+                                    if agg_total
+                                    else 0.0
+                                ),
+                                "failed_rate": (
+                                    round(agg_failed / agg_total, 6)
+                                    if agg_total
+                                    else 0.0
+                                ),
+                                "truncated_rate": (
+                                    round(agg_trunc / agg_total, 6)
+                                    if agg_total
+                                    else 0.0
                                 ),
                                 "t_start": eval_t_start,
                                 "t_end": eval_t_end,
                                 "summary": {
+                                    "status": agg_status,
+                                    "passed": None,
+                                    "total_requests": agg_total,
+                                    "successful_requests": agg_success,
+                                    "failed_requests": agg_failed,
+                                    "correct_count": agg_correct,
+                                    "wrong_count": agg_wrong,
+                                    "truncated_requests": agg_trunc,
                                     "max_concurrency": self.max_concurrency,
                                     "repeat": self.repeat,
-                                    "rounds": round_records,
+                                    "rounds": export_rounds,
                                     "multi_round": multi_round,
                                 },
-                                "cases": last_cases,
+                                "round_details": round_records,
+                                "cases": all_cases,
+                                "eval_meta": eval.result_metadata(),
                             }
                         )
         finally:
             pbar.close()
             self.session = None
             self.sem = None
-        return 0 if (total == 0 or any_success) else 1
+        return 0 if any_success else 2
 
 
 @dataclass
@@ -419,7 +495,34 @@ class Eval:
             )
         )
 
-    def snapshot_cases(self, max_chars: int = 1200) -> List[Dict[str, Any]]:
+    def _sample_id_for_index(self, idx: int) -> str:
+        slug = (self.name or "dataset").lower().replace(" ", "_")
+        rows = getattr(self, "rows", None)
+        if rows is not None and 0 <= idx < len(rows):
+            try:
+                row = rows[idx]
+                if isinstance(row, dict):
+                    for key in ("id", "sample_id", "question_id", "task_id"):
+                        if row.get(key) is not None:
+                            return str(row[key])
+            except Exception:
+                pass
+        return f"{slug}:{idx}"
+
+    def result_metadata(self) -> Dict[str, Any]:
+        return {
+            "dataset": (self.name or "dataset").lower().replace(" ", "_"),
+            "num_shots": getattr(self, "num_shots", None),
+            "num_questions": self.get_length(),
+            "prompt_template": getattr(self, "prompt_template", None),
+            "default_payload": sanitize_sampling_params(
+                getattr(self, "default_payload", None)
+            ),
+        }
+
+    def snapshot_cases(
+        self, max_chars: int = 1200, *, round_number: int | None = None
+    ) -> List[Dict[str, Any]]:
         cases: List[Dict[str, Any]] = []
         ordered = sorted(
             enumerate(self.results),
@@ -461,24 +564,32 @@ class Eval:
                 reasoning_text = (
                     raw_content[start:end] if end > start else raw_content[start:]
                 ).strip()
-            cases.append(
-                {
-                    "index": idx,
-                    "prompt": user_text[-max_chars:],
-                    "expected": (
-                        str(item.answer)[:300] if item.answer is not None else None
-                    ),
-                    "answer_text": clean_content[:max_chars],
-                    "thinking_snippet": reasoning_text[:max_chars],
-                    "finish_reason": finish_reason,
-                    "is_right": bool(item.is_right and not item.is_failed),
-                    "is_failed": bool(item.is_failed),
-                    "is_truncated": bool(item.is_truncated),
-                    "prompt_tokens": item.prompt_tokens,
-                    "completion_tokens": item.completion_tokens,
-                    "reasoning_tokens": item.reasoning_tokens,
-                }
+            sample_status = (
+                "failed"
+                if item.is_failed
+                else ("correct" if item.is_right else "wrong")
             )
+            case_entry: Dict[str, Any] = {
+                "sample_id": self._sample_id_for_index(idx),
+                "index": idx,
+                "status": sample_status,
+                "prompt": user_text[-max_chars:],
+                "expected": (
+                    str(item.answer)[:300] if item.answer is not None else None
+                ),
+                "answer_text": clean_content[:max_chars],
+                "thinking_snippet": reasoning_text[:max_chars],
+                "finish_reason": finish_reason,
+                "is_right": bool(item.is_right and not item.is_failed),
+                "is_failed": bool(item.is_failed),
+                "is_truncated": bool(item.is_truncated),
+                "prompt_tokens": item.prompt_tokens,
+                "completion_tokens": item.completion_tokens,
+                "reasoning_tokens": item.reasoning_tokens,
+            }
+            if round_number is not None:
+                case_entry["round"] = round_number
+            cases.append(case_entry)
         return cases
 
     def add_failed_result(
@@ -502,17 +613,33 @@ class Eval:
             )
         )
 
+    def token_usage_numeric(self) -> Dict[str, Dict[str, int | float | None]]:
+        successful_results = [result for result in self.results if not result.is_failed]
+        usage: Dict[str, Dict[str, int | float | None]] = {}
+        for key, _ in TOKEN_METRICS:
+            values = [getattr(result, key) for result in successful_results]
+            avg, (p50, p90, p99) = summarize_series(values, (50, 90, 99))
+            usage[key] = {
+                "total": sum(values),
+                "mean": round(avg, 2) if avg is not None else None,
+                "p50": round(p50, 2) if p50 is not None else None,
+                "p90": round(p90, 2) if p90 is not None else None,
+                "p99": round(p99, 2) if p99 is not None else None,
+            }
+        return usage
+
     def token_usage(self) -> Dict[str, TokenUsageStats]:
         successful_results = [result for result in self.results if not result.is_failed]
         token_usage = {}
         for key, _ in TOKEN_METRICS:
             values = [getattr(result, key) for result in successful_results]
+            avg, (p50, p90, p99) = summarize_series(values, (50, 90, 99))
             token_usage[key] = {
                 "total": sum(values),
-                "mean": format_mean(values),
-                "p50": format_percentile(values, 50),
-                "p90": format_percentile(values, 90),
-                "p99": format_percentile(values, 99),
+                "mean": f"{avg:.2f}" if avg is not None else "N/A",
+                "p50": f"{p50:.2f}" if p50 is not None else "N/A",
+                "p90": f"{p90:.2f}" if p90 is not None else "N/A",
+                "p99": f"{p99:.2f}" if p99 is not None else "N/A",
             }
         return token_usage
 

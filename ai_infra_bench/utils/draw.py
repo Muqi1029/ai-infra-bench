@@ -3,6 +3,7 @@ import json
 import math
 import random
 import re
+import statistics
 from argparse import SUPPRESS, ArgumentParser
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
@@ -99,33 +100,132 @@ def _parse_plot_value(value: Any) -> float | List[float] | None:
     return float(match.group(0)) if match else None
 
 
+def _extract_workload_group(record: Mapping[str, Any]) -> str:
+    """Build a canonical workload identifier when metadata is available."""
+    raw_wl = record.get("workload")
+    wl_cfg = record.get("workload_config")
+    wl: Mapping[str, Any] | None = (
+        raw_wl
+        if isinstance(raw_wl, Mapping)
+        else (wl_cfg if isinstance(wl_cfg, Mapping) else None)
+    )
+    if wl is not None:
+        name = wl.get("name") or wl.get("workload_name")
+        ds = wl.get("dataset")
+        in_len = wl.get("input_len")
+        out_len = wl.get("output_len")
+        cache_ratio = wl.get("cache_ratio")
+
+        def _valid_meta(v: Any) -> bool:
+            return v is not None and v != "unknown" and not isinstance(v, bool)
+
+        len_part = (
+            f"{int(in_len)}/{int(out_len)}"
+            if _valid_meta(in_len)
+            and _valid_meta(out_len)
+            and isinstance(in_len, (int, float))
+            and isinstance(out_len, (int, float))
+            else ""
+        )
+        ds_part = str(ds) if _valid_meta(ds) and str(ds) else ""
+        cache_part = (
+            f"cache={float(cache_ratio):g}"
+            if _valid_meta(cache_ratio)
+            and isinstance(cache_ratio, (int, float))
+            and float(cache_ratio) != 0.0
+            else ""
+        )
+        core = " ".join(p for p in (ds_part, len_part, cache_part) if p).strip()
+        if _valid_meta(name) and str(name).strip():
+            name_str = str(name).strip()
+            if core and len_part and len_part not in name_str:
+                return f"{name_str} ({core})"
+            return name_str
+        return core
+    if isinstance(raw_wl, str) and raw_wl.strip():
+        return raw_wl.strip()
+    return ""
+
+
 def _convert_structured_yaml_record(record: Mapping[str, Any]) -> Dict[str, Any]:
-    """Normalize a human-readable YAML metric document into canonical table rows."""
+    """Normalize a human-readable YAML or schema v1 JSONL record into canonical table rows."""
+    kind = record.get("kind")
+    if isinstance(kind, str) and kind not in {"", "performance"}:
+        return {
+            "_skip_plot": True,
+            "kind": kind,
+            "label": record.get("label", "default"),
+        }
+
     summary = record.get("summary")
     if not isinstance(summary, Mapping):
-        return dict(record)
+        out = dict(record)
+        wl_group = _extract_workload_group(record)
+        if wl_group:
+            out.setdefault("workload_group", wl_group)
+        return out
+
+    wl = record.get("workload") if isinstance(record.get("workload"), Mapping) else {}
+    max_conc = (
+        record.get("max_concurrency")
+        if record.get("max_concurrency") is not None
+        else wl.get("max_concurrency")
+    )
+    peak_conc = (
+        record.get("peak_concurrency")
+        if record.get("peak_concurrency") is not None
+        else wl.get("peak_concurrency")
+    )
+    req_rate = (
+        record.get("request_rate")
+        if record.get("request_rate") is not None
+        else wl.get("request_rate")
+    )
+    mode = record.get("mode") or wl.get("mode") or "concurrency"
+    wl_group = _extract_workload_group(record)
 
     converted: Dict[str, Any] = {
         "label": record.get("label", "default"),
         "timestamp": record.get("timestamp", ""),
-        "mode": record.get("mode", "concurrency"),
-        "max_concurrency": record.get("max_concurrency"),
-        "peak_concurrency": record.get("peak_concurrency"),
-        "request_rate": record.get("request_rate"),
+        "mode": mode,
+        "max_concurrency": max_conc,
+        "peak_concurrency": peak_conc,
+        "request_rate": req_rate,
+        "workload_group": wl_group,
     }
     if storage_backend := summary.get("cached_tokens_storage_backend"):
         converted["storage_backend"] = str(storage_backend)
 
+    # Normalize schema v1 ratio fields (0..1) into percentage equivalents if pct absent
+    norm_summary = dict(summary)
+    if norm_summary.get("global_cache_ratio_pct") is None and isinstance(
+        norm_summary.get("global_cache_ratio"), (int, float)
+    ):
+        norm_summary["global_cache_ratio_pct"] = round(
+            float(norm_summary["global_cache_ratio"]) * 100.0, 4
+        )
+    if (
+        norm_summary.get("request_goodput_pct") is None
+        and norm_summary.get("request_goodput_rps") is not None
+        and isinstance(norm_summary.get("request_goodput_rate"), (int, float))
+    ):
+        norm_summary["request_goodput_pct"] = round(
+            float(norm_summary["request_goodput_rate"]) * 100.0, 4
+        )
+
     summary_rows: List[Dict[str, Any]] = []
     for key, (display_name, unit) in _YAML_SUMMARY_LABELS.items():
-        if key not in summary or summary[key] is None:
+        if key not in norm_summary or norm_summary[key] is None:
             continue
-        val = summary[key]
-        if key == "request_goodput_rps" and "request_goodput_pct" in summary:
+        val = norm_summary[key]
+        if (
+            key == "request_goodput_rps"
+            and norm_summary.get("request_goodput_pct") is not None
+        ):
             summary_rows.append(
                 {
                     "Metric": display_name,
-                    "Value": f"{val} req/s ({summary['request_goodput_pct']}%)",
+                    "Value": f"{val} req/s ({norm_summary['request_goodput_pct']}%)",
                 }
             )
         else:
@@ -366,9 +466,112 @@ def _extract_load_axes(
     return concurrency_val, qps_val
 
 
+def _resolve_axis_mode(
+    record: Mapping[str, Any], conc_val: float | None, qps_val: float | None
+) -> str:
+    explicit_mc = _parse_plot_value(record.get("max_concurrency"))
+    has_explicit_mc = isinstance(explicit_mc, float)
+    if qps_val is not None and has_explicit_mc:
+        return "qps+concurrency"
+    if record.get("mode") == "qps" or (qps_val is not None and not has_explicit_mc):
+        return "qps"
+    return "concurrency"
+
+
+def _aggregate_run_rows(run_rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Aggregate repeated rounds in Python using order-independent median.
+
+    Groups strictly by (label, workload_group, axis_mode, concurrency, qps, x) so
+    different workloads and mixed concurrency/QPS runs never collide, and never
+    substitutes Request Throughput for an unconfigured Request goodput.
+    """
+    buckets: Dict[tuple[Any, ...], Dict[str, Any]] = {}
+    for row in run_rows:
+        key = (
+            row.get("label", ""),
+            row.get("workload_group", ""),
+            row.get("axis_mode", row.get("mode", "")),
+            row.get("concurrency"),
+            row.get("qps"),
+            row.get("x"),
+        )
+        bucket = buckets.get(key)
+        if bucket is None:
+            match_key = (
+                f"{row.get('workload_group', '')}::"
+                f"{row.get('axis_mode', row.get('mode', ''))}::"
+                f"{row.get('concurrency') if row.get('concurrency') is not None else ''}::"
+                f"{row.get('qps') if row.get('qps') is not None else ''}"
+            )
+            bucket = {
+                "label": row.get("label", ""),
+                "base_label": row.get("base_label", row.get("label", "")),
+                "workload_group": row.get("workload_group", ""),
+                "axis_mode": row.get("axis_mode", row.get("mode", "")),
+                "mode": row.get("mode", ""),
+                "concurrency": row.get("concurrency"),
+                "qps": row.get("qps"),
+                "x": row.get("x"),
+                "match_key": match_key,
+                "storage_backend": row.get("storage_backend") or "",
+                "rounds": 0,
+                "values": {},
+            }
+            buckets[key] = bucket
+        bucket["rounds"] += 1
+        if not bucket["storage_backend"] and row.get("storage_backend"):
+            bucket["storage_backend"] = str(row["storage_backend"])
+        for k, v in row.items():
+            if k in {
+                "label",
+                "base_label",
+                "timestamp",
+                "mode",
+                "axis_mode",
+                "workload_group",
+                "concurrency",
+                "qps",
+                "x",
+                "storage_backend",
+            }:
+                continue
+            if (
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(float(v))
+            ):
+                bucket["values"].setdefault(k, []).append(float(v))
+
+    aggregated: List[Dict[str, Any]] = []
+    for bucket in buckets.values():
+        item: Dict[str, Any] = {
+            "label": bucket["label"],
+            "base_label": bucket["base_label"],
+            "workload_group": bucket["workload_group"],
+            "axis_mode": bucket["axis_mode"],
+            "mode": bucket["mode"],
+            "concurrency": bucket["concurrency"],
+            "qps": bucket["qps"],
+            "x": bucket["x"],
+            "match_key": bucket["match_key"],
+            "rounds": bucket["rounds"],
+        }
+        if bucket["storage_backend"]:
+            item["storage_backend"] = bucket["storage_backend"]
+        for metric_key, vals in bucket["values"].items():
+            item[metric_key] = float(statistics.median(vals))
+        # Explicit Goodput configuration flag: NEVER substitute Request Throughput!
+        item["goodput_configured"] = "Request goodput" in bucket["values"]
+        if not item["goodput_configured"]:
+            item["Request goodput"] = None
+        aggregated.append(item)
+    return aggregated
+
+
 def _metric_specs(
     records: Sequence[Mapping[str, Any]],
 ) -> tuple[List[str], str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    plot_records = [r for r in records if not r.get("_skip_plot")]
     labels: List[str] = []
     categories: Dict[str, Dict[str, Any]] = {}
     run_rows: List[Dict[str, Any]] = []
@@ -376,23 +579,45 @@ def _metric_specs(
     qps_modes = 0
     distinct_qps: set[float] = set()
     distinct_conc: set[float] = set()
-    resolved_axes: List[tuple[str, float | None, float | None]] = []
+    raw_axes: List[tuple[str, str, str, float | None, float | None]] = []
+    label_wl_groups: Dict[str, set[str]] = {}
+    label_axis_modes: Dict[str, set[str]] = {}
 
-    for idx, record in enumerate(records, start=1):
-        label = _normalize_label(record.get("label") or record.get("Label"), idx)
-        if label not in labels:
-            labels.append(label)
+    for idx, record in enumerate(plot_records, start=1):
+        base_label = _normalize_label(record.get("label") or record.get("Label"), idx)
         conc_val, qps_val = _extract_load_axes(record, idx)
-        if record.get("mode") == "qps" or (
-            qps_val is not None
-            and str(record.get("max_concurrency", "")).startswith("unlimited")
-        ):
+        wl_group = str(
+            record.get("workload_group") or _extract_workload_group(record) or ""
+        )
+        axis_mode = _resolve_axis_mode(record, conc_val, qps_val)
+        if axis_mode == "qps" or record.get("mode") == "qps":
             qps_modes += 1
         if qps_val is not None:
             distinct_qps.add(qps_val)
         if conc_val is not None:
             distinct_conc.add(conc_val)
-        resolved_axes.append((label, conc_val, qps_val))
+        label_wl_groups.setdefault(base_label, set()).add(wl_group)
+        label_axis_modes.setdefault(base_label, set()).add(axis_mode)
+        raw_axes.append((base_label, wl_group, axis_mode, conc_val, qps_val))
+
+    resolved_axes: List[tuple[str, str, str, str, float | None, float | None]] = []
+    for base_label, wl_group, axis_mode, conc_val, qps_val in raw_axes:
+        # Disambiguate series labels ONLY when a label mixes multiple workloads or
+        # concurrency/QPS modes, preventing silent mixing while preserving exact
+        # label names for single-workload / legacy inputs.
+        qualifiers: List[str] = []
+        if len(label_wl_groups.get(base_label, set())) > 1:
+            qualifiers.append(wl_group or "default")
+        if len(label_axis_modes.get(base_label, set())) > 1:
+            qualifiers.append(axis_mode)
+        series_label = (
+            f"{base_label} [{' · '.join(qualifiers)}]" if qualifiers else base_label
+        )
+        if series_label not in labels:
+            labels.append(series_label)
+        resolved_axes.append(
+            (series_label, base_label, wl_group, axis_mode, conc_val, qps_val)
+        )
 
     prefer_qps = qps_modes > 0 or (len(distinct_qps) > 1 and len(distinct_conc) <= 1)
     default_x_mode = "qps" if prefer_qps else "concurrency"
@@ -427,20 +652,31 @@ def _metric_specs(
         )
         bucket["ys"].append(value)
 
-    for record_index, (record, (label, conc_val, qps_val)) in enumerate(
-        zip(records, resolved_axes), start=1
-    ):
-        primary_x = (
-            (qps_val if qps_val is not None else (conc_val or float(record_index)))
-            if prefer_qps
-            else (
-                conc_val if conc_val is not None else (qps_val or float(record_index))
+    for record_index, (
+        record,
+        (label, base_label, wl_group, axis_mode, conc_val, qps_val),
+    ) in enumerate(zip(plot_records, resolved_axes), start=1):
+        if axis_mode in {"qps", "qps+concurrency"} and qps_val is not None:
+            primary_x = qps_val
+        elif axis_mode == "concurrency" and conc_val is not None:
+            primary_x = conc_val
+        else:
+            primary_x = (
+                (qps_val if qps_val is not None else (conc_val or float(record_index)))
+                if prefer_qps
+                else (
+                    conc_val
+                    if conc_val is not None
+                    else (qps_val or float(record_index))
+                )
             )
-        )
         flat_summary: Dict[str, Any] = {
             "label": label,
+            "base_label": base_label,
+            "workload_group": wl_group,
+            "axis_mode": axis_mode,
             "timestamp": str(record.get("timestamp") or ""),
-            "mode": str(record.get("mode") or ""),
+            "mode": str(record.get("mode") or axis_mode),
             "concurrency": conc_val,
             "qps": qps_val,
             "x": primary_x,
@@ -539,7 +775,7 @@ def _metric_specs(
                 for x_val, bucket in sorted(samples.items()):
                     point: Dict[str, Any] = {
                         "x": x_val,
-                        "y": sum(bucket["ys"]) / len(bucket["ys"]),
+                        "y": float(statistics.median(bucket["ys"])),
                     }
                     if bucket["conc"] is not None:
                         point["concurrency"] = bucket["conc"]
@@ -608,6 +844,7 @@ def export_metric_tables_html(
             )
 
     labels, default_x_mode, categories, run_rows = _metric_specs(records)
+    aggregated_runs = _aggregate_run_rows(run_rows)
     if sample_size is None:
         initial_labels = labels[:8]
     else:
@@ -618,10 +855,12 @@ def export_metric_tables_html(
     page_data = {
         "title": title,
         "default_x_mode": default_x_mode,
+        "aggregation_method": "median",
         "labels": labels,
         "selected_labels": initial_labels,
         "categories": categories,
         "runs": run_rows,
+        "aggregated_runs": aggregated_runs,
     }
     data_json = _json_for_script(page_data)
     safe_title = html.escape(title, quote=True)

@@ -1,14 +1,17 @@
-"""Unified cross-cluster registry, NAT push relay, and Web Studio HTTP server."""
+"""Unified cross-cluster registry, NAT push relay, and Web Studio HTTP/Agent API server."""
 
 from __future__ import annotations
 
+import importlib.util
 import ipaddress
 import json
 import logging
+import os
 import queue
 import re
 import socket
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,7 +29,20 @@ from ai_infra_bench.monitor.config import (
     build_file_sd_targets,
     parse_labels,
 )
+from ai_infra_bench.monitor.report_html import (
+    render_offline_compare_html,
+    sanitize_export_payload,
+)
+from ai_infra_bench.monitor.sanitize import redact_secrets, sanitize_json_value
 from ai_infra_bench.monitor.shell import ReloadError, TargetRegistry
+from ai_infra_bench.monitor.storage import StoreConflictError, StoreNotFoundError
+from ai_infra_bench.monitor.suite_config import (
+    SUPPORTED_JOB_TYPES,
+    JobValidationError,
+    build_job_preview,
+    compute_request_fingerprint,
+    validate_and_normalize_job,
+)
 from ai_infra_bench.monitor.telemetry import (
     parse_prometheus_text,
     probe_service_info,
@@ -42,12 +58,28 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+API_VERSION = "1.0"
 MAX_PUSH_BODY_BYTES = 16 * 1024 * 1024
+TELEMETRY_STALE_SECONDS = 30.0
+
 _PUSHED_METRICS_ROUTE = re.compile(r"^/pushed/([^/]+)/metrics$")
 _SESSION_DETAIL_ROUTE = re.compile(r"^/api/sessions/([^/]+)$")
 _JOB_DETAIL_ROUTE = re.compile(r"^/api/jobs/([^/]+)$")
 _JOB_CANCEL_ROUTE = re.compile(r"^/api/jobs/([^/]+)/cancel$")
+_RUN_DETAIL_ROUTE = re.compile(r"^/api/runs/([^/]+)$")
+_EVAL_DETAIL_ROUTE = re.compile(r"^/api/evals/([^/]+)$")
 _EVAL_CASES_ROUTE = re.compile(r"^/api/evals/([^/]+)/cases$")
+
+_COMPARE_RULE_PARAMS = (
+    "max_throughput_drop_pct",
+    "max_goodput_drop_pct",
+    "max_ttft_increase_pct",
+    "max_tpot_increase_pct",
+    "max_e2e_increase_pct",
+    "max_latency_increase_pct",
+    "max_accuracy_drop_pp",
+    "max_failure_rate_increase_pp",
+)
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -105,6 +137,85 @@ def _load_studio_html() -> bytes:
     return asset.read_text(encoding="utf-8").encode("utf-8")
 
 
+def _parse_int_param(
+    params: Mapping[str, list[str]],
+    name: str,
+    *,
+    default: int | None = None,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int | None:
+    vals = params.get(name)
+    if not vals or vals[0] == "":
+        return default
+    raw = vals[0].strip()
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise JobValidationError(
+            f"查询参数 {name!r} 必须是整数，收到 {raw!r}",
+            code="invalid_limit" if name == "limit" else "invalid_param",
+            field=name,
+        ) from exc
+    if min_value is not None and val < min_value:
+        raise JobValidationError(
+            f"查询参数 {name!r} 必须 >= {min_value}，收到 {val}",
+            code="invalid_limit" if name == "limit" else "invalid_param",
+            field=name,
+        )
+    if max_value is not None and val > max_value:
+        raise JobValidationError(
+            f"查询参数 {name!r} 必须 <= {max_value}，收到 {val}",
+            code="invalid_limit" if name == "limit" else "invalid_param",
+            field=name,
+        )
+    return val
+
+
+def _parse_float_param(
+    params: Mapping[str, list[str]],
+    name: str,
+    *,
+    default: float | None = None,
+) -> float | None:
+    vals = params.get(name)
+    if not vals or vals[0] == "":
+        return default
+    raw = vals[0].strip()
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise JobValidationError(
+            f"查询参数 {name!r} 必须是数值，收到 {raw!r}",
+            code="invalid_param",
+            field=name,
+        ) from exc
+    if val != val or val in (float("inf"), float("-inf")):
+        raise JobValidationError(
+            f"查询参数 {name!r} 必须是有限数值",
+            code="invalid_param",
+            field=name,
+        )
+    return val
+
+
+def _parse_bool_param(
+    params: Mapping[str, list[str]], name: str, default: bool = False
+) -> bool:
+    vals = params.get(name)
+    if not vals or vals[0] == "":
+        return default
+    return vals[0].strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _first_param(params: Mapping[str, list[str]], name: str) -> str | None:
+    vals = params.get(name)
+    if not vals:
+        return None
+    s = vals[0].strip()
+    return s if s else None
+
+
 class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
     address_family = socket.AF_INET6
     daemon_threads = True
@@ -127,11 +238,26 @@ class RegistryServer:
         runner: "PlatformRunner | None" = None,
         prometheus_port: int | None = None,
         grafana_port: int | None = None,
+        auth_tokens: Mapping[str, str] | None = None,
     ):
         self.registry = registry
         self.listen_address = listen_address
         self.prometheus_port = prometheus_port
         self.grafana_port = grafana_port
+
+        # Optional scoped access tokens (read / execute / admin).
+        # Defaults to open local access when unset so lightweight startup is preserved.
+        env_tokens = {
+            "read": os.environ.get("AIB_STUDIO_READ_TOKEN", "").strip(),
+            "execute": os.environ.get("AIB_STUDIO_EXEC_TOKEN", "").strip(),
+            "admin": os.environ.get("AIB_STUDIO_ADMIN_TOKEN", "").strip(),
+        }
+        merged_tokens = {k: v for k, v in env_tokens.items() if v}
+        if auth_tokens:
+            for k, v in auth_tokens.items():
+                if v:
+                    merged_tokens[str(k)] = str(v)
+        self._auth_tokens: dict[str, str] = merged_tokens
 
         self._owns_store = False
         self._owns_runner = False
@@ -217,14 +343,8 @@ class RegistryServer:
         self, active_targets: Sequence[ScrapeTarget]
     ) -> None:
         active_labels = {t.label for t in active_targets}
-        online_sessions = self.store.list_sessions(status="online")
-        stale = [
-            str(s["target_label"])
-            for s in online_sessions
-            if s.get("mode") == "push"
-            and s.get("target_label")
-            and s["target_label"] not in active_labels
-        ]
+        push_labels = self.store.list_online_push_target_labels()
+        stale = [lbl for lbl in push_labels if lbl not in active_labels]
         if stale:
             self.store.mark_targets_offline(stale)
 
@@ -240,12 +360,39 @@ class RegistryServer:
 
         threading.Thread(target=_bg, daemon=True).start()
 
+    def _check_scope_auth(self, scope: str, headers: Mapping[str, Any]) -> bool:
+        """Enforce optional token auth when configured for ``read``/``execute``/``admin``."""
+        if not self._auth_tokens:
+            return True
+        required = self._auth_tokens.get(scope)
+        if not required:
+            return True
+        auth_hdr = str(headers.get("Authorization") or "").strip()
+        provided = ""
+        if auth_hdr.lower().startswith("bearer "):
+            provided = auth_hdr[7:].strip()
+        elif headers.get("X-AIB-Token"):
+            provided = str(headers.get("X-AIB-Token")).strip()
+        if not provided:
+            return False
+        # Admin token supersedes execute & read; execute supersedes read.
+        allowed = {required}
+        if scope == "read":
+            for k in ("execute", "admin"):
+                if tok := self._auth_tokens.get(k):
+                    allowed.add(tok)
+        elif scope == "execute":
+            if tok := self._auth_tokens.get("admin"):
+                allowed.add(tok)
+        return provided in allowed
+
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def _send_json(self, status: int, payload: Any) -> None:
-                body = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+                safe = sanitize_json_value(redact_secrets(payload))
+                body = (json.dumps(safe, ensure_ascii=False) + "\n").encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
@@ -253,10 +400,36 @@ class RegistryServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
+            def _send_error_json(
+                self,
+                status: int,
+                message: str,
+                *,
+                code: str,
+                field: str | None = None,
+                extra: Mapping[str, Any] | None = None,
+            ) -> None:
+                payload: dict[str, Any] = {"error": message, "code": code}
+                if field:
+                    payload["field"] = field
+                if extra:
+                    payload.update(extra)
+                self._send_json(status, payload)
+
+            def _send_bytes(
+                self,
+                status: int,
+                body: bytes,
+                content_type: str,
+                *,
+                extra_headers: Mapping[str, str] | None = None,
+            ) -> None:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Cache-Control", "no-store")
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -269,23 +442,103 @@ class RegistryServer:
             ) -> None:
                 self._send_bytes(status, text.encode("utf-8"), content_type)
 
+            def _require_scope(self, scope: str) -> bool:
+                if outer._check_scope_auth(scope, self.headers):
+                    return True
+                self._send_error_json(
+                    401,
+                    f"需要 {scope} 权限令牌",
+                    code="unauthorized",
+                )
+                return False
+
             def _read_body(self) -> bytes:
                 raw_len = self.headers.get("Content-Length")
                 if raw_len is None:
-                    raise ValueError("Content-Length header is required")
+                    raise JobValidationError(
+                        "Content-Length header is required",
+                        code="missing_header",
+                        field="Content-Length",
+                    )
                 length = int(raw_len)
                 if length < 0 or length > MAX_PUSH_BODY_BYTES:
-                    raise ValueError(f"payload size {length} exceeds limit")
+                    raise JobValidationError(
+                        f"payload size {length} exceeds limit",
+                        code="payload_too_large",
+                    )
                 return self.rfile.read(length)
 
             def _read_json_object(self) -> Mapping[str, Any]:
                 raw = self._read_body()
                 if not raw.strip():
                     return {}
-                parsed = json.loads(raw.decode("utf-8"))
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    raise JobValidationError(
+                        f"无效的 JSON 请求体: {exc}", code="invalid_json"
+                    ) from exc
                 if not isinstance(parsed, Mapping):
-                    raise ValueError("request body must be a JSON object")
+                    raise JobValidationError(
+                        "request body must be a JSON object", code="invalid_json"
+                    )
                 return parsed
+
+            def _parse_compare_args(
+                self, params: Mapping[str, list[str]]
+            ) -> dict[str, Any]:
+                raw_ids = _first_param(params, "sessions") or ""
+                ids = [s.strip() for s in raw_ids.split(",") if s.strip()]
+                if not ids:
+                    raise JobValidationError(
+                        "缺少必需的 sessions 参数（例如 sessions=sess_a,sess_b）",
+                        code="missing_field",
+                        field="sessions",
+                    )
+                if len(ids) > 2:
+                    raise JobValidationError(
+                        "sessions 最多支持 2 个会话 ID（基线,候选）",
+                        code="invalid_param",
+                        field="sessions",
+                    )
+                stat = (_first_param(params, "stat") or "p95").lower()
+                if stat not in {"mean", "p50", "p95", "p99"}:
+                    raise JobValidationError(
+                        f"不支持的统计口径 {stat!r}，可选: p95, p50, p99, mean",
+                        code="invalid_param",
+                        field="stat",
+                    )
+                view = (_first_param(params, "view") or "full").lower()
+                if view not in {"full", "summary"}:
+                    raise JobValidationError(
+                        f"不支持的视图模式 {view!r}，可选: full, summary",
+                        code="invalid_param",
+                        field="view",
+                    )
+                rules: dict[str, float] = {}
+                for rname in _COMPARE_RULE_PARAMS:
+                    rval = _parse_float_param(params, rname)
+                    if rval is not None:
+                        if rval < 0:
+                            raise JobValidationError(
+                                f"阈值 {rname} 必须 >= 0",
+                                code="invalid_param",
+                                field=rname,
+                            )
+                        rules[rname] = rval
+                return {
+                    "session_ids": ids,
+                    "baseline_job_id": _first_param(params, "baseline_job_id"),
+                    "candidate_job_id": _first_param(params, "candidate_job_id"),
+                    "workload": _first_param(params, "workload"),
+                    "workload_q": _first_param(params, "workload_q"),
+                    "stat": stat,
+                    "rules": rules or None,
+                    "view": view,
+                    "allow_different_repeat": _parse_bool_param(
+                        params, "allow_different_repeat", False
+                    ),
+                }
 
             # -------------------- GET --------------------
             def do_GET(self) -> None:
@@ -303,26 +556,41 @@ class RegistryServer:
                         self._send_json(200, {"status": "ok"})
                         return
                     if route == "/api/platform/info":
+                        numpy_ok = importlib.util.find_spec("numpy") is not None
                         self._send_json(
                             200,
                             {
                                 "status": "ok",
                                 "version": __version__,
+                                "api_version": API_VERSION,
                                 "registry_port": outer.port,
                                 "prometheus_port": outer.prometheus_port,
                                 "grafana_port": outer.grafana_port,
                                 "prometheus_enabled": outer.prometheus_port is not None,
                                 "grafana_enabled": outer.grafana_port is not None,
+                                "supported_job_types": list(SUPPORTED_JOB_TYPES),
+                                "capabilities": {
+                                    "compare_summary": True,
+                                    "case_pagination": True,
+                                    "idempotent_jobs": True,
+                                    "yaml_suite": True,
+                                    "offline_export": True,
+                                    "eval_logits": True,
+                                    "eval_hidden_states": numpy_ok,
+                                    "prometheus": outer.prometheus_port is not None,
+                                    "grafana": outer.grafana_port is not None,
+                                    "auth_enabled": bool(outer._auth_tokens),
+                                    "auth_scopes": ["read", "execute", "admin"],
+                                },
                             },
                         )
                         return
+
+                    if not self._require_scope("read"):
+                        return
+
                     if route == "/api/targets":
-                        targets = outer.registry.snapshot()
-                        outer._sync_expired_push_sessions(targets)
-                        self._send_json(
-                            200,
-                            {"targets": [_serialize_target(t) for t in targets]},
-                        )
+                        self._handle_list_targets(params)
                         return
                     if route == "/api/sd/prometheus":
                         self._send_json(
@@ -342,56 +610,195 @@ class RegistryServer:
                             self._send_text(200, metrics_text)
                         return
                     if route == "/api/monitor/live":
-                        self._handle_monitor_live()
+                        self._handle_monitor_live(params)
                         return
                     if route == "/api/monitor/timeseries":
                         self._handle_monitor_timeseries(params)
                         return
                     if route == "/api/sessions":
-                        status_filter = (params.get("status") or [None])[0]
-                        self._send_json(
-                            200,
-                            {
-                                "sessions": outer.store.list_sessions(
-                                    status=status_filter
-                                )
-                            },
+                        limit = _parse_int_param(
+                            params, "limit", default=200, min_value=1, max_value=500
                         )
+                        assert limit is not None
+                        view = (_first_param(params, "view") or "full").lower()
+                        if view not in {"full", "summary"}:
+                            raise JobValidationError(
+                                f"无效的 view 参数 {view!r}",
+                                code="invalid_param",
+                                field="view",
+                            )
+                        page = outer.store.list_sessions_page(
+                            status=_first_param(params, "status"),
+                            model=_first_param(params, "model"),
+                            revision=_first_param(params, "revision"),
+                            cluster=_first_param(params, "cluster"),
+                            q=_first_param(params, "q"),
+                            since=_parse_float_param(params, "since"),
+                            until=_parse_float_param(params, "until"),
+                            limit=limit,
+                            cursor=_first_param(params, "cursor"),
+                            view=view,
+                        )
+                        self._send_json(200, page)
                         return
                     if match := _SESSION_DETAIL_ROUTE.fullmatch(route):
                         sid = urllib.parse.unquote(match.group(1))
-                        detail = outer.store.get_session_detail(sid)
+                        view = (_first_param(params, "view") or "full").lower()
+                        detail = outer.store.get_session_detail(sid, view=view)
                         if detail is None:
-                            self._send_json(
-                                404, {"error": f"session {sid!r} not found"}
+                            self._send_error_json(
+                                404,
+                                f"会话不存在: {sid}",
+                                code="session_not_found",
+                                field="session_id",
                             )
                         else:
                             self._send_json(200, detail)
                         return
                     if route == "/api/jobs":
-                        sid = (params.get("session_id") or [None])[0]
-                        self._send_json(
-                            200, {"jobs": outer.store.list_jobs(session_id=sid)}
+                        limit = _parse_int_param(
+                            params, "limit", default=50, min_value=1, max_value=500
                         )
+                        assert limit is not None
+                        page = outer.store.list_jobs_page(
+                            session_id=_first_param(params, "session_id"),
+                            status=_first_param(params, "status"),
+                            job_type=_first_param(params, "job_type"),
+                            model=_first_param(params, "model"),
+                            revision=_first_param(params, "revision"),
+                            q=_first_param(params, "q"),
+                            since=_parse_float_param(params, "since"),
+                            until=_parse_float_param(params, "until"),
+                            limit=limit,
+                            cursor=_first_param(params, "cursor"),
+                            include_logs=_parse_bool_param(
+                                params, "include_logs", False
+                            ),
+                            include_params=_parse_bool_param(
+                                params, "include_params", False
+                            ),
+                        )
+                        self._send_json(200, page)
                         return
                     if match := _JOB_DETAIL_ROUTE.fullmatch(route):
                         jid = urllib.parse.unquote(match.group(1))
-                        job = outer.store.get_job(jid)
+                        include_logs = _parse_bool_param(params, "include_logs", True)
+                        job = outer.store.get_job(jid, include_logs=include_logs)
                         if job is None:
-                            self._send_json(404, {"error": f"job {jid!r} not found"})
+                            self._send_error_json(
+                                404,
+                                f"任务不存在: {jid}",
+                                code="job_not_found",
+                                field="job_id",
+                            )
                         else:
                             self._send_json(200, job)
                         return
-                    if route == "/api/compare":
-                        raw_ids = (params.get("sessions") or [""])[0]
-                        ids = [s.strip() for s in raw_ids.split(",") if s.strip()]
-                        self._send_json(200, outer.store.compare_sessions(ids))
+                    if match := _RUN_DETAIL_ROUTE.fullmatch(route):
+                        rid = urllib.parse.unquote(match.group(1))
+                        run = outer.store.get_bench_run(rid)
+                        if run is None:
+                            self._send_error_json(
+                                404,
+                                f"性能记录不存在: {rid}",
+                                code="run_not_found",
+                                field="run_id",
+                            )
+                        else:
+                            self._send_json(200, run)
                         return
+                    if match := _EVAL_DETAIL_ROUTE.fullmatch(route):
+                        eid = urllib.parse.unquote(match.group(1))
+                        ev = outer.store.get_correctness_run(eid)
+                        if ev is None:
+                            self._send_error_json(
+                                404,
+                                f"正确性评测记录不存在: {eid}",
+                                code="eval_not_found",
+                                field="eval_id",
+                            )
+                        else:
+                            self._send_json(200, ev)
+                        return
+                    if route == "/api/compare":
+                        cmp_args = self._parse_compare_args(params)
+                        self._send_json(200, outer.store.compare_sessions(**cmp_args))
+                        return
+                    if route == "/api/compare/export":
+                        cmp_args = self._parse_compare_args(params)
+                        cmp_args["view"] = "summary"
+                        summary = outer.store.compare_sessions(**cmp_args)
+                        fmt = (_first_param(params, "format") or "html").lower()
+                        if fmt == "json":
+                            safe_doc = sanitize_export_payload(summary)
+                            body = (
+                                json.dumps(safe_doc, ensure_ascii=False, indent=2)
+                                + "\n"
+                            ).encode("utf-8")
+                            fname = f"aib-compare-{summary['baseline_session_id']}-vs-{summary['candidate_session_id']}.json"
+                            self._send_bytes(
+                                200,
+                                body,
+                                "application/json; charset=utf-8",
+                                extra_headers={
+                                    "Content-Disposition": f'attachment; filename="{fname}"'
+                                },
+                            )
+                            return
+                        if fmt == "html":
+                            html_text = render_offline_compare_html(summary)
+                            fname = f"aib-compare-{summary['baseline_session_id']}-vs-{summary['candidate_session_id']}.html"
+                            self._send_bytes(
+                                200,
+                                html_text.encode("utf-8"),
+                                "text/html; charset=utf-8",
+                                extra_headers={
+                                    "Content-Disposition": f'attachment; filename="{fname}"'
+                                },
+                            )
+                            return
+                        raise JobValidationError(
+                            f"不支持的导出格式 {fmt!r}，可选: html, json",
+                            code="invalid_param",
+                            field="format",
+                        )
                     if match := _EVAL_CASES_ROUTE.fullmatch(route):
                         eid = urllib.parse.unquote(match.group(1))
-                        cases_doc = outer.store.get_eval_cases(eid)
+                        limit = _parse_int_param(
+                            params, "limit", default=500, min_value=1, max_value=2000
+                        )
+                        assert limit is not None
+                        round_filter = _parse_int_param(
+                            params, "round", default=None, min_value=1
+                        )
+                        raw_eval_ids = _first_param(params, "eval_ids") or ""
+                        eval_ids_list = [
+                            s.strip() for s in raw_eval_ids.split(",") if s.strip()
+                        ] or None
+                        raw_base_eval_ids = (
+                            _first_param(params, "baseline_eval_ids") or ""
+                        )
+                        base_eval_ids_list = [
+                            s.strip() for s in raw_base_eval_ids.split(",") if s.strip()
+                        ] or None
+                        cases_doc = outer.store.get_eval_cases(
+                            eid,
+                            eval_ids=eval_ids_list,
+                            baseline_eval_id=_first_param(params, "baseline_eval_id"),
+                            baseline_eval_ids=base_eval_ids_list,
+                            change=_first_param(params, "change") or "all",
+                            round_filter=round_filter,
+                            case_name=_first_param(params, "case_name"),
+                            limit=limit,
+                            cursor=_first_param(params, "cursor"),
+                        )
                         if cases_doc is None:
-                            self._send_json(404, {"error": f"eval {eid!r} not found"})
+                            self._send_error_json(
+                                404,
+                                f"评测记录不存在: {eid}",
+                                code="eval_not_found",
+                                field="eval_id",
+                            )
                         else:
                             self._send_json(200, cases_doc)
                         return
@@ -399,47 +806,108 @@ class RegistryServer:
                         self._handle_sse()
                         return
 
-                    self._send_json(404, {"error": f"unknown endpoint: {route}"})
+                    self._send_error_json(
+                        404, f"unknown endpoint: {route}", code="not_found"
+                    )
+                except StoreNotFoundError as error:
+                    self._send_error_json(
+                        404, str(error), code=error.code, field=error.field
+                    )
+                except JobValidationError as error:
+                    self._send_error_json(
+                        400, str(error), code=error.code, field=error.field
+                    )
+                except ValueError as error:
+                    err_str = str(error)
+                    code = (
+                        "invalid_cursor"
+                        if "cursor" in err_str.lower()
+                        else "invalid_param"
+                    )
+                    self._send_error_json(400, err_str, code=code)
                 except Exception as error:
                     logger.exception("GET %s failed", route)
-                    self._send_json(500, {"error": str(error)})
+                    self._send_error_json(500, str(error), code="internal_error")
 
             # -------------------- POST --------------------
             def do_POST(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
                 route = parsed.path.rstrip("/") or "/"
                 try:
-                    if route == "/api/register":
-                        self._handle_register()
-                    elif route == "/api/deregister":
-                        self._handle_deregister(parsed.query)
-                    elif route == "/api/push":
-                        self._handle_push(parsed.query)
-                    elif route == "/api/probe":
+                    if route == "/api/probe":
+                        if not self._require_scope("read"):
+                            return
                         self._handle_probe()
-                    elif route == "/api/sessions":
-                        self._handle_create_session()
-                    elif match := _SESSION_DETAIL_ROUTE.fullmatch(route):
-                        self._handle_update_session(
-                            urllib.parse.unquote(match.group(1))
-                        )
+                    elif route == "/api/jobs/validate":
+                        if not self._require_scope("read"):
+                            return
+                        self._handle_validate_job()
                     elif route == "/api/jobs":
                         self._handle_create_job()
                     elif match := _JOB_CANCEL_ROUTE.fullmatch(route):
+                        if not self._require_scope("execute"):
+                            return
                         jid = urllib.parse.unquote(match.group(1))
                         job = outer.runner.cancel_job(jid)
                         if job is None:
-                            self._send_json(404, {"error": f"job {jid!r} not found"})
+                            self._send_error_json(
+                                404,
+                                f"任务不存在: {jid}",
+                                code="job_not_found",
+                                field="job_id",
+                            )
                         else:
                             self._send_json(200, job)
                     elif route == "/api/ingest":
+                        if not self._require_scope("execute"):
+                            return
                         self._handle_ingest()
+                    elif route == "/api/register":
+                        if not self._require_scope("admin"):
+                            return
+                        self._handle_register()
+                    elif route == "/api/deregister":
+                        if not self._require_scope("admin"):
+                            return
+                        self._handle_deregister(parsed.query)
+                    elif route == "/api/push":
+                        if not self._require_scope("admin"):
+                            return
+                        self._handle_push(parsed.query)
+                    elif route == "/api/sessions":
+                        if not self._require_scope("admin"):
+                            return
+                        self._handle_create_session()
+                    elif match := _SESSION_DETAIL_ROUTE.fullmatch(route):
+                        if not self._require_scope("admin"):
+                            return
+                        self._handle_update_session(
+                            urllib.parse.unquote(match.group(1))
+                        )
                     else:
-                        self._send_json(404, {"error": f"unknown endpoint: {route}"})
+                        self._send_error_json(
+                            404, f"unknown endpoint: {route}", code="not_found"
+                        )
+                except StoreNotFoundError as error:
+                    self._send_error_json(
+                        404, str(error), code=error.code, field=error.field
+                    )
+                except StoreConflictError as error:
+                    self._send_error_json(
+                        409,
+                        str(error),
+                        code=error.code,
+                        field=error.field,
+                        extra=error.extra,
+                    )
+                except JobValidationError as error:
+                    self._send_error_json(
+                        400, str(error), code=error.code, field=error.field
+                    )
                 except (ConfigurationError, ValueError, json.JSONDecodeError) as error:
-                    self._send_json(400, {"error": str(error)})
+                    self._send_error_json(400, str(error), code="invalid_param")
                 except ReloadError as error:
-                    self._send_json(500, {"error": str(error)})
+                    self._send_error_json(500, str(error), code="reload_failed")
 
             # -------------------- PATCH --------------------
             def do_PATCH(self) -> None:
@@ -447,19 +915,29 @@ class RegistryServer:
                 route = parsed.path.rstrip("/") or "/"
                 try:
                     if match := _SESSION_DETAIL_ROUTE.fullmatch(route):
+                        if not self._require_scope("admin"):
+                            return
                         self._handle_update_session(
                             urllib.parse.unquote(match.group(1))
                         )
                     else:
-                        self._send_json(404, {"error": f"unknown endpoint: {route}"})
+                        self._send_error_json(
+                            404, f"unknown endpoint: {route}", code="not_found"
+                        )
+                except JobValidationError as error:
+                    self._send_error_json(
+                        400, str(error), code=error.code, field=error.field
+                    )
                 except (ConfigurationError, ValueError, json.JSONDecodeError) as error:
-                    self._send_json(400, {"error": str(error)})
+                    self._send_error_json(400, str(error), code="invalid_param")
 
             # -------------------- DELETE --------------------
             def do_DELETE(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
                 route = parsed.path.rstrip("/") or "/"
                 try:
+                    if not self._require_scope("admin"):
+                        return
                     if route in {"/api/register", "/api/targets"}:
                         self._handle_deregister(parsed.query)
                     elif route.startswith("/api/targets/"):
@@ -484,17 +962,25 @@ class RegistryServer:
                         sid = urllib.parse.unquote(match.group(1))
                         deleted = outer.store.delete_session(sid)
                         if not deleted:
-                            self._send_json(
-                                404, {"error": f"session {sid!r} not found"}
+                            self._send_error_json(
+                                404,
+                                f"会话不存在: {sid}",
+                                code="session_not_found",
+                                field="session_id",
                             )
                         else:
+                            outer.runner.events.publish(
+                                "session_updated", {"session_id": sid, "deleted": True}
+                            )
                             self._send_json(200, {"status": "ok", "deleted": sid})
                     else:
-                        self._send_json(404, {"error": f"unknown endpoint: {route}"})
+                        self._send_error_json(
+                            404, f"unknown endpoint: {route}", code="not_found"
+                        )
                 except (ConfigurationError, ValueError, json.JSONDecodeError) as error:
-                    self._send_json(400, {"error": str(error)})
+                    self._send_error_json(400, str(error), code="invalid_param")
                 except ReloadError as error:
-                    self._send_json(500, {"error": str(error)})
+                    self._send_error_json(500, str(error), code="reload_failed")
 
             # -------------------- Handlers --------------------
             def _handle_sse(self) -> None:
@@ -517,7 +1003,10 @@ class RegistryServer:
                             continue
                         if msg is None:
                             break
-                        encoded = json.dumps(msg, ensure_ascii=False)
+                        encoded = json.dumps(
+                            sanitize_json_value(redact_secrets(msg)),
+                            ensure_ascii=False,
+                        )
                         frame = f"event: {msg['event']}\ndata: {encoded}\n\n".encode(
                             "utf-8"
                         )
@@ -528,12 +1017,97 @@ class RegistryServer:
                 finally:
                     outer.runner.events.unsubscribe(sub)
 
-            def _handle_monitor_live(self) -> None:
+            def _matches_target_filters(
+                self,
+                *,
+                label: str,
+                base_url: str,
+                labels: Mapping[str, Any],
+                model: str | None,
+                revision: str | None,
+                params: Mapping[str, list[str]],
+            ) -> bool:
+                f_model = _first_param(params, "model")
+                f_rev = _first_param(params, "revision")
+                f_cluster = _first_param(params, "cluster")
+                f_q = _first_param(params, "q")
+
+                if f_model and (model or "").lower() != f_model.lower():
+                    return False
+                if f_rev and (revision or "") != f_rev:
+                    return False
+                if f_cluster:
+                    t_cluster = labels.get("cluster") or labels.get("env") or ""
+                    if str(t_cluster) != f_cluster:
+                        return False
+                if f_q:
+                    ql = f_q.lower()
+                    hay = " ".join(
+                        str(x)
+                        for x in (
+                            label,
+                            base_url,
+                            model or "",
+                            revision or "",
+                            labels.get("cluster") or "",
+                        )
+                    ).lower()
+                    if ql not in hay:
+                        return False
+                return True
+
+            def _handle_list_targets(self, params: Mapping[str, list[str]]) -> None:
                 targets = outer.registry.snapshot()
                 outer._sync_expired_push_sessions(targets)
+                sessions_by_label = outer.store.get_online_sessions_by_target_labels(
+                    [t.label for t in targets]
+                )
+                now = time.time()
+                out = []
+                for t in targets:
+                    session = sessions_by_label.get(t.label)
+                    model = (session or {}).get("model") or t.label_dict.get("model")
+                    revision = (session or {}).get("revision") or t.label_dict.get(
+                        "revision"
+                    )
+                    if not self._matches_target_filters(
+                        label=t.label,
+                        base_url=t.base_url,
+                        labels=t.label_dict,
+                        model=model,
+                        revision=revision,
+                        params=params,
+                    ):
+                        continue
+                    latest = outer.store.get_latest_point(t.label)
+                    last_ts = latest.get("ts") if latest else None
+                    age_s = (
+                        round(max(0.0, now - float(last_ts)), 2)
+                        if isinstance(last_ts, (int, float))
+                        else None
+                    )
+                    out.append(
+                        {
+                            **_serialize_target(t),
+                            "session_id": (session or {}).get("session_id"),
+                            "model": model,
+                            "revision": revision,
+                            "last_sample_at": last_ts,
+                            "telemetry_age_s": age_s,
+                        }
+                    )
+                self._send_json(200, {"targets": out})
+
+            def _handle_monitor_live(self, params: Mapping[str, list[str]]) -> None:
+                targets = outer.registry.snapshot()
+                outer._sync_expired_push_sessions(targets)
+                sessions_by_label = outer.store.get_online_sessions_by_target_labels(
+                    [t.label for t in targets]
+                )
+                now = time.time()
                 items = []
                 for t in targets:
-                    session = outer.store.get_online_session_for_target(t.label)
+                    session = sessions_by_label.get(t.label)
                     if session is None:
                         session = outer.store.upsert_online_session(
                             base_url=t.base_url,
@@ -542,37 +1116,80 @@ class RegistryServer:
                             mode=t.mode,
                             labels=t.label_dict,
                         )
+                    model = session.get("model") or t.label_dict.get("model")
+                    revision = session.get("revision") or t.label_dict.get("revision")
+                    if not self._matches_target_filters(
+                        label=t.label,
+                        base_url=t.base_url,
+                        labels=session.get("labels") or t.label_dict,
+                        model=model,
+                        revision=revision,
+                        params=params,
+                    ):
+                        continue
+
                     latest = outer.store.get_latest_point(t.label)
                     if latest is None and t.mode == "pull":
                         scraped = scrape_metrics_point(t.metrics_url, timeout=1.2)
                         if scraped is not None:
                             latest = outer.store.record_live_point(t.label, scraped)
                     series = outer.store.get_live_series(t.label, limit=40)
+                    last_ts = latest.get("ts") if latest else None
+                    age_s = (
+                        round(max(0.0, now - float(last_ts)), 2)
+                        if isinstance(last_ts, (int, float))
+                        else None
+                    )
+                    if age_s is None:
+                        freshness = "none"
+                    elif age_s > TELEMETRY_STALE_SECONDS:
+                        freshness = "stale"
+                    else:
+                        freshness = "fresh"
+
+                    srv_info = session.get("server_info") or {}
+                    if str(t.base_url).startswith("push://"):
+                        inf_reach: Any = "missing_url"
+                    elif "reachable" in srv_info:
+                        inf_reach = bool(srv_info["reachable"])
+                    else:
+                        inf_reach = "unknown"
+
                     items.append(
                         {
                             **_serialize_target(t),
                             "session_id": session["session_id"],
                             "session_name": session["name"],
-                            "server_info": session["server_info"],
+                            "model": model,
+                            "revision": revision,
+                            "server_info": srv_info,
                             "hardware_info": session["hardware_info"],
                             "latest": latest or {},
                             "series": series,
+                            "last_sample_at": last_ts,
+                            "telemetry_age_s": age_s,
+                            "telemetry_freshness": freshness,
+                            "inference_reachable": inf_reach,
                         }
                     )
-                self._send_json(200, {"targets": items})
+                self._send_json(200, {"targets": items, "server_time": round(now, 3)})
 
             def _handle_monitor_timeseries(
                 self, params: Mapping[str, list[str]]
             ) -> None:
-                target_lbl = (params.get("target") or [""])[0].strip()
-                minutes = max(1, min(180, int((params.get("minutes") or ["15"])[0])))
+                target_lbl = _first_param(params, "target") or ""
+                minutes = _parse_int_param(
+                    params, "minutes", default=15, min_value=1, max_value=180
+                )
+                assert minutes is not None
                 if not target_lbl:
-                    self._send_json(400, {"error": "missing 'target' query param"})
-                    return
+                    raise JobValidationError(
+                        "missing 'target' query param",
+                        code="missing_field",
+                        field="target",
+                    )
                 series = outer.store.get_live_series(target_lbl, limit=90)
                 if not series and outer.prometheus_port is not None:
-                    import time
-
                     end_ts = time.time()
                     start_ts = end_ts - minutes * 60
                     prom_url = outer.registry.prometheus_url
@@ -600,7 +1217,23 @@ class RegistryServer:
                         }
                         for ts, val in kv_pts
                     ]
-                self._send_json(200, {"target": target_lbl, "series": series})
+
+                ts_vals = [
+                    float(p["ts"])
+                    for p in series
+                    if isinstance(p.get("ts"), (int, float))
+                ]
+                self._send_json(
+                    200,
+                    {
+                        "target": target_lbl,
+                        "series": series,
+                        "sample_count": len(series),
+                        "window_start_ts": min(ts_vals) if ts_vals else None,
+                        "window_end_ts": max(ts_vals) if ts_vals else None,
+                        "last_sample_at": max(ts_vals) if ts_vals else None,
+                    },
+                )
 
             def _handle_register(self) -> None:
                 body = self._read_json_object()
@@ -618,7 +1251,11 @@ class RegistryServer:
                             raise ValueError(f"{list_key!r} must be a list of strings")
                         urls.extend(vals)
                 if not urls:
-                    raise ValueError("missing 'url' or 'urls' in registration payload")
+                    raise JobValidationError(
+                        "missing 'url' or 'urls' in registration payload",
+                        code="missing_field",
+                        field="url",
+                    )
 
                 raw_labels = body.get("labels")
                 if raw_labels is not None and not isinstance(
@@ -632,6 +1269,15 @@ class RegistryServer:
                 if target_id is not None and not isinstance(target_id, str):
                     raise ValueError("'target' must be a string")
                 verify_pull = bool(body.get("verify_pull", False))
+                force_new_session = bool(body.get("force_new_session", False))
+                model = (
+                    body.get("model") if isinstance(body.get("model"), str) else None
+                )
+                revision = (
+                    body.get("revision")
+                    if isinstance(body.get("revision"), str)
+                    else None
+                )
                 srv_info = (
                     body.get("server_info")
                     if isinstance(body.get("server_info"), Mapping)
@@ -670,6 +1316,7 @@ class RegistryServer:
                     metrics_path=metrics_path,
                     target_id=target_id,
                 )
+                created_sessions = []
                 for item in (*result.added, *result.existing):
                     sess = outer.store.upsert_online_session(
                         base_url=item.base_url,
@@ -679,7 +1326,11 @@ class RegistryServer:
                         labels=item.label_dict,
                         server_info=srv_info,
                         hardware_info=hw_info,
+                        model=model,
+                        revision=revision,
+                        force_new=force_new_session,
                     )
+                    created_sessions.append(sess)
                     if not srv_info:
                         outer._probe_and_enrich_async(sess["session_id"], item.base_url)
 
@@ -694,6 +1345,7 @@ class RegistryServer:
                         "mode": "pull",
                         "added": [_serialize_target(t) for t in result.added],
                         "existing": [_serialize_target(t) for t in result.existing],
+                        "sessions": created_sessions,
                     },
                 )
 
@@ -721,7 +1373,11 @@ class RegistryServer:
                             identifiers.extend(vals)
 
                 if not identifiers:
-                    raise ValueError("missing 'target' or 'url' to deregister")
+                    raise JobValidationError(
+                        "missing 'target' or 'url' to deregister",
+                        code="missing_field",
+                        field="target",
+                    )
 
                 result = outer.registry.delete(identifiers)
                 removed_labels = [t.label for t in result.removed]
@@ -743,6 +1399,8 @@ class RegistryServer:
                 params = urllib.parse.parse_qs(query)
                 srv_info = None
                 hw_info = None
+                model = None
+                revision = None
 
                 if "application/json" in content_type:
                     body = self._read_json_object()
@@ -752,6 +1410,16 @@ class RegistryServer:
                     metrics_text = body.get("metrics")
                     base_url = body.get("base_url")
                     raw_labels = body.get("labels")
+                    model = (
+                        body.get("model")
+                        if isinstance(body.get("model"), str)
+                        else None
+                    )
+                    revision = (
+                        body.get("revision")
+                        if isinstance(body.get("revision"), str)
+                        else None
+                    )
                     srv_info = (
                         body.get("server_info")
                         if isinstance(body.get("server_info"), Mapping)
@@ -763,9 +1431,17 @@ class RegistryServer:
                         else None
                     )
                     if not isinstance(target_id, str) or not target_id.strip():
-                        raise ValueError("'target' is required when pushing metrics")
+                        raise JobValidationError(
+                            "'target' is required when pushing metrics",
+                            code="missing_field",
+                            field="target",
+                        )
                     if not isinstance(metrics_text, str):
-                        raise ValueError("'metrics' string is required")
+                        raise JobValidationError(
+                            "'metrics' string is required",
+                            code="missing_field",
+                            field="metrics",
+                        )
                     if base_url is not None and not isinstance(base_url, str):
                         raise ValueError("'base_url' must be a string")
                     if raw_labels is not None and not isinstance(
@@ -776,8 +1452,10 @@ class RegistryServer:
                 else:
                     target_id = (params.get("target") or [None])[0]
                     if not target_id:
-                        raise ValueError(
-                            "missing '?target=<id>' query parameter for raw metrics push"
+                        raise JobValidationError(
+                            "missing '?target=<id>' query parameter for raw metrics push",
+                            code="missing_field",
+                            field="target",
                         )
                     base_url = (params.get("base_url") or [None])[0]
                     query_labels = {
@@ -805,6 +1483,8 @@ class RegistryServer:
                     labels=target.label_dict,
                     server_info=srv_info,
                     hardware_info=hw_info,
+                    model=model,
+                    revision=revision,
                 )
                 outer.runner.events.publish(
                     "monitor_tick", {"target": target.label, "point": enriched}
@@ -818,7 +1498,11 @@ class RegistryServer:
                 body = self._read_json_object()
                 raw_url = body.get("base_url") or body.get("url")
                 if not isinstance(raw_url, str) or not raw_url.strip():
-                    raise ValueError("'base_url' is required")
+                    raise JobValidationError(
+                        "'base_url' is required",
+                        code="missing_field",
+                        field="base_url",
+                    )
                 api_key = body.get("api_key")
                 info = probe_service_info(
                     raw_url, api_key=str(api_key) if api_key else None
@@ -839,13 +1523,25 @@ class RegistryServer:
                 body = self._read_json_object()
                 raw_url = body.get("base_url") or body.get("url")
                 if not isinstance(raw_url, str) or not raw_url.strip():
-                    raise ValueError("'base_url' is required")
+                    raise JobValidationError(
+                        "'base_url' is required",
+                        code="missing_field",
+                        field="base_url",
+                    )
                 name = body.get("name")
                 force_new = bool(body.get("force_new", False))
                 labels = (
                     parse_labels(body.get("labels"))
                     if body.get("labels") is not None
                     else ()
+                )
+                model = (
+                    body.get("model") if isinstance(body.get("model"), str) else None
+                )
+                revision = (
+                    body.get("revision")
+                    if isinstance(body.get("revision"), str)
+                    else None
                 )
                 info = probe_service_info(raw_url, timeout=2.0)
                 sess = outer.store.upsert_online_session(
@@ -855,115 +1551,350 @@ class RegistryServer:
                     labels=dict(labels),
                     server_info=info if info.get("reachable") else {},
                     name=str(name).strip() if name else None,
+                    model=model,
+                    revision=revision,
                     force_new=force_new,
                 )
+                outer.runner.events.publish("session_updated", sess)
                 self._send_json(200, sess)
 
             def _handle_update_session(self, session_id: str) -> None:
                 body = self._read_json_object()
-                updated = outer.store.update_session(
-                    session_id,
-                    name=body.get("name"),
-                    notes=body.get("notes"),
-                    labels=body.get("labels"),
-                    is_baseline=body.get("is_baseline"),
-                )
+                kwargs: dict[str, Any] = {
+                    "name": body.get("name"),
+                    "notes": body.get("notes"),
+                    "labels": body.get("labels"),
+                    "model": body.get("model"),
+                    "is_baseline": body.get("is_baseline"),
+                }
+                if "revision" in body:
+                    kwargs["revision"] = body.get("revision")
+                updated = outer.store.update_session(session_id, **kwargs)
                 if updated is None:
-                    self._send_json(404, {"error": f"session {session_id!r} not found"})
+                    self._send_error_json(
+                        404,
+                        f"会话不存在: {session_id}",
+                        code="session_not_found",
+                        field="session_id",
+                    )
                 else:
                     outer.runner.events.publish("session_updated", updated)
                     self._send_json(200, updated)
 
-            def _handle_create_job(self) -> None:
+            def _handle_validate_job(self) -> None:
                 body = self._read_json_object()
                 job_type = body.get("job_type")
                 if not isinstance(job_type, str) or not job_type:
-                    raise ValueError("'job_type' is required")
+                    raise JobValidationError(
+                        "'job_type' is required",
+                        code="missing_field",
+                        field="job_type",
+                    )
+                params = body.get("params") or {}
+                norm_type, norm_params = validate_and_normalize_job(job_type, params)
+                safe_params = redact_secrets(norm_params)
+                self._send_json(
+                    200,
+                    {
+                        "valid": True,
+                        "job_type": norm_type,
+                        "effective_params": safe_params,
+                        "preview": build_job_preview(norm_type, safe_params),
+                    },
+                )
+
+            def _handle_create_job(self) -> None:
+                body = self._read_json_object()
+                validate_only = bool(body.get("validate_only", False))
+                if validate_only:
+                    if not self._require_scope("read"):
+                        return
+                else:
+                    if not self._require_scope("execute"):
+                        return
+
+                job_type = body.get("job_type")
+                if not isinstance(job_type, str) or not job_type:
+                    raise JobValidationError(
+                        "'job_type' is required",
+                        code="missing_field",
+                        field="job_type",
+                    )
                 params = body.get("params") or {}
                 if not isinstance(params, Mapping):
-                    raise ValueError("'params' must be a JSON object")
+                    raise JobValidationError(
+                        "'params' must be a JSON object",
+                        code="invalid_param",
+                        field="params",
+                    )
+
+                # Validate ALL job parameters before touching any session or queue!
+                norm_type, norm_params = validate_and_normalize_job(job_type, params)
+                safe_params = redact_secrets(norm_params)
+
+                if validate_only:
+                    self._send_json(
+                        200,
+                        {
+                            "valid": True,
+                            "job_type": norm_type,
+                            "effective_params": safe_params,
+                            "preview": build_job_preview(norm_type, safe_params),
+                        },
+                    )
+                    return
 
                 session_id = body.get("session_id")
                 target_label = body.get("target") or body.get("target_label")
                 raw_url = body.get("base_url")
                 session_name = body.get("session_name")
                 force_new_session = bool(body.get("force_new_session", False))
+                revision = (
+                    str(body["revision"]).strip()
+                    if isinstance(body.get("revision"), str)
+                    and body["revision"].strip()
+                    else None
+                )
+                model = (
+                    str(body["model"]).strip()
+                    if isinstance(body.get("model"), str) and body["model"].strip()
+                    else (
+                        str(safe_params["model"]).strip()
+                        if isinstance(safe_params.get("model"), str)
+                        and safe_params["model"].strip()
+                        else None
+                    )
+                )
+                extra_labels = (
+                    dict(parse_labels(body.get("labels")))
+                    if body.get("labels") is not None
+                    else {}
+                )
 
-                if not session_id:
-                    if target_label:
-                        existing = outer.store.get_online_session_for_target(
-                            str(target_label)
+                # Check idempotency BEFORE creating any new session!
+                idem_key = str(self.headers.get("Idempotency-Key") or "").strip() or (
+                    str(body["idempotency_key"]).strip()
+                    if isinstance(body.get("idempotency_key"), str)
+                    and body["idempotency_key"].strip()
+                    else None
+                )
+                req_fingerprint: str | None = None
+                if idem_key:
+                    session_ref = {
+                        "session_id": session_id,
+                        "target": target_label,
+                        "base_url": (
+                            sanitize_url(raw_url)
+                            if isinstance(raw_url, str) and raw_url.strip()
+                            else None
+                        ),
+                        "revision": revision,
+                        "model": model,
+                        "session_name": session_name,
+                        "force_new_session": force_new_session,
+                    }
+                    req_fingerprint = compute_request_fingerprint(
+                        session_ref=session_ref,
+                        job_type=norm_type,
+                        safe_params=safe_params,
+                    )
+                    replayed = outer.store.lookup_idempotency(idem_key, req_fingerprint)
+                    if replayed is not None:
+                        self._send_json(200, {**replayed, "idempotent_replay": True})
+                        return
+
+                if session_id:
+                    existing_sess = outer.store.get_session(str(session_id))
+                    if existing_sess is None:
+                        raise StoreNotFoundError(
+                            f"会话不存在: {session_id}",
+                            code="session_not_found",
+                            field="session_id",
                         )
-                        if existing and not force_new_session:
-                            session_id = existing["session_id"]
-                        else:
-                            tgt = next(
-                                (
-                                    t
-                                    for t in outer.registry.snapshot()
-                                    if t.label == target_label
-                                ),
-                                None,
+                    if (
+                        revision
+                        and existing_sess.get("revision")
+                        and existing_sess["revision"] != revision
+                    ):
+                        # Different revision on explicitly passed session -> create new session cleanly!
+                        created = outer.store.upsert_online_session(
+                            base_url=raw_url or existing_sess["base_url"],
+                            target_label=existing_sess.get("target_label"),
+                            metrics_url=existing_sess.get("metrics_url"),
+                            mode=existing_sess.get("mode", "external"),
+                            labels={
+                                **(existing_sess.get("labels") or {}),
+                                **extra_labels,
+                            },
+                            name=session_name,
+                            model=model or existing_sess.get("model"),
+                            revision=revision,
+                            force_new=True,
+                        )
+                        session_id = created["session_id"]
+                else:
+                    if target_label:
+                        tgt = next(
+                            (
+                                t
+                                for t in outer.registry.snapshot()
+                                if t.label == target_label
+                            ),
+                            None,
+                        )
+                        if tgt is None and not raw_url:
+                            raise StoreNotFoundError(
+                                f"未找到监控目标 {target_label!r}；请先注册或传入 base_url",
+                                code="target_not_found",
+                                field="target",
                             )
-                            if tgt is None and not raw_url:
-                                raise ValueError(
-                                    f"target {target_label!r} not found; supply base_url"
-                                )
-                            created = outer.store.upsert_online_session(
-                                base_url=raw_url or tgt.base_url,  # type: ignore[union-attr]
-                                target_label=tgt.label if tgt else str(target_label),
-                                metrics_url=tgt.metrics_url if tgt else None,
-                                mode=tgt.mode if tgt else "pull",
-                                labels=tgt.label_dict if tgt else {},
-                                name=session_name,
-                                force_new=force_new_session,
+                        effective_url = (
+                            raw_url.strip()
+                            if isinstance(raw_url, str) and raw_url.strip()
+                            else (tgt.base_url if tgt else "")
+                        )
+                        if effective_url.startswith("push://"):
+                            raise JobValidationError(
+                                f"目标 {target_label!r} 仅支持 Push 遥测且缺少推理 HTTP 地址，请补充 base_url",
+                                code="missing_inference_url",
+                                field="base_url",
                             )
-                            session_id = created["session_id"]
+                        merged_lbls = {
+                            **(tgt.label_dict if tgt else {}),
+                            **extra_labels,
+                        }
+                        created = outer.store.upsert_online_session(
+                            base_url=effective_url,
+                            target_label=tgt.label if tgt else str(target_label),
+                            metrics_url=tgt.metrics_url if tgt else None,
+                            mode=tgt.mode if tgt else "pull",
+                            labels=merged_lbls,
+                            name=session_name,
+                            model=model,
+                            revision=revision,
+                            force_new=force_new_session,
+                        )
+                        session_id = created["session_id"]
                     elif isinstance(raw_url, str) and raw_url.strip():
-                        info = probe_service_info(raw_url, timeout=2.0)
+                        info = probe_service_info(
+                            raw_url,
+                            api_key=norm_params.get("api_key"),
+                            timeout=2.0,
+                        )
                         created = outer.store.upsert_online_session(
                             base_url=raw_url,
                             mode="external",
+                            labels=extra_labels,
                             server_info=info if info.get("reachable") else {},
                             name=session_name,
+                            model=model,
+                            revision=revision,
                             force_new=force_new_session,
                         )
                         session_id = created["session_id"]
                     else:
-                        raise ValueError(
-                            "one of 'session_id', 'target', or 'base_url' is required"
+                        raise JobValidationError(
+                            "必须提供 session_id、target 或 base_url 之一",
+                            code="missing_field",
+                            field="base_url",
                         )
 
                 if session_name and not force_new_session:
                     outer.store.update_session(str(session_id), name=str(session_name))
 
-                job = outer.runner.submit_job(str(session_id), job_type, params)
-                self._send_json(200, job)
+                job, was_replayed = outer.runner.submit_job_ex(
+                    str(session_id),
+                    norm_type,
+                    norm_params,
+                    idempotency_key=idem_key,
+                    request_fingerprint=req_fingerprint,
+                )
+                resp_payload = (
+                    {**job, "idempotent_replay": True} if was_replayed else job
+                )
+                self._send_json(200, resp_payload)
 
             def _handle_ingest(self) -> None:
                 body = self._read_json_object()
                 kind = str(body.get("kind") or "")
                 raw_url = str(body.get("base_url") or "")
-                if not raw_url:
-                    raise ValueError("'base_url' is required in ingest payload")
-
-                info = probe_service_info(raw_url, timeout=1.5)
-                sess = outer.store.upsert_online_session(
-                    base_url=raw_url,
-                    labels=(
-                        {"model": str(body["model"])} if body.get("model") else None
-                    ),
-                    server_info=info if info.get("reachable") else None,
+                explicit_sid = body.get("session_id")
+                revision = (
+                    str(body["revision"]).strip()
+                    if isinstance(body.get("revision"), str)
+                    and body["revision"].strip()
+                    else None
                 )
-                sid = sess["session_id"]
+                model = (
+                    str(body["model"]).strip()
+                    if isinstance(body.get("model"), str) and body["model"].strip()
+                    else None
+                )
+                session_name = (
+                    str(body["session_name"]).strip()
+                    if isinstance(body.get("session_name"), str)
+                    and body["session_name"].strip()
+                    else None
+                )
+                force_new = bool(body.get("force_new_session", False))
+                extra_labels = (
+                    dict(parse_labels(body.get("labels")))
+                    if body.get("labels") is not None
+                    else {}
+                )
+                if model:
+                    extra_labels.setdefault("model", model)
+                if revision:
+                    extra_labels["revision"] = revision
+
+                if explicit_sid:
+                    sess = outer.store.get_session(str(explicit_sid))
+                    if sess is None:
+                        raise StoreNotFoundError(
+                            f"指定归属会话不存在: {explicit_sid}",
+                            code="session_not_found",
+                            field="session_id",
+                        )
+                    sid = sess["session_id"]
+                else:
+                    if not raw_url:
+                        raise JobValidationError(
+                            "'base_url' 或 'session_id' 在上报数据中为必填项",
+                            code="missing_field",
+                            field="base_url",
+                        )
+                    info = probe_service_info(raw_url, timeout=1.5)
+                    sess = outer.store.upsert_online_session(
+                        base_url=raw_url,
+                        labels=extra_labels or None,
+                        server_info=info if info.get("reachable") else None,
+                        name=session_name,
+                        model=model,
+                        revision=revision,
+                        force_new=force_new,
+                    )
+                    sid = sess["session_id"]
 
                 if kind == "bench":
-                    record = body.get("record") or {}
+                    record = dict(body.get("record") or {})
+                    config_snap = (
+                        body.get("config_snapshot")
+                        or record.get("workload_config")
+                        or {}
+                    )
+                    if model and "model" not in config_snap:
+                        config_snap = {**config_snap, "model": model}
+                    if revision and "revision" not in config_snap:
+                        config_snap = {**config_snap, "revision": revision}
                     saved = outer.store.add_bench_run(
                         session_id=sid,
                         subcommand=str(body.get("subcommand") or "bench"),
                         workload=str(body.get("workload") or ""),
                         yaml_record=record,
+                        config_snapshot=config_snap,
+                        status=body.get("status"),
+                        incomplete_reason=body.get("incomplete_reason"),
+                        round_num=int(body.get("round") or 1),
                         t_start=body.get("t_start"),
                         t_end=body.get("t_end"),
                     )
@@ -976,11 +1907,21 @@ class RegistryServer:
                 if kind == "correctness":
                     saved_list = []
                     for rec in body.get("runs") or []:
+                        raw_passed = rec.get("passed")
+                        passed_val = None if raw_passed is None else bool(raw_passed)
                         saved = outer.store.add_correctness_run(
                             session_id=sid,
-                            eval_type="dataset",
+                            eval_type=str(rec.get("eval_type") or "dataset"),
                             suite_name=str(rec.get("suite_name") or "dataset"),
-                            passed=bool(rec.get("passed", True)),
+                            status=str(rec.get("status") or "ok"),
+                            passed=passed_val,
+                            incomplete_reason=rec.get("incomplete_reason"),
+                            round_num=int(rec.get("round") or 1),
+                            dataset_version=rec.get("dataset_version")
+                            or body.get("dataset_version"),
+                            config_snapshot=rec.get("config_snapshot")
+                            or body.get("config_snapshot")
+                            or {},
                             correct_rate=rec.get("correct_rate"),
                             wrong_rate=rec.get("wrong_rate"),
                             failed_rate=rec.get("failed_rate"),
@@ -991,6 +1932,7 @@ class RegistryServer:
                             t_end=rec.get("t_end"),
                         )
                         saved_list.append(saved)
+                        outer.runner.events.publish("correctness_run_added", saved)
                     self._send_json(
                         200, {"status": "ok", "session_id": sid, "evals": saved_list}
                     )
@@ -998,17 +1940,38 @@ class RegistryServer:
 
                 if kind == "logits":
                     res = dict(body.get("result") or {})
-                    positions = res.pop("positions", [])
+                    # Support both single-case (positions) and multi-case suite (cases)
+                    positions = res.pop("positions", None)
+                    suite_cases = res.get("cases")
+                    if positions is not None:
+                        cases_to_store = positions
+                    elif isinstance(suite_cases, list):
+                        cases_to_store = suite_cases
+                        # Keep compact case metadata in summary without huge positions arrays
+                        res["cases"] = [
+                            {k: v for k, v in c.items() if k != "positions"}
+                            for c in suite_cases
+                            if isinstance(c, Mapping)
+                        ]
+                    else:
+                        cases_to_store = []
+
+                    raw_passed = res.get("passed")
                     saved = outer.store.add_correctness_run(
                         session_id=sid,
                         eval_type="logits",
-                        suite_name="eval-logits",
-                        passed=bool(res.get("passed")),
+                        suite_name=str(body.get("suite_name") or "eval-logits"),
+                        status=str(body.get("status") or "ok"),
+                        passed=None if raw_passed is None else bool(raw_passed),
+                        incomplete_reason=body.get("incomplete_reason"),
+                        config_snapshot=body.get("config_snapshot") or {},
                         correct_rate=res.get("token_match_rate"),
-                        ref_base_url=body.get("ref_base_url"),
+                        ref_base_url=body.get("ref_base_url")
+                        or res.get("reference_url"),
                         summary=res,
-                        cases=positions,
+                        cases=cases_to_store,
                     )
+                    outer.runner.events.publish("correctness_run_added", saved)
                     self._send_json(
                         200, {"status": "ok", "session_id": sid, "eval": saved}
                     )
@@ -1016,21 +1979,31 @@ class RegistryServer:
 
                 if kind == "hidden_states":
                     res = dict(body.get("result") or {})
+                    raw_passed = res.get("passed")
                     saved = outer.store.add_correctness_run(
                         session_id=sid,
                         eval_type="hidden_states",
-                        suite_name="eval-hidden-states",
-                        passed=bool(res.get("passed")),
+                        suite_name=str(body.get("suite_name") or "eval-hidden-states"),
+                        status=str(body.get("status") or "ok"),
+                        passed=None if raw_passed is None else bool(raw_passed),
+                        incomplete_reason=body.get("incomplete_reason"),
+                        config_snapshot=body.get("config_snapshot") or {},
                         correct_rate=res.get("close_ratio"),
-                        ref_base_url=body.get("ref_base_url"),
+                        ref_base_url=body.get("ref_base_url")
+                        or res.get("reference_url"),
                         summary=res,
                     )
+                    outer.runner.events.publish("correctness_run_added", saved)
                     self._send_json(
                         200, {"status": "ok", "session_id": sid, "eval": saved}
                     )
                     return
 
-                raise ValueError(f"unsupported ingest kind: {kind!r}")
+                raise JobValidationError(
+                    f"unsupported ingest kind: {kind!r}",
+                    code="invalid_param",
+                    field="kind",
+                )
 
             def log_message(self, *_args: Any) -> None:
                 return None

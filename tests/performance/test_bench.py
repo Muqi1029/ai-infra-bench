@@ -517,7 +517,7 @@ def test_disable_warmup_overrides_debug_mode_warmup(monkeypatch):
     ]
 
 
-def test_disable_flush_cache_skips_preparation_across_concurrency_sweeps(monkeypatch):
+def test_disable_flush_cache_still_runs_independent_warmup_once(monkeypatch):
     requests = [{"prompt": [index], "max_tokens": 1} for index in range(5)]
     events = _patch_benchmark_run(monkeypatch, requests)
     args = bench_utils.parse_args(
@@ -541,9 +541,11 @@ def test_disable_flush_cache_skips_preparation_across_concurrency_sweeps(monkeyp
         ]
     )
 
-    asyncio.run(bench.run_benchmark(args))
+    rc = asyncio.run(bench.run_benchmark(args))
 
+    assert rc == 0
     assert events == [
+        ("run", requests[:2]),
         ("run", requests),
         ("run", requests),
     ]
@@ -1569,3 +1571,134 @@ def test_handle_outputs_dumps_human_readable_yaml(tmp_path):
     assert docs[0]["request_rate"] == 8.0
     assert docs[0]["summary"]["output_throughput_tps"] == 240.0
     assert docs[0]["metrics"]["ttft_ms"]["mean"] == 40.0
+
+
+def test_r09_execute_benchmark_rounds_releases_outputs_after_callback(monkeypatch):
+    """R09: execute_benchmark_rounds releases per-round OutputMetric lists after after_round without mutating callback references."""
+    import gc
+    import weakref
+
+    class _DummyCtx:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    weak_metrics: list[weakref.ref[OutputMetric]] = []
+    callback_seen_counts: list[int] = []
+    alive_at_next_round: list[int] = []
+
+    async def fake_run_requests(*_args, **_kwargs):
+        batch = [
+            OutputMetric(
+                success=True, ttft_ms=10.0, latency_ms=100.0, itl_ms=[5.0, 5.0]
+            )
+            for _ in range(16)
+        ]
+        weak_metrics.append(weakref.ref(batch[0]))
+        return batch
+
+    monkeypatch.setattr(bench, "run_requests", fake_run_requests)
+    monkeypatch.setattr(
+        bench, "_create_bench_client_session", lambda *_a, **_k: _DummyCtx()
+    )
+
+    def _make_args(repeat: int = 5) -> Namespace:
+        return Namespace(
+            base_url="http://127.0.0.1:30000",
+            api_key="EMPTY",
+            model="demo",
+            override_payload=None,
+            max_concurrency=[4],
+            qps=None,
+            request_rate=float("inf"),
+            burstiness=1.0,
+            repeat=repeat,
+            num_requests=16,
+            num_warmup_requests=0,
+            disable_warmup=True,
+            disable_flush_cache=True,
+            cache_ratio=0.0,
+            input_len=64,
+            debug=False,
+            request_timeout=30.0,
+        )
+
+    reqs = [{"prompt": [1, 2], "max_tokens": 8} for _ in range(16)]
+
+    async def _before_round(_global_idx, _total, _rate, _conc):
+        gc.collect()
+        alive_at_next_round.append(sum(1 for w in weak_metrics if w() is not None))
+
+    async def _after_round(round_res, _ctx):
+        callback_seen_counts.append(len(round_res.outputs))
+
+    # 1) Default path with after_round releases outputs after each round completes
+    results = asyncio.run(
+        bench.execute_benchmark_rounds(
+            _make_args(repeat=5),
+            requests=reqs,
+            progress_factory=lambda *_a, **_k: _DummyCtx(),
+            before_round=_before_round,
+            after_round=_after_round,
+        )
+    )
+    gc.collect()
+    assert len(results) == 5
+    assert callback_seen_counts == [16, 16, 16, 16, 16]
+    # Before each subsequent round starts, every previous round's outputs have already been freed!
+    assert alive_at_next_round == [0, 0, 0, 0, 0]
+    assert all(w() is None for w in weak_metrics)
+    assert all(len(r.outputs) == 0 for r in results)
+    assert all(
+        r.status == "ok"
+        and r.total_requests == 16
+        and r.successful_requests == 16
+        and r.failed_requests == 0
+        for r in results
+    )
+
+    # 2) Callback holding a reference to round_res.outputs is NOT mutated (no .clear()!)
+    held_lists: list[list[OutputMetric]] = []
+
+    async def _hold_after_round(round_res, _ctx):
+        held_lists.append(round_res.outputs)
+
+    results_held = asyncio.run(
+        bench.execute_benchmark_rounds(
+            _make_args(repeat=2),
+            requests=reqs,
+            progress_factory=lambda *_a, **_k: _DummyCtx(),
+            after_round=_hold_after_round,
+        )
+    )
+    assert [len(lst) for lst in held_lists] == [16, 16]
+    assert [len(r.outputs) for r in results_held] == [0, 0]
+
+    # 3) Explicit retain_outputs=True and no-callback default both preserve full outputs
+    results_retained = asyncio.run(
+        bench.execute_benchmark_rounds(
+            _make_args(repeat=2),
+            requests=reqs,
+            progress_factory=lambda *_a, **_k: _DummyCtx(),
+            after_round=_after_round,
+            retain_outputs=True,
+        )
+    )
+    assert [len(r.outputs) for r in results_retained] == [16, 16]
+
+    results_no_cb = asyncio.run(
+        bench.execute_benchmark_rounds(
+            _make_args(repeat=2),
+            requests=reqs,
+            progress_factory=lambda *_a, **_k: _DummyCtx(),
+        )
+    )
+    assert [len(r.outputs) for r in results_no_cb] == [16, 16]

@@ -1,0 +1,29 @@
+# Minimal reproducible suite for comparing two inference service versions.
+# Run against each version (even sequentially after stopping baseline):
+#   aib run examples/suite.yaml --base-url http://127.0.0.1:30000 --label baseline
+#   aib run examples/suite.yaml --base-url http://127.0.0.1:30001 --label candidate
+#   aib compare baseline candidate
+#   aib compare baseline candidate --format json -o comparison.json
+model: demo-model
+seed: 42
+repeat: 2
+disable_flush_cache: true
+num_warmup_requests: 2
+
+performance:
+  - name: short
+    input_len: 128
+    output_len: 16
+    num_requests: 12
+    concurrency: [1, 4]
+
+correctness:
+  - dataset: gsm8k
+    dataset_path: ./sample_gsm8k.jsonl
+    num_shots: 0
+    num_questions: 10
+  - logits:
+      name: default_probe
+      top_k: 5
+      max_tokens: 4
+      atol: 0.01

@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Mapping, Sequence
 from ai_infra_bench.performance.bench_utils import get_request
 from ai_infra_bench.performance.struct import OutputMetric
 from ai_infra_bench.utils.req import api_url, prepare_payload, sanitize_url
-from ai_infra_bench.utils.table import mean_value, percentile_value
+from ai_infra_bench.utils.table import summarize_series
 
 logger = logging.getLogger(__name__)
 
@@ -356,11 +356,10 @@ def summarize_outputs(
     for name, values in series.items():
         if not values:
             continue
-        mean_val = mean_value(values)
+        mean_val, (p50_val, p95_val, p99_val) = summarize_series(values, (50, 95, 99))
         if mean_val is not None:
             metrics[f"mean_{name}"] = mean_val
-        for percentile in (50, 95, 99):
-            p_val = percentile_value(values, percentile)
+        for percentile, p_val in ((50, p50_val), (95, p95_val), (99, p99_val)):
             if p_val is not None:
                 metrics[f"p{percentile}_{name}"] = p_val
     return metrics

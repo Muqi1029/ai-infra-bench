@@ -1,0 +1,10 @@
+{"id": "gsm8k-0", "question": "Alice has 12 apples and buys 8 more. How many apples does she have?", "answer": "12 + 8 = 20.\n#### 20"}
+{"id": "gsm8k-1", "question": "A train travels 60 km per hour for 3 hours. How many km does it travel?", "answer": "60 * 3 = 180.\n#### 180"}
+{"id": "gsm8k-2", "question": "Bob had 50 dollars and spent 18 dollars on books. How much money is left?", "answer": "50 - 18 = 32.\n#### 32"}
+{"id": "gsm8k-3", "question": "There are 7 boxes with 9 pens in each box. How many pens are there in total?", "answer": "7 * 9 = 63.\n#### 63"}
+{"id": "gsm8k-4", "question": "A class has 36 students split equally into 4 teams. How many students are in each team?", "answer": "36 / 4 = 9.\n#### 9"}
+{"id": "gsm8k-5", "question": "Sam reads 15 pages a day for 6 days. How many pages did Sam read?", "answer": "15 * 6 = 90.\n#### 90"}
+{"id": "gsm8k-6", "question": "A baker made 48 muffins and sold 29 of them. How many muffins remain?", "answer": "48 - 29 = 19.\n#### 19"}
+{"id": "gsm8k-7", "question": "One notebook costs 4 dollars. How much do 11 notebooks cost?", "answer": "4 * 11 = 44.\n#### 44"}
+{"id": "gsm8k-8", "question": "Mia ran 5 km on Monday and 7 km on Tuesday. What is the total distance?", "answer": "5 + 7 = 12.\n#### 12"}
+{"id": "gsm8k-9", "question": "A jar holds 100 candies. If 25 are eaten, how many candies are left?", "answer": "100 - 25 = 75.\n#### 75"}

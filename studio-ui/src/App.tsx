@@ -6,17 +6,56 @@ import {
   ExternalLink,
   Gauge,
   GitCompareArrows,
+  History,
   Menu,
   Moon,
   Play,
   RefreshCw,
-  ShieldCheck,
   StopCircle,
   Sun,
   Terminal,
 } from "lucide-react";
-import type { CompareResponse, JobRecord, LiveTarget, PlatformInfo, ServiceSession } from "./types";
-import { api, cn } from "./lib/utils";
+import type {
+  JobRecord,
+  LiveTarget,
+  PlatformInfo,
+  ServiceSession,
+} from "./types";
+import {
+  cancelJobById,
+  deleteSessionById,
+  deregisterTarget,
+  fetchJobDetail,
+  fetchJobs,
+  fetchLiveTargets,
+  fetchPlatformInfo,
+  fetchSessionDetail,
+  fetchSessions,
+  patchSession,
+  registerTarget,
+  type JobQueryFilters,
+  type SessionQueryFilters,
+} from "./lib/api";
+import {
+  createDefaultLaunchForm,
+  hydrateFormFromJob,
+  MANUAL_TARGET_VALUE,
+  type LaunchFormState,
+  type LaunchTargetPreset,
+} from "./lib/launchForm";
+import {
+  parseStudioUrl,
+  type CompareTabId,
+  type HistoryTabId,
+  type ViewId,
+} from "./lib/urlState";
+import {
+  canonicalQueryKey,
+  PagedListController,
+  type PagedLoadMode,
+} from "./lib/pagedQuery";
+import { useCompareState } from "./lib/useCompareState";
+import { cn } from "./lib/utils";
 import { Button } from "./components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select";
 import {
@@ -29,39 +68,85 @@ import {
   SheetTitle,
 } from "./components/ui/sheet";
 import { MonitorView } from "./views/MonitorView";
-import { LaunchView, MANUAL_TARGET_VALUE, type LaunchPreset } from "./views/LaunchView";
+import { LaunchView } from "./views/LaunchView";
+import { HistoryView } from "./views/HistoryView";
 import { CompareView } from "./views/CompareView";
-import { CorrectnessView } from "./views/CorrectnessView";
-
-type ViewId = "monitor" | "launch" | "compare" | "correctness";
 
 export function App() {
-  const [view, setView] = React.useState<ViewId>("monitor");
+  const initialUrl = React.useMemo(() => parseStudioUrl(), []);
+
+  const [view, setView] = React.useState<ViewId>(initialUrl.view);
+  const [compareTab, setCompareTab] = React.useState<CompareTabId>(initialUrl.compareTab);
+  const [historyTab, setHistoryTab] = React.useState<HistoryTabId>(initialUrl.historyTab);
   const [mobileNavOpen, setMobileNavOpen] = React.useState(false);
 
+  // Platform & SSE state
   const [info, setInfo] = React.useState<PlatformInfo>({});
-  const [sseOnline, setSseOnline] = React.useState(true);
+  const [sseState, setSseState] = React.useState<"connected" | "reconnecting" | "disconnected">(
+    "connected"
+  );
+
+  // Targets state
   const [targets, setTargets] = React.useState<LiveTarget[]>([]);
+  const [targetsLoading, setTargetsLoading] = React.useState(true);
+  const [targetsError, setTargetsError] = React.useState<string | null>(null);
   const [focusedTarget, setFocusedTarget] = React.useState<string | null>(null);
+
+  // Sessions state (server-side filtered & cursor-paginated, R11)
   const [sessions, setSessions] = React.useState<ServiceSession[]>([]);
+  const [sessionFilters, setSessionFiltersState] = React.useState<SessionQueryFilters>({});
+  const sessionFiltersRef = React.useRef<SessionQueryFilters>({});
+  const [sessionsCursor, setSessionsCursor] = React.useState<string | null>(null);
+  const [sessionsHasMore, setSessionsHasMore] = React.useState(false);
+  const [sessionsLoading, setSessionsLoading] = React.useState(true);
+  const [sessionsError, setSessionsError] = React.useState<string | null>(null);
+  const [pinnedSessionsById, setPinnedSessionsById] = React.useState<
+    Record<string, ServiceSession>
+  >({});
+
+  // Jobs state (server-side filtered & cursor-paginated; logs loaded on demand in console drawer!)
   const [jobs, setJobs] = React.useState<JobRecord[]>([]);
+  const [jobFilters, setJobFiltersState] = React.useState<JobQueryFilters>({});
+  const jobFiltersRef = React.useRef<JobQueryFilters>({});
+  const [jobsCursor, setJobsCursor] = React.useState<string | null>(null);
+  const [jobsHasMore, setJobsHasMore] = React.useState(false);
+  const [jobsLoading, setJobsLoading] = React.useState(true);
+  const [jobsError, setJobsError] = React.useState<string | null>(null);
 
-  const [baseSessionId, setBaseSessionId] = React.useState<string | null>(null);
-  const [candSessionId, setCandSessionId] = React.useState<string | null>(null);
-  const [compareData, setCompareData] = React.useState<CompareResponse | null>(null);
+  // Eval deep-link state
+  const [urlEvalId, setUrlEvalId] = React.useState<string | null>(initialUrl.evalId);
+  const [urlEvalChange, setUrlEvalChange] = React.useState<string | null>(initialUrl.change);
+  const [initialEvalInspect, setInitialEvalInspect] = React.useState<{
+    evalId: string;
+    baseEvalId?: string | null;
+    change?: string;
+    key: number;
+  } | null>(
+    initialUrl.evalId
+      ? { evalId: initialUrl.evalId, change: initialUrl.change || "all", key: 1 }
+      : null
+  );
 
-  const [launchPreset, setLaunchPreset] = React.useState<LaunchPreset>({
+  // Launch form state (shared so HistoryView "复用配置" hydrates cleanly)
+  const [launchPreset, setLaunchPreset] = React.useState<LaunchTargetPreset>({
     onlineTarget: MANUAL_TARGET_VALUE,
     baseUrl: "",
     sessionName: "",
     model: "",
+    revision: "",
   });
+  const [launchForm, setLaunchForm] = React.useState<LaunchFormState>(() =>
+    createDefaultLaunchForm()
+  );
+  const [reusedFromJob, setReusedFromJob] = React.useState<JobRecord | null>(null);
 
-  // Slide-over Sheets & Confirmation Dialog state
+  // Drawers & Dialogs
   const [cliSheetOpen, setCliSheetOpen] = React.useState(false);
   const [copiedCmd, setCopiedCmd] = React.useState(false);
-  const [jobConsoleOpen, setJobConsoleOpen] = React.useState(false);
-  const [selectedJobId, setSelectedJobId] = React.useState<string | null>(null);
+  const [jobConsoleOpen, setJobConsoleOpen] = React.useState(Boolean(initialUrl.job));
+  const [selectedJobId, setSelectedJobId] = React.useState<string | null>(initialUrl.job);
+  const [inspectedJobDetail, setInspectedJobDetail] = React.useState<JobRecord | null>(null);
+  const [inspectedJobError, setInspectedJobError] = React.useState<string | null>(null);
   const logPreRef = React.useRef<HTMLPreElement>(null);
 
   const [confirmState, setConfirmState] = React.useState<{
@@ -78,7 +163,7 @@ export function App() {
     action: async () => {},
   });
 
-  // Theme state synced with <meta name="color-scheme">
+  // Theme synced with <meta name="color-scheme">
   const [renderedDark, setRenderedDark] = React.useState<boolean>(() => {
     const metaVal = document.querySelector('meta[name="color-scheme"]')?.getAttribute("content");
     if (metaVal === "dark") return true;
@@ -133,6 +218,67 @@ export function App() {
     setRenderedDark(target === "dark");
   };
 
+  const handlePopNavigation = React.useCallback((parsed: ReturnType<typeof parseStudioUrl>) => {
+    setView(parsed.view);
+    setCompareTab(parsed.compareTab);
+    setHistoryTab(parsed.historyTab);
+    if (parsed.job) {
+      setSelectedJobId(parsed.job);
+      setJobConsoleOpen(true);
+    }
+    if (parsed.evalId) {
+      setInitialEvalInspect({
+        evalId: parsed.evalId,
+        change: parsed.change || "all",
+        key: Date.now(),
+      });
+    }
+  }, []);
+
+  // Centralized Compare state, `/api/compare` fetching, and URL bar sync (R07 + R12)
+  const {
+    baseSessionId,
+    setBaseSessionId,
+    candSessionId,
+    setCandSessionId,
+    baselineJobId,
+    setBaselineJobId,
+    candidateJobId,
+    setCandidateJobId,
+    workloadScope,
+    setWorkloadScope,
+    highlightedLoadKey,
+    setHighlightedLoadKey,
+    compareStat,
+    setCompareStat,
+    compareRules,
+    setCompareRules,
+    clearCompareRules,
+    compareData,
+    compareLoading,
+    compareError,
+    missingRecordNotice,
+    setMissingRecordNotice,
+    refreshCompare,
+    selectBase,
+    selectCand,
+    selectBaseWithJob,
+    selectCandWithJob,
+    swapSessions,
+    selectJobs,
+  } = useCompareState({
+    initialUrl,
+    sessions,
+    view,
+    compareTab,
+    historyTab,
+    jobConsoleOpen,
+    selectedJobId,
+    urlEvalId,
+    urlEvalChange,
+    onPopNavigation: handlePopNavigation,
+  });
+
   const grafanaBaseUrl = React.useMemo(() => {
     if (!info.grafana_enabled || !info.grafana_port) return null;
     return `${window.location.protocol}//${window.location.hostname}:${info.grafana_port}`;
@@ -145,88 +291,297 @@ export function App() {
 
   const autoRegCommand = `aib monitor --server ${window.location.origin} --labels cluster=gpu -- python3 -m sglang.launch_server --model-path /path/to/model --port 30000 --enable-metrics`;
 
+  // Data loaders with explicit error tracking
   const loadPlatformInfo = React.useCallback(async () => {
-    const res = await api<PlatformInfo>("/api/platform/info");
+    const res = await fetchPlatformInfo();
     setInfo(res);
   }, []);
 
   const loadLiveTargets = React.useCallback(async () => {
-    const res = await api<{ targets: LiveTarget[] }>("/api/monitor/live");
-    const list = res.targets || [];
-    setTargets(list);
-    setFocusedTarget((prev) => (prev && list.some((t) => t.label === prev) ? prev : list[0]?.label || null));
-    setLaunchPreset((prev) => {
-      if (prev.baseUrl || !list.length) return prev;
-      const first = list[0];
-      return {
-        onlineTarget: first.label,
-        baseUrl: first.base_url.startsWith("push://") ? "" : first.base_url,
-        sessionName: first.session_name || "",
-        model: first.labels?.model || first.server_info?.model || "",
-      };
-    });
-  }, []);
-
-  const loadSessions = React.useCallback(async () => {
-    const res = await api<{ sessions: ServiceSession[] }>("/api/sessions");
-    const list = res.sessions || [];
-    setSessions(list);
-    return list;
-  }, []);
-
-  const loadJobs = React.useCallback(async () => {
-    const res = await api<{ jobs: JobRecord[] }>("/api/jobs");
-    const list = res.jobs || [];
-    setJobs(list);
-    setSelectedJobId((prev) => prev || list[0]?.job_id || null);
-  }, []);
-
-  // Reconcile baseline & candidate session IDs whenever sessions change
-  React.useEffect(() => {
-    if (!sessions.length) {
-      setBaseSessionId(null);
-      setCandSessionId(null);
-      setCompareData(null);
-      return;
-    }
-    const pinned = sessions.find((s) => s.is_baseline);
-    const resolvedBase = (pinned || sessions[sessions.length - 1]).session_id;
-    setBaseSessionId((prev) =>
-      prev && sessions.some((s) => s.session_id === prev) ? prev : resolvedBase
-    );
-    setCandSessionId((prev) => {
-      if (prev && sessions.some((s) => s.session_id === prev)) return prev;
-      const withDataDiff = sessions.find(
-        (s) => (s.bench_count > 0 || s.eval_count > 0) && s.session_id !== resolvedBase
+    setTargetsLoading(true);
+    try {
+      const res = await fetchLiveTargets();
+      const list = res.targets || [];
+      setTargets(list);
+      setTargetsError(null);
+      setFocusedTarget((prev) =>
+        prev && list.some((t) => t.label === prev) ? prev : list[0]?.label || null
       );
-      const withDataAny = sessions.find((s) => s.bench_count > 0 || s.eval_count > 0);
-      return (withDataDiff || withDataAny || sessions[0]).session_id;
-    });
-  }, [sessions]);
+      setLaunchPreset((prev) => {
+        if (prev.baseUrl || prev.onlineTarget !== MANUAL_TARGET_VALUE || !list.length) return prev;
+        const first = list[0];
+        return {
+          onlineTarget: first.label,
+          baseUrl: first.base_url.startsWith("push://") ? "" : first.base_url,
+          sessionName: first.session_name || "",
+          model: first.model || first.labels?.model || first.server_info?.model || "",
+          revision: first.revision || first.labels?.revision || "",
+        };
+      });
+    } catch (err: any) {
+      setTargetsError(err?.message || "无法连接 Studio 服务");
+    } finally {
+      setTargetsLoading(false);
+    }
+  }, []);
 
-  const refreshCompare = React.useCallback(async (bId: string | null, cId: string | null) => {
-    if (!bId || !cId) {
-      setCompareData(null);
+  const sessionsCtrlRef = React.useRef<PagedListController<ServiceSession, SessionQueryFilters> | null>(
+    null
+  );
+  if (!sessionsCtrlRef.current) {
+    sessionsCtrlRef.current = new PagedListController<ServiceSession, SessionQueryFilters>({
+      getId: (s) => s.session_id,
+      onStateChange: (st) => {
+        setSessions(st.items);
+        setSessionsCursor(st.cursor);
+        setSessionsHasMore(st.hasMore);
+        setSessionsLoading(st.loading);
+        setSessionsError(st.error);
+      },
+      onItemsReceived: (list) => {
+        setPinnedSessionsById((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const s of list) {
+            if (next[s.session_id]) {
+              next[s.session_id] = s;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      },
+    });
+  }
+
+  const rememberSession = React.useCallback((s: ServiceSession | null | undefined) => {
+    if (!s || !s.session_id) return;
+    setPinnedSessionsById((prev) => ({ ...prev, [s.session_id]: s }));
+  }, []);
+
+  const loadSessions = React.useCallback(
+    (
+      mode: PagedLoadMode = "replace",
+      cursor?: string | null,
+      filtersOverride?: SessionQueryFilters
+    ) => {
+      const effFilters = filtersOverride ?? sessionFiltersRef.current;
+      return sessionsCtrlRef.current!.load({
+        mode,
+        filters: effFilters,
+        cursor,
+        defaultError: "加载会话失败",
+        fetcher: async (signal, reqCursor) => {
+          const res = await fetchSessions(
+            {
+              ...effFilters,
+              limit: 100,
+              cursor: reqCursor,
+              view: "summary",
+            },
+            signal
+          );
+          return {
+            items: res.sessions || [],
+            nextCursor: res.next_cursor ?? null,
+            hasMore: Boolean(res.has_more),
+          };
+        },
+      });
+    },
+    []
+  );
+
+  const jobsCtrlRef = React.useRef<PagedListController<JobRecord, JobQueryFilters> | null>(null);
+  if (!jobsCtrlRef.current) {
+    jobsCtrlRef.current = new PagedListController<JobRecord, JobQueryFilters>({
+      getId: (j) => j.job_id,
+      onStateChange: (st) => {
+        setJobs(st.items);
+        setJobsCursor(st.cursor);
+        setJobsHasMore(st.hasMore);
+        setJobsLoading(st.loading);
+        setJobsError(st.error);
+      },
+      onItemsReceived: (list) => {
+        setSelectedJobId((prev) => prev || list[0]?.job_id || null);
+      },
+    });
+  }
+
+  const loadJobs = React.useCallback(
+    (
+      mode: PagedLoadMode = "replace",
+      cursor?: string | null,
+      filtersOverride?: JobQueryFilters
+    ) => {
+      const effFilters = filtersOverride ?? jobFiltersRef.current;
+      return jobsCtrlRef.current!.load({
+        mode,
+        filters: effFilters,
+        cursor,
+        defaultError: "加载任务失败",
+        fetcher: async (signal, reqCursor) => {
+          const res = await fetchJobs(
+            {
+              ...effFilters,
+              limit: 50,
+              cursor: reqCursor,
+              include_logs: false,
+            },
+            signal
+          );
+          return {
+            items: res.jobs || [],
+            nextCursor: res.next_cursor ?? null,
+            hasMore: Boolean(res.has_more),
+          };
+        },
+      });
+    },
+    []
+  );
+
+  const handleSessionFiltersChange = React.useCallback(
+    (next: SessionQueryFilters) => {
+      sessionFiltersRef.current = next;
+      setSessionFiltersState(next);
+      setSessionsCursor(null);
+      loadSessions("replace", null, next).catch(() => {});
+    },
+    [loadSessions]
+  );
+
+  const handleJobFiltersChange = React.useCallback(
+    (next: JobQueryFilters) => {
+      jobFiltersRef.current = next;
+      setJobFiltersState(next);
+      setJobsCursor(null);
+      loadJobs("replace", null, next).catch(() => {});
+    },
+    [loadJobs]
+  );
+
+  // R11: Independently fetch selected baseline/candidate session details by ID whenever missing from loaded page!
+  React.useEffect(() => {
+    const ids = [baseSessionId, candSessionId].filter((id): id is string => Boolean(id));
+    const missing = ids.filter(
+      (id) => !sessions.some((s) => s.session_id === id) && !pinnedSessionsById[id]
+    );
+    if (!missing.length) return;
+    let cancelled = false;
+    for (const sid of missing) {
+      fetchSessionDetail(sid, "summary")
+        .then((detail) => {
+          if (!cancelled && detail?.session_id) {
+            setPinnedSessionsById((prev) => ({ ...prev, [detail.session_id]: detail }));
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [baseSessionId, candSessionId, sessions, pinnedSessionsById]);
+
+  const selectedBaseSession = React.useMemo<ServiceSession | null>(() => {
+    if (!baseSessionId) return null;
+    return (
+      sessions.find((s) => s.session_id === baseSessionId) ||
+      pinnedSessionsById[baseSessionId] ||
+      null
+    );
+  }, [baseSessionId, sessions, pinnedSessionsById]);
+
+  const selectedCandSession = React.useMemo<ServiceSession | null>(() => {
+    if (!candSessionId) return null;
+    return (
+      sessions.find((s) => s.session_id === candSessionId) ||
+      pinnedSessionsById[candSessionId] ||
+      null
+    );
+  }, [candSessionId, sessions, pinnedSessionsById]);
+
+  // Fetch full job details & logs ONLY when console drawer is open (S02/S12 data minimization!)
+  const loadInspectedJobDetail = React.useCallback(async (jobId: string | null) => {
+    if (!jobId) {
+      setInspectedJobDetail(null);
+      setInspectedJobError(null);
       return;
     }
-    const ids = bId === cId ? [bId] : [bId, cId];
-    const data = await api<CompareResponse>(`/api/compare?sessions=${ids.map(encodeURIComponent).join(",")}`);
-    setCompareData(data);
+    setInspectedJobError(null);
+    try {
+      const detail = await fetchJobDetail(jobId);
+      setInspectedJobDetail(detail);
+    } catch (err: any) {
+      setInspectedJobDetail(null);
+      setInspectedJobError(err?.message || "无法加载任务详情");
+    }
   }, []);
 
   React.useEffect(() => {
-    refreshCompare(baseSessionId, candSessionId).catch(() => {});
-  }, [baseSessionId, candSessionId, refreshCompare]);
+    if (jobConsoleOpen && selectedJobId) {
+      loadInspectedJobDetail(selectedJobId);
+    }
+  }, [jobConsoleOpen, selectedJobId, loadInspectedJobDetail]);
 
-  // Boot & SSE live stream
+  // Coalesced refresh helper (S08/S12: merges bursts of SSE events)
+  const latestCompareRef = React.useRef({
+    base: baseSessionId,
+    cand: candSessionId,
+    refresh: refreshCompare,
+  });
+  latestCompareRef.current = {
+    base: baseSessionId,
+    cand: candSessionId,
+    refresh: refreshCompare,
+  };
+  const inspectedRef = React.useRef({ open: jobConsoleOpen, id: selectedJobId });
+  inspectedRef.current = { open: jobConsoleOpen, id: selectedJobId };
+
+  const sessionRefreshTimerRef = React.useRef<number | null>(null);
+  const scheduleCoalescedSessionRefresh = React.useCallback(() => {
+    if (sessionRefreshTimerRef.current !== null) return;
+    sessionRefreshTimerRef.current = window.setTimeout(() => {
+      sessionRefreshTimerRef.current = null;
+      loadSessions("refresh_head").catch(() => {});
+      const cur = latestCompareRef.current;
+      if (cur.base || cur.cand) {
+        cur.refresh();
+      }
+    }, 300);
+  }, [loadSessions]);
+
+  // Boot & SSE live stream with reconnect snapshot recovery (S08, S12)
   React.useEffect(() => {
     loadPlatformInfo().catch(() => {});
-    Promise.all([loadLiveTargets(), loadSessions(), loadJobs()]).catch(() => {});
+    loadLiveTargets().catch(() => {});
+    loadSessions("replace").catch(() => {});
+    loadJobs("replace").catch(() => {});
 
+    let hadError = false;
     const es = new EventSource("/api/events");
-    es.onopen = () => setSseOnline(true);
-    es.onerror = () => setSseOnline(false);
 
+    es.onopen = () => {
+      setSseState("connected");
+      if (hadError) {
+        // S08: recover exact latest snapshots automatically after SSE reconnect!
+        hadError = false;
+        loadLiveTargets().catch(() => {});
+        loadJobs("refresh_head").catch(() => {});
+        scheduleCoalescedSessionRefresh();
+        if (inspectedRef.current.open && inspectedRef.current.id) {
+          loadInspectedJobDetail(inspectedRef.current.id);
+        }
+      }
+    };
+
+    es.onerror = () => {
+      hadError = true;
+      setSseState(es.readyState === EventSource.CLOSED ? "disconnected" : "reconnecting");
+    };
+
+    // S12: monitor_tick ONLY updates that single target in memory — NEVER reloads sessions/compare!
     es.addEventListener("monitor_tick", (e: MessageEvent) => {
       try {
         const msg = JSON.parse(e.data);
@@ -243,6 +598,9 @@ export function App() {
           next[idx] = {
             ...cur,
             latest: d.point,
+            last_sample_at: d.point.ts ?? cur.last_sample_at,
+            telemetry_age_s: 0,
+            telemetry_freshness: "fresh",
             series: [...(cur.series || []).slice(-59), d.point],
           };
           return next;
@@ -250,57 +608,69 @@ export function App() {
       } catch (_) {}
     });
 
-    const reloadAllSessions = () => {
-      loadSessions()
-        .then((list) => {
-          if (list.length) {
-            setBaseSessionId((b) => {
-              setCandSessionId((c) => {
-                if (b && c) refreshCompare(b, c).catch(() => {});
-                return c;
-              });
-              return b;
-            });
-          }
-        })
-        .catch(() => {});
-    };
-
     es.addEventListener("target_changed", () => {
       loadLiveTargets().catch(() => {});
-      reloadAllSessions();
+      scheduleCoalescedSessionRefresh();
+    });
+
+    // S08: handle session_updated SSE event!
+    es.addEventListener("session_updated", () => {
+      scheduleCoalescedSessionRefresh();
     });
 
     es.addEventListener("job_updated", (e: MessageEvent) => {
       try {
         const job: JobRecord = JSON.parse(e.data).data;
         if (!job) return;
-        setJobs((prev) => {
+        jobsCtrlRef.current?.updateItems((prev) => {
           const idx = prev.findIndex((j) => j.job_id === job.job_id);
           if (idx >= 0) {
             const copy = [...prev];
-            copy[idx] = job;
+            copy[idx] = { ...copy[idx], ...job };
             return copy;
           }
-          return [job, ...prev];
+          // Only prepend unseen SSE jobs when no active job filter is applied (F09)
+          if (canonicalQueryKey(jobFiltersRef.current) === "{}") {
+            return [job, ...prev];
+          }
+          return prev;
         });
-        if (job.status === "succeeded") reloadAllSessions();
+        if (inspectedRef.current.open && inspectedRef.current.id === job.job_id) {
+          setInspectedJobDetail((prev) => (prev ? { ...prev, ...job } : job));
+        }
+        if (job.status === "succeeded" || job.status === "failed" || job.status === "cancelled") {
+          scheduleCoalescedSessionRefresh();
+          if (inspectedRef.current.open && inspectedRef.current.id === job.job_id) {
+            loadInspectedJobDetail(job.job_id);
+          }
+        }
       } catch (_) {}
     });
 
-    es.addEventListener("bench_run_added", reloadAllSessions);
-    es.addEventListener("correctness_run_added", reloadAllSessions);
+    es.addEventListener("bench_run_added", scheduleCoalescedSessionRefresh);
+    es.addEventListener("correctness_run_added", scheduleCoalescedSessionRefresh);
 
-    return () => es.close();
-  }, [loadPlatformInfo, loadLiveTargets, loadSessions, loadJobs, refreshCompare]);
+    return () => {
+      if (sessionRefreshTimerRef.current !== null) {
+        window.clearTimeout(sessionRefreshTimerRef.current);
+      }
+      es.close();
+    };
+  }, [
+    loadPlatformInfo,
+    loadLiveTargets,
+    loadSessions,
+    loadJobs,
+    loadInspectedJobDetail,
+    scheduleCoalescedSessionRefresh,
+  ]);
 
-  const activeJob = React.useMemo(() => {
-    return jobs.find((j) => j.status === "running" || j.status === "queued") || null;
-  }, [jobs]);
+  const activeJob = React.useMemo(
+    () => jobs.find((j) => j.status === "running" || j.status === "queued") || null,
+    [jobs]
+  );
 
-  const inspectedJob = React.useMemo(() => {
-    return jobs.find((j) => j.job_id === selectedJobId) || jobs[0] || null;
-  }, [jobs, selectedJobId]);
+  const inspectedJob = inspectedJobDetail || jobs.find((j) => j.job_id === selectedJobId) || jobs[0] || null;
 
   React.useEffect(() => {
     if (jobConsoleOpen && logPreRef.current) {
@@ -309,19 +679,30 @@ export function App() {
   }, [jobConsoleOpen, inspectedJob?.logs_text]);
 
   const handleRefreshAll = async () => {
-    await Promise.all([loadLiveTargets(), loadSessions(), loadJobs()]);
-    await refreshCompare(baseSessionId, candSessionId);
+    await Promise.allSettled([
+      loadPlatformInfo(),
+      loadLiveTargets(),
+      loadSessions("refresh_head"),
+      loadJobs("refresh_head"),
+      refreshCompare(),
+    ]);
+    if (jobConsoleOpen && selectedJobId) {
+      await loadInspectedJobDetail(selectedJobId);
+    }
   };
 
   const handleJumpToBench = (label: string) => {
     const found = targets.find((t) => t.label === label);
     if (found) {
       setFocusedTarget(label);
+      // S07: Push-only target clears baseUrl instead of reusing prior target URL!
+      const isPushOnly = found.base_url.startsWith("push://");
       setLaunchPreset({
         onlineTarget: label,
-        baseUrl: found.base_url.startsWith("push://") ? "" : found.base_url,
+        baseUrl: isPushOnly ? "" : found.base_url,
         sessionName: found.session_name || "",
-        model: found.labels?.model || found.server_info?.model || "",
+        model: found.model || found.labels?.model || found.server_info?.model || "",
+        revision: found.revision || found.labels?.revision || "",
       });
     }
     setView("launch");
@@ -331,12 +712,12 @@ export function App() {
     setConfirmState({
       open: true,
       title: `注销监控目标 ${label}？`,
-      description: "注销后将停止采集该实例的实时指标，已归档的历史压测与正确性记录仍会保留。",
-      confirmLabel: "确认注销",
+      description: "注销后仅停止采集实时指标并将当前会话归档为离线，历史压测与正确性记录不会被删除。",
+      confirmLabel: "确认注销监控",
       action: async () => {
-        await api("/api/deregister", { method: "POST", body: JSON.stringify({ target: label }) });
+        await deregisterTarget(label);
         await loadLiveTargets();
-        await loadSessions();
+        await loadSessions("refresh_head");
       },
     });
   };
@@ -344,19 +725,48 @@ export function App() {
   const handleRequestDeleteSession = (s: ServiceSession) => {
     setConfirmState({
       open: true,
-      title: `删除会话「${s.name}」？`,
-      description: "此操作将永久移除该服务会话及其名下所有性能压测与正确性校验记录。",
-      confirmLabel: "永久删除",
+      title: `永久删除历史会话「${s.name}」？`,
+      description: "此操作将永久删除该会话及其所有压测与正确性校验记录，且不可撤销。",
+      confirmLabel: "永久删除历史",
       action: async () => {
-        await api(`/api/sessions/${encodeURIComponent(s.session_id)}`, { method: "DELETE" });
-        await loadSessions();
+        await deleteSessionById(s.session_id);
+        setPinnedSessionsById((prev) => {
+          if (!prev[s.session_id]) return prev;
+          const next = { ...prev };
+          delete next[s.session_id];
+          return next;
+        });
+        await loadSessions("replace");
+        if (s.session_id === baseSessionId || s.session_id === candSessionId) {
+          refreshCompare();
+        }
       },
     });
   };
 
   const handleCancelJob = async (jobId: string) => {
-    await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: "{}" });
-    await loadJobs();
+    const updated = await cancelJobById(jobId);
+    jobsCtrlRef.current?.updateItems((prev) =>
+      prev.map((j) => (j.job_id === jobId ? { ...j, ...updated } : j))
+    );
+    if (selectedJobId === jobId) {
+      setInspectedJobDetail(updated);
+    }
+  };
+
+  const handleReuseJobConfig = async (jobId: string) => {
+    const detail = await fetchJobDetail(jobId);
+    const hydrated = hydrateFormFromJob(detail.job_type, detail.effective_params || detail.params);
+    setLaunchForm(hydrated);
+    setLaunchPreset((prev) => ({
+      ...prev,
+      onlineTarget: MANUAL_TARGET_VALUE,
+      baseUrl: detail.base_url && !detail.base_url.startsWith("push://") ? detail.base_url : prev.baseUrl,
+      model: detail.model || prev.model,
+      revision: detail.revision || prev.revision,
+    }));
+    setReusedFromJob(detail);
+    setView("launch");
   };
 
   const navItems: Array<{
@@ -365,11 +775,14 @@ export function App() {
     icon: React.ComponentType<any>;
     count?: number;
   }> = [
-    { id: "monitor", label: "实时监控", icon: Activity, count: targets.length },
-    { id: "launch", label: "发起压测", icon: Play },
-    { id: "compare", label: "会话对比", icon: GitCompareArrows, count: sessions.length },
-    { id: "correctness", label: "正确性检视", icon: ShieldCheck },
+    { id: "monitor", label: "服务监控", icon: Activity, count: targets.length },
+    { id: "launch", label: "发起测试", icon: Play },
+    { id: "history", label: "任务与历史", icon: History, count: jobs.length },
+    { id: "compare", label: "版本对比", icon: GitCompareArrows, count: sessions.length },
   ];
+
+  const sseLabel =
+    sseState === "connected" ? "实时在线" : sseState === "reconnecting" ? "断线重连中" : "已断开";
 
   const renderRailContent = (inSheet = false) => (
     <div className="flex h-full flex-col justify-between bg-[var(--rail-bg)] text-[var(--rail-text)] select-none">
@@ -381,22 +794,30 @@ export function App() {
             </div>
             <div className="min-w-0">
               {inSheet ? (
-                <div className="text-[13.5px] font-bold tracking-tight truncate">AI Infra Bench Studio</div>
+                <div className="text-[13.5px] font-bold tracking-tight truncate">
+                  AI Infra Bench Studio
+                </div>
               ) : (
-                <h1 className="text-[13.5px] font-bold tracking-tight m-0 truncate">AI Infra Bench Studio</h1>
+                <h1 className="text-[13.5px] font-bold tracking-tight m-0 truncate">
+                  AI Infra Bench Studio
+                </h1>
               )}
               <div className="flex items-center gap-1.5 mt-0.5 text-[11px] text-[var(--rail-muted)] whitespace-nowrap">
-                <span className="truncate max-w-[96px] tabular-mono">v{info.version || "aib"}</span>
+                <span className="truncate max-w-[90px] tabular-mono">v{info.version || "aib"}</span>
                 <span>·</span>
                 <span className="inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap">
                   <span
                     className={cn(
                       "inline-block w-1.5 h-1.5 rounded-full shrink-0",
-                      sseOnline ? "bg-[#34d399] sse-live-dot" : "bg-[#94a3b8]"
+                      sseState === "connected"
+                        ? "bg-[#34d399] sse-live-dot"
+                        : sseState === "reconnecting"
+                        ? "bg-[#fbbf24]"
+                        : "bg-[#f87171]"
                     )}
                     aria-hidden="true"
                   />
-                  <span>{sseOnline ? "实时在线" : "重连中"}</span>
+                  <span>{sseLabel}</span>
                 </span>
               </div>
             </div>
@@ -548,7 +969,7 @@ export function App() {
 
   return (
     <div className="min-h-screen flex flex-col lg:flex-row bg-[var(--bg)] text-[var(--text)]">
-      {/* Desktop Fixed Committed Rail */}
+      {/* Desktop Fixed Rail */}
       <aside className="hidden lg:block lg:w-[228px] lg:shrink-0 lg:sticky lg:top-0 lg:h-screen border-r border-[var(--rail-border)]">
         {renderRailContent(false)}
       </aside>
@@ -569,11 +990,11 @@ export function App() {
             <span
               className={cn(
                 "inline-block w-1.5 h-1.5 rounded-full shrink-0",
-                sseOnline ? "bg-[#34d399] sse-live-dot" : "bg-[#94a3b8]"
+                sseState === "connected" ? "bg-[#34d399] sse-live-dot" : "bg-[#fbbf24]"
               )}
               aria-hidden="true"
             />
-            <span>{sseOnline ? "在线" : "离线"}</span>
+            <span>{sseState === "connected" ? "在线" : "重连"}</span>
           </span>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -609,24 +1030,41 @@ export function App() {
       <Sheet open={mobileNavOpen} onOpenChange={setMobileNavOpen}>
         <SheetContent side="left" className="p-0 w-[250px]">
           <SheetTitle className="sr-only">工作台导航菜单</SheetTitle>
-          <SheetDescription className="sr-only">切换实时监控、发起压测、会话对比与正确性检视视图</SheetDescription>
+          <SheetDescription className="sr-only">
+            切换服务监控、发起测试、任务与历史和版本对比视图
+          </SheetDescription>
           {renderRailContent(true)}
         </SheetContent>
       </Sheet>
 
       {/* Main Work Canvas */}
       <main className="flex-1 min-w-0 p-4 sm:p-6 max-w-[1480px]">
+        {sseState !== "connected" && (
+          <div
+            role="status"
+            className="mb-4 rounded-[10px] border border-[var(--amber)] bg-[var(--amber-soft)] px-4 py-2 text-xs text-[var(--amber)] flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>实时事件流连接中断（{sseLabel}），恢复后将自动同步最新任务与对比快照。</span>
+            <Button variant="secondary" size="sm" onClick={handleRefreshAll}>
+              立即手动同步
+            </Button>
+          </div>
+        )}
+
         {view === "monitor" && (
           <MonitorView
             targets={targets}
+            loading={targetsLoading}
+            error={targetsError}
+            onRetry={() => loadLiveTargets().catch(() => {})}
             focusedTarget={focusedTarget}
             onSelectTarget={setFocusedTarget}
             onJumpToBench={handleJumpToBench}
             onRequestDeregister={handleRequestDeregister}
-            onRegisterManual={async (url, labels) => {
-              await api("/api/register", { method: "POST", body: JSON.stringify({ url, labels }) });
+            onRegisterManual={async (url, labels, revision) => {
+              await registerTarget(url, labels, revision);
               await loadLiveTargets();
-              await loadSessions();
+              await loadSessions("refresh_head");
             }}
             onOpenCliSheet={() => setCliSheetOpen(true)}
             grafanaBaseUrl={grafanaBaseUrl}
@@ -636,51 +1074,174 @@ export function App() {
         {view === "launch" && (
           <LaunchView
             targets={targets}
-            jobs={jobs}
+            sessions={sessions}
+            platformInfo={info}
             preset={launchPreset}
             onPresetChange={setLaunchPreset}
-            onJobSubmitted={async (jobId) => {
-              setSelectedJobId(jobId);
-              await loadJobs();
-              await loadSessions();
-              setJobConsoleOpen(true);
+            form={launchForm}
+            onFormChange={setLaunchForm}
+            reusedFromJob={reusedFromJob}
+            onClearReusedBanner={() => setReusedFromJob(null)}
+            onJobCreated={async (job) => {
+              setSelectedJobId(job.job_id);
+              if (canonicalQueryKey(jobFiltersRef.current) === "{}") {
+                jobsCtrlRef.current?.updateItems((prev) => [
+                  job,
+                  ...prev.filter((j) => j.job_id !== job.job_id),
+                ]);
+              }
+              try {
+                await Promise.all([loadJobs("refresh_head"), loadSessions("refresh_head")]);
+                return {};
+              } catch (err: any) {
+                return { refreshError: err?.message || "刷新列表失败" };
+              }
+            }}
+            onRetryRefreshAfterSubmit={async () => {
+              try {
+                await Promise.all([loadJobs("refresh_head"), loadSessions("refresh_head")]);
+                return {};
+              } catch (err: any) {
+                return { refreshError: err?.message || "刷新列表失败" };
+              }
             }}
             onOpenJobConsole={(jobId) => {
               setSelectedJobId(jobId);
               setJobConsoleOpen(true);
             }}
-            onOpenSessionInCompare={async (sid) => {
-              setCandSessionId(sid);
-              await refreshCompare(baseSessionId, sid);
+            onOpenHistory={() => setView("history")}
+            onOpenSessionInCompare={(sid, jid, tab) => {
+              selectCandWithJob(sid, jid || null);
+              if (tab) setCompareTab(tab);
               setView("compare");
             }}
           />
         )}
 
-        {view === "compare" && (
-          <CompareView
+        {view === "history" && (
+          <HistoryView
+            activeTab={historyTab}
+            onTabChange={setHistoryTab}
+            jobs={jobs}
+            jobFilters={jobFilters}
+            onJobFiltersChange={handleJobFiltersChange}
+            jobsHasMore={jobsHasMore}
+            jobsLoading={jobsLoading}
+            jobsError={jobsError}
+            onLoadMoreJobs={() => loadJobs("append", jobsCursor).catch(() => {})}
+            onRetryJobs={() => loadJobs("replace").catch(() => {})}
             sessions={sessions}
+            sessionFilters={sessionFilters}
+            onSessionFiltersChange={handleSessionFiltersChange}
+            sessionsHasMore={sessionsHasMore}
+            sessionsLoading={sessionsLoading}
+            sessionsError={sessionsError}
+            onLoadMoreSessions={() => loadSessions("append", sessionsCursor).catch(() => {})}
+            onRetrySessions={() => loadSessions("replace").catch(() => {})}
             baseSessionId={baseSessionId}
             candSessionId={candSessionId}
-            compareData={compareData}
-            onSelectBase={setBaseSessionId}
-            onSelectCand={setCandSessionId}
-            onPinBaseline={async () => {
-              if (!baseSessionId) return;
-              await api(`/api/sessions/${encodeURIComponent(baseSessionId)}`, {
-                method: "PATCH",
-                body: JSON.stringify({ is_baseline: true }),
-              });
-              await loadSessions();
-              await refreshCompare(baseSessionId, candSessionId);
+            baselineJobId={baselineJobId}
+            candidateJobId={candidateJobId}
+            selectedBaseSession={selectedBaseSession}
+            selectedCandSession={selectedCandSession}
+            onOpenCompare={() => setView("compare")}
+            onOpenJobConsole={(jobId) => {
+              setSelectedJobId(jobId);
+              setJobConsoleOpen(true);
+            }}
+            onCancelJob={handleCancelJob}
+            onSelectJobAsBase={(job) => {
+              selectBaseWithJob(job.session_id, job.job_id);
+              const isEvalOnly =
+                (job.eval_ids?.length || 0) > 0 && (job.run_ids?.length || 0) === 0;
+              setCompareTab(isEvalOnly ? "correctness" : "perf");
+            }}
+            onSelectJobAsCand={(job) => {
+              selectCandWithJob(job.session_id, job.job_id);
+              const isEvalOnly =
+                (job.eval_ids?.length || 0) > 0 && (job.run_ids?.length || 0) === 0;
+              setCompareTab(isEvalOnly ? "correctness" : "perf");
+              setView("compare");
+            }}
+            onReuseJobConfig={handleReuseJobConfig}
+            onSelectAsBase={(sid, sessObj) => {
+              rememberSession(sessObj);
+              setBaseSessionId(sid);
+              setBaselineJobId(null);
+              setMissingRecordNotice(null);
+              setView("compare");
+            }}
+            onSelectAsCand={(sid, sessObj) => {
+              rememberSession(sessObj);
+              setCandSessionId(sid);
+              setCandidateJobId(null);
+              setMissingRecordNotice(null);
+              setView("compare");
+            }}
+            onPinBaseline={async (sid) => {
+              const updated = await patchSession(sid, { is_baseline: true });
+              rememberSession(updated);
+              await loadSessions("refresh_head");
+            }}
+            onUpdateSessionMeta={async (sid, patch) => {
+              const updated = await patchSession(sid, patch);
+              rememberSession(updated);
+              await loadSessions("refresh_head");
+              if (sid === baseSessionId || sid === candSessionId) {
+                refreshCompare();
+              }
             }}
             onDeleteSession={handleRequestDeleteSession}
             onJumpToLaunch={() => setView("launch")}
           />
         )}
 
-        {view === "correctness" && (
-          <CorrectnessView compareData={compareData} onJumpToLaunch={() => setView("launch")} />
+        {view === "compare" && (
+          <CompareView
+            sessions={sessions}
+            sessionsHasMore={sessionsHasMore}
+            selectedBaseSession={selectedBaseSession}
+            selectedCandSession={selectedCandSession}
+            onRememberSession={rememberSession}
+            platformInfo={info}
+            activeTab={compareTab}
+            onTabChange={setCompareTab}
+            baseSessionId={baseSessionId}
+            candSessionId={candSessionId}
+            baselineJobId={baselineJobId}
+            candidateJobId={candidateJobId}
+            statKey={compareStat}
+            onStatKeyChange={setCompareStat}
+            workloadScope={workloadScope}
+            onWorkloadScopeChange={setWorkloadScope}
+            highlightedLoadKey={highlightedLoadKey}
+            onHighlightedLoadKeyChange={setHighlightedLoadKey}
+            rules={compareRules}
+            onRulesChange={setCompareRules}
+            onClearRules={clearCompareRules}
+            compareData={compareData}
+            compareLoading={compareLoading}
+            compareError={compareError}
+            missingRecordNotice={missingRecordNotice}
+            onRetryCompare={() => refreshCompare()}
+            onSelectBase={selectBase}
+            onSelectCand={selectCand}
+            onSwapSessions={swapSessions}
+            onSelectJobs={selectJobs}
+            onPinBaseline={async () => {
+              if (!baseSessionId) return;
+              const updated = await patchSession(baseSessionId, { is_baseline: true });
+              rememberSession(updated);
+              await loadSessions("refresh_head");
+              await refreshCompare();
+            }}
+            onSyncUrlEval={(eid, chg) => {
+              setUrlEvalId(eid);
+              setUrlEvalChange(chg);
+            }}
+            initialEvalInspect={initialEvalInspect}
+            onJumpToLaunch={() => setView("launch")}
+          />
         )}
       </main>
 
@@ -688,15 +1249,15 @@ export function App() {
       <Sheet open={cliSheetOpen} onOpenChange={setCliSheetOpen}>
         <SheetContent side="right" className="max-w-lg">
           <SheetHeader>
-            <SheetTitle>GPU 服务启动自动注册与监控状态</SheetTitle>
+            <SheetTitle>GPU 服务自动注册命令与平台能力</SheetTitle>
             <SheetDescription>
-              固定本平台 IP 后，任意集群机器启动推理服务时包裹此命令即可自动上线，进程退出自动下线归档
+              在推理节点启动命令前包裹此命令即可自动注册上线，进程退出自动下线归档
             </SheetDescription>
           </SheetHeader>
           <div className="p-5 flex-1 overflow-y-auto flex flex-col gap-4">
             <div>
               <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-semibold text-[var(--text-sec)]">启动包裹命令示例</span>
+                <span className="text-xs font-semibold text-[var(--text-sec)]">启动包裹命令</span>
                 <Button
                   variant="secondary"
                   size="sm"
@@ -729,9 +1290,21 @@ export function App() {
               </pre>
             </div>
 
-            <div className="border-t border-[var(--border)] pt-4 flex flex-col gap-2.5 text-xs">
-              <div className="font-semibold text-[var(--text-sec)]">可观测组件连接状态</div>
-              <div className="flex items-center justify-between py-1.5">
+            <div className="border-t border-[var(--border)] pt-4 flex flex-col gap-2 text-xs">
+              <div className="font-semibold text-[var(--text-sec)]">平台组件与 API 能力</div>
+              <div className="flex items-center justify-between py-1">
+                <span className="text-[var(--text-muted)]">Studio API 版本</span>
+                <Badge tone="brand" className="tabular-mono">
+                  v{info.api_version || "1.0"}
+                </Badge>
+              </div>
+              <div className="flex items-center justify-between py-1">
+                <span className="text-[var(--text-muted)]">Hidden States (numpy)</span>
+                <Badge tone={info.capabilities?.eval_hidden_states === false ? "warning" : "success"}>
+                  {info.capabilities?.eval_hidden_states === false ? "未安装可选依赖" : "可用"}
+                </Badge>
+              </div>
+              <div className="flex items-center justify-between py-1">
                 <span className="text-[var(--text-muted)]">Prometheus 时序采集</span>
                 {promBaseUrl ? (
                   <a
@@ -744,11 +1317,13 @@ export function App() {
                     <ExternalLink className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
                   </a>
                 ) : (
-                  <Badge tone="neutral" className="tabular-mono">Disabled (--no-prometheus)</Badge>
+                  <Badge tone="neutral" className="tabular-mono">
+                    按需关闭 (--no-prometheus)
+                  </Badge>
                 )}
               </div>
-              <div className="flex items-center justify-between py-1.5">
-                <span className="text-[var(--text-muted)]">Grafana 看板服务</span>
+              <div className="flex items-center justify-between py-1">
+                <span className="text-[var(--text-muted)]">Grafana 看板</span>
                 {grafanaBaseUrl ? (
                   <a
                     href={`${grafanaBaseUrl}/d/sglang-dashboard/sglang-overview?orgId=1&refresh=5s`}
@@ -760,7 +1335,9 @@ export function App() {
                     <ExternalLink className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
                   </a>
                 ) : (
-                  <Badge tone="neutral" className="tabular-mono">Disabled</Badge>
+                  <Badge tone="neutral" className="tabular-mono">
+                    未启用
+                  </Badge>
                 )}
               </div>
             </div>
@@ -768,12 +1345,14 @@ export function App() {
         </SheetContent>
       </Sheet>
 
-      {/* Right Slide-Over Sheet: Live Job Console Logs */}
+      {/* Right Slide-Over Sheet: Live Job Console Drawer */}
       <Sheet open={jobConsoleOpen} onOpenChange={setJobConsoleOpen}>
         <SheetContent side="right" className="max-w-xl">
           <SheetHeader>
             <SheetTitle>任务实时控制台</SheetTitle>
-            <SheetDescription>通过 SSE 实时流查看压测与正确性校验任务阶段进度及标准输出日志</SheetDescription>
+            <SheetDescription>
+              按需加载完整阶段进度与脱敏执行日志，支持中断排队或运行中的任务
+            </SheetDescription>
           </SheetHeader>
           <div className="p-5 flex-1 overflow-y-auto flex flex-col gap-4">
             {jobs.length > 0 && (
@@ -792,82 +1371,171 @@ export function App() {
                     </SelectContent>
                   </Select>
                 </div>
-                {inspectedJob && (inspectedJob.status === "queued" || inspectedJob.status === "running") && (
-                  <Button variant="danger" size="sm" onClick={() => handleCancelJob(inspectedJob.job_id)}>
-                    <StopCircle className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                    <span>取消任务</span>
-                  </Button>
-                )}
+                {inspectedJob &&
+                  (inspectedJob.status === "queued" || inspectedJob.status === "running") && (
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      onClick={() => handleCancelJob(inspectedJob.job_id)}
+                    >
+                      <StopCircle className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      <span>取消任务</span>
+                    </Button>
+                  )}
               </div>
             )}
 
-            {inspectedJob ? (
+            {inspectedJobError ? (
+              <div role="alert" className="rounded-[8px] border border-[var(--crimson)] bg-[var(--crimson-soft)] p-3 text-xs text-[var(--crimson)]">
+                {inspectedJobError}
+              </div>
+            ) : inspectedJob ? (
               <>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2">
-                    <Badge
-                      tone={
-                        inspectedJob.status === "succeeded"
-                          ? "success"
-                          : inspectedJob.status === "failed"
-                          ? "danger"
-                          : "brand"
-                      }
-                      className="tabular-mono"
-                    >
-                      {inspectedJob.status}
-                    </Badge>
-                    <span className="font-semibold text-[var(--text-sec)]">
-                      阶段: {inspectedJob.progress?.stage || "-"}
-                    </span>
+                <div className="rounded-[8px] bg-[var(--surface-subtle)] p-3 flex flex-col gap-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold tabular-mono">{inspectedJob.job_id}</span>
+                    <div className="inline-flex items-center gap-1.5">
+                      <Badge
+                        tone={
+                          inspectedJob.status === "succeeded"
+                            ? inspectedJob.result_passed === false
+                              ? "danger"
+                              : inspectedJob.result_status === "partial"
+                              ? "warning"
+                              : "success"
+                            : inspectedJob.status === "failed"
+                            ? "danger"
+                            : inspectedJob.status === "running"
+                            ? "brand"
+                            : "neutral"
+                        }
+                      >
+                        {inspectedJob.status === "succeeded" && inspectedJob.result_passed === false
+                          ? "执行完成，校验未通过"
+                          : inspectedJob.status}
+                      </Badge>
+                      <span className="tabular-mono font-semibold">
+                        {inspectedJob.status === "succeeded" ? 100 : inspectedJob.progress?.pct ?? 0}%
+                      </span>
+                    </div>
                   </div>
-                  {inspectedJob.progress?.live_tps != null && (
-                    <span className="tabular-mono font-bold text-[var(--brand)]">
-                      {inspectedJob.progress.live_tps} tok/s
-                    </span>
+                  <div className="text-[var(--text-sec)] tabular-mono">
+                    阶段：{inspectedJob.progress?.stage || "—"}
+                    {inspectedJob.progress?.live_tps != null
+                      ? ` · 实时 ${inspectedJob.progress.live_tps} tok/s`
+                      : ""}
+                  </div>
+                  {inspectedJob.error_message && (
+                    <div className="text-[var(--crimson)] font-medium">
+                      错误：{inspectedJob.error_message}
+                    </div>
                   )}
-                </div>
 
-                <div
-                  role="progressbar"
-                  aria-label="当前任务进度"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={inspectedJob.status === "succeeded" ? 100 : inspectedJob.progress?.pct ?? 0}
-                  className="w-full h-2 rounded-full bg-[var(--surface-subtle)] overflow-hidden"
-                >
-                  <div
-                    className="h-full bg-[var(--brand)] transition-all duration-200"
-                    style={{
-                      width: `${inspectedJob.status === "succeeded" ? 100 : inspectedJob.progress?.pct ?? 0}%`,
-                    }}
-                  />
+                  {/* Suite Step Progress */}
+                  {Array.isArray(inspectedJob.progress?.steps) &&
+                    inspectedJob.progress!.steps!.length > 0 && (
+                      <div className="border-t border-[var(--border)] pt-2 flex flex-col gap-1">
+                        <div className="font-semibold text-[var(--text-sec)]">
+                          套件步骤 ({inspectedJob.progress?.completed_steps ?? 0}/
+                          {inspectedJob.progress?.total_steps ?? inspectedJob.progress!.steps!.length})
+                        </div>
+                        {inspectedJob.progress!.steps!.map((st) => (
+                          <div
+                            key={st.index}
+                            className="flex items-center justify-between gap-2 tabular-mono text-[11px]"
+                          >
+                            <span>
+                              #{st.index} {st.type}
+                            </span>
+                            <Badge
+                              tone={
+                                st.status === "succeeded"
+                                  ? st.result_passed === false
+                                    ? "danger"
+                                    : "success"
+                                  : st.status === "failed"
+                                  ? "danger"
+                                  : st.status === "running"
+                                  ? "brand"
+                                  : "neutral"
+                              }
+                            >
+                              {st.status}
+                            </Badge>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                  {((inspectedJob.run_ids?.length || 0) > 0 ||
+                    (inspectedJob.eval_ids?.length || 0) > 0) && (
+                    <div className="border-t border-[var(--border)] pt-2 flex flex-wrap items-center justify-between gap-2">
+                      <span className="tabular-mono text-[11px] text-[var(--text-muted)]">
+                        产出：{inspectedJob.run_ids?.length || 0} 条性能记录 ·{" "}
+                        {inspectedJob.eval_ids?.length || 0} 条正确性记录
+                      </span>
+                      <div className="inline-flex flex-wrap items-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          aria-label={`将任务 ${inspectedJob.job_id} 设为基线 A`}
+                          onClick={() => {
+                            selectBaseWithJob(inspectedJob.session_id, inspectedJob.job_id);
+                            const isEvalOnly =
+                              (inspectedJob.eval_ids?.length || 0) > 0 &&
+                              (inspectedJob.run_ids?.length || 0) === 0;
+                            setCompareTab(isEvalOnly ? "correctness" : "perf");
+                            setJobConsoleOpen(false);
+                            setView("compare");
+                          }}
+                        >
+                          <span>设为基线 A</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="primary"
+                          size="sm"
+                          aria-label={`将任务 ${inspectedJob.job_id} 设为候选 B 并对比`}
+                          onClick={() => {
+                            selectCandWithJob(inspectedJob.session_id, inspectedJob.job_id);
+                            const isEvalOnly =
+                              (inspectedJob.eval_ids?.length || 0) > 0 &&
+                              (inspectedJob.run_ids?.length || 0) === 0;
+                            setCompareTab(isEvalOnly ? "correctness" : "perf");
+                            setJobConsoleOpen(false);
+                            setView("compare");
+                          }}
+                        >
+                          <GitCompareArrows className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          <span>设为候选 B</span>
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <pre
                   ref={logPreRef}
                   tabIndex={0}
                   role="region"
-                  aria-label="任务实时输出日志"
-                  className="m-0 flex-1 min-h-[340px] rounded-[10px] border border-[#1e293b] bg-[#090d16] p-3.5 text-xs text-[#e2e8f0] overflow-auto whitespace-pre-wrap tabular-mono"
+                  aria-label="任务执行日志输出"
+                  className="m-0 flex-1 min-h-[260px] max-h-[55vh] rounded-[10px] border border-[#1e293b] bg-[#0b1120] p-3.5 text-xs text-[#e2e8f0] overflow-auto whitespace-pre-wrap break-all tabular-mono"
                 >
-                  <code>
-                    {inspectedJob.logs_text ||
-                      (inspectedJob.error_message ? `ERROR: ${inspectedJob.error_message}` : "等待执行输出...")}
-                  </code>
+                  {inspectedJob.logs_text || "等待任务输出日志..."}
                 </pre>
               </>
             ) : (
-              <div className="py-12 text-center text-xs text-[var(--text-muted)]">暂无任务日志</div>
+              <div className="py-12 text-center text-xs text-[var(--text-muted)]">暂无可检视的任务</div>
             )}
           </div>
         </SheetContent>
       </Sheet>
 
-      {/* Destructive Action Confirmation Dialog */}
+      {/* Centered Destructive Confirm Dialog */}
       <ConfirmDialog
         open={confirmState.open}
-        onOpenChange={(open) => setConfirmState((s) => ({ ...s, open }))}
+        onOpenChange={(open) => setConfirmState((prev) => ({ ...prev, open }))}
         title={confirmState.title}
         description={confirmState.description}
         confirmLabel={confirmState.confirmLabel}

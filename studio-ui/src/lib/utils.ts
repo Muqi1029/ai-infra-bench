@@ -5,6 +5,28 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+export class ApiError extends Error {
+  status: number;
+  code: string;
+  field?: string;
+  payload?: Record<string, any>;
+
+  constructor(
+    message: string,
+    status: number,
+    code = "request_failed",
+    field?: string,
+    payload?: Record<string, any>
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.field = field;
+    this.payload = payload;
+  }
+}
+
 export async function api<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
   const res = await fetch(path, {
     ...opts,
@@ -15,20 +37,71 @@ export async function api<T = any>(path: string, opts: RequestInit = {}): Promis
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    throw new ApiError(
+      data.error || `HTTP ${res.status}`,
+      res.status,
+      data.code || `http_${res.status}`,
+      data.field,
+      data
+    );
   }
   return data as T;
 }
 
-export function parseNumList(raw: string, isFloat = false): number[] {
-  return String(raw || "")
-    .trim()
-    .split(/[\s,]+/)
-    .filter(Boolean)
-    .map((v) => (isFloat ? parseFloat(v) : parseInt(v, 10)))
-    .filter((v) => Number.isFinite(v) && v > 0);
+export function fmtNum(val: unknown, digits = 2): string {
+  if (typeof val === "number" && Number.isFinite(val)) {
+    return val.toLocaleString("en-US", {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    });
+  }
+  return "—";
 }
 
-export function fmtNum(val: unknown, digits = 2): string {
-  return typeof val === "number" && Number.isFinite(val) ? val.toFixed(digits) : "—";
+export function fmtPct(ratio: unknown, digits = 2): string {
+  if (typeof ratio === "number" && Number.isFinite(ratio)) {
+    return `${(ratio * 100).toFixed(digits)}%`;
+  }
+  return "—";
+}
+
+export function shortId(id: string | null | undefined, maxLen = 14): string {
+  if (!id) return "—";
+  if (id.length <= maxLen) return id;
+  return `${id.slice(0, 6)}…${id.slice(-6)}`;
+}
+
+export function fmtTimestamp(unixSec: number | null | undefined): string {
+  if (typeof unixSec !== "number" || !Number.isFinite(unixSec) || unixSec <= 0) {
+    return "—";
+  }
+  try {
+    const d = new Date(unixSec * 1000);
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `${mm}-${dd} ${hh}:${mi}:${ss}`;
+  } catch {
+    return "—";
+  }
+}
+
+export function fmtAgeSeconds(ageSec: number | null | undefined): string {
+  if (typeof ageSec !== "number" || !Number.isFinite(ageSec)) return "无采样";
+  if (ageSec < 2) return "刚刚";
+  if (ageSec < 60) return `${Math.round(ageSec)}s 前`;
+  if (ageSec < 3600) return `${Math.floor(ageSec / 60)}m 前`;
+  return `${Math.floor(ageSec / 3600)}h 前`;
+}
+
+export function formatDirectionLabel(
+  direction: string | undefined,
+  higherIsBetter = true
+): string {
+  if (direction === "improved") return "改善";
+  if (direction === "regressed") return higherIsBetter ? "下降" : "变慢";
+  if (direction === "unchanged") return "不变";
+  return "未判定";
 }
