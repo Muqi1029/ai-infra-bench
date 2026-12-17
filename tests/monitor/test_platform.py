@@ -7115,3 +7115,245 @@ def test_bench_job_logs_contain_full_tables_and_live_tps(tmp_path):
     finally:
         server.stop()
         backend.stop()
+
+
+def test_history_view_target_dedup_and_responsive_layout():
+    """Verify HistoryView target deduplication and responsive non-scrolling layout."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node_bin = shutil.which("node")
+    studio_ui_dir = Path(__file__).resolve().parents[2] / "studio-ui"
+    if not node_bin or not (studio_ui_dir / "node_modules" / "esbuild").exists():
+        pytest.skip("node/esbuild not available for studio-ui HistoryView verification")
+
+    node_test = r"""
+const esbuild = require("esbuild");
+const React = require("react");
+const ReactDOMServer = require("react-dom/server");
+const assert = require("node:assert/strict");
+
+function loadTsx(entryPoint) {
+  const out = esbuild.buildSync({
+    entryPoints: [entryPoint],
+    bundle: true,
+    write: false,
+    format: "cjs",
+    platform: "node",
+    packages: "external",
+    jsx: "automatic",
+  });
+  const mod = { exports: {} };
+  new Function("exports", "module", "require", out.outputFiles[0].text)(
+    mod.exports,
+    mod,
+    require
+  );
+  return mod.exports;
+}
+
+const {
+  formatTargetIdentity,
+  formatSessionShortLabel,
+} = loadTsx("src/lib/historyDisplay.ts");
+const { HistoryView } = loadTsx("src/views/HistoryView.tsx");
+
+// 1. Verify deduplication across real user session/model/revision shapes.
+const c1 = formatTargetIdentity({
+  session_name: "Qwen4-35B-A3B-NVFP4 · tp2 · server-0",
+  model: "Qwen4-35B-A3B-NVFP4",
+  revision: "tp2",
+});
+assert.equal(c1.primary, "Qwen4-35B-A3B-NVFP4");
+assert.equal(c1.revisionBadge, "tp2");
+assert.deepEqual(c1.metaParts, ["server-0"]);
+
+const c2 = formatTargetIdentity({
+  session_name: "Qwen4-35B-A3B-NVFP4 · server-1",
+  model: "Qwen4-35B-A3B-NVFP4",
+  revision: "Qwen4-35B-A3B-NVFP4",
+});
+assert.equal(c2.primary, "Qwen4-35B-A3B-NVFP4");
+assert.equal(c2.revisionBadge, null);
+assert.deepEqual(c2.metaParts, ["server-1"]);
+
+const c3 = formatTargetIdentity({
+  session_name: "Qwen4-35B-A3B-NVFP4 · tp2",
+  model: "Qwen4-35B-A3B-NVFP4",
+  revision: "tp2",
+});
+assert.equal(c3.primary, "Qwen4-35B-A3B-NVFP4");
+assert.equal(c3.revisionBadge, "tp2");
+assert.deepEqual(c3.metaParts, []);
+
+const c4 = formatTargetIdentity({
+  session_name: "Qwen4-35B-A3B-NVFP4",
+  model: "Qwen4-35B-A3B-NVFP4",
+  revision: null,
+});
+assert.equal(c4.primary, "Qwen4-35B-A3B-NVFP4");
+assert.equal(c4.revisionBadge, null);
+assert.deepEqual(c4.metaParts, []);
+
+const c5 = formatTargetIdentity({
+  session_name: "H200 生产基线",
+  model: "Qwen4-35B-A3B-NVFP4",
+  revision: "tp2",
+});
+assert.equal(c5.primary, "H200 生产基线");
+assert.equal(c5.revisionBadge, "tp2");
+assert.deepEqual(c5.metaParts, ["Qwen4-35B-A3B-NVFP4"]);
+
+assert.equal(
+  formatSessionShortLabel({
+    name: "Qwen4-35B-A3B-NVFP4 · tp2 · server-0",
+    model: "Qwen4-35B-A3B-NVFP4",
+    revision: "tp2",
+  }),
+  "Qwen4-35B-A3B-NVFP4 · tp2"
+);
+assert.equal(
+  formatSessionShortLabel({
+    name: "Qwen4-35B-A3B-NVFP4",
+    model: "Qwen4-35B-A3B-NVFP4",
+    revision: null,
+  }),
+  "Qwen4-35B-A3B-NVFP4"
+);
+
+// 2. Render HistoryView in SSR for both jobs & sessions tabs.
+const sampleSessions = [
+  {
+    session_id: "sess_base_01",
+    target_label: "server-0",
+    name: "Qwen4-35B-A3B-NVFP4 · tp2 · server-0",
+    base_url: "http://10.0.0.1:30000",
+    status: "online",
+    mode: "pull",
+    model: "Qwen4-35B-A3B-NVFP4",
+    revision: "tp2",
+    is_baseline: true,
+    started_at: 1700000000,
+    bench_count: 3,
+    eval_count: 0,
+    peak_output_tps: 1873.4,
+  },
+  {
+    session_id: "sess_cand_02",
+    target_label: "server-1",
+    name: "Qwen4-35B-A3B-NVFP4 · server-1",
+    base_url: "http://10.0.0.2:30001",
+    status: "offline",
+    mode: "pull",
+    model: "Qwen4-35B-A3B-NVFP4",
+    revision: null,
+    is_baseline: false,
+    started_at: 1700000500,
+    bench_count: 2,
+    eval_count: 1,
+    peak_output_tps: 1600.9,
+  },
+];
+
+const sampleJobs = [
+  {
+    job_id: "job_20261217_4b157e",
+    session_id: "sess_base_01",
+    session_name: "Qwen4-35B-A3B-NVFP4 · tp2 · server-0",
+    model: "Qwen4-35B-A3B-NVFP4",
+    revision: "tp2",
+    job_type: "bench",
+    status: "succeeded",
+    progress: { pct: 100, live_tps: 567.8 },
+    run_ids: ["r1", "r2", "r3"],
+    eval_ids: [],
+    created_at: 1700000100,
+  },
+  {
+    job_id: "job_20261217_1c3ae9",
+    session_id: "sess_cand_02",
+    session_name: "Qwen4-35B-A3B-NVFP4 · server-1",
+    model: "Qwen4-35B-A3B-NVFP4",
+    revision: "Qwen4-35B-A3B-NVFP4",
+    job_type: "bench",
+    status: "succeeded",
+    progress: { pct: 100, live_tps: 1600.9 },
+    run_ids: ["r4", "r5"],
+    eval_ids: [],
+    created_at: 1700000600,
+  },
+];
+
+const noop = () => {};
+const asyncNoop = async () => {};
+const baseProps = {
+  onTabChange: noop,
+  jobs: sampleJobs,
+  jobFilters: {},
+  onJobFiltersChange: noop,
+  jobsHasMore: false,
+  jobsLoading: false,
+  jobsError: null,
+  onLoadMoreJobs: noop,
+  onRetryJobs: noop,
+  sessions: sampleSessions,
+  sessionFilters: {},
+  onSessionFiltersChange: noop,
+  sessionsHasMore: false,
+  sessionsLoading: false,
+  sessionsError: null,
+  onLoadMoreSessions: noop,
+  onRetrySessions: noop,
+  baseSessionId: "sess_base_01",
+  candSessionId: "sess_cand_02",
+  baselineJobId: "job_20261217_4b157e",
+  candidateJobId: null,
+  selectedBaseSession: sampleSessions[0],
+  selectedCandSession: sampleSessions[1],
+  onOpenCompare: noop,
+  onOpenJobConsole: noop,
+  onCancelJob: asyncNoop,
+  onSelectJobAsBase: noop,
+  onSelectJobAsCand: noop,
+  onReuseJobConfig: asyncNoop,
+  onUpdateJobMeta: asyncNoop,
+  onDeleteJob: noop,
+  onSelectAsBase: noop,
+  onSelectAsCand: noop,
+  onPinBaseline: asyncNoop,
+  onUpdateSessionMeta: asyncNoop,
+  onDeleteSession: noop,
+  onJumpToComparePair: noop,
+  onJumpToLaunch: noop,
+};
+
+const jobsHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(HistoryView, { ...baseProps, activeTab: "jobs" })
+);
+assert(!jobsHtml.includes("版本未知"), "Unexpected 版本未知 in jobs HTML");
+assert(jobsHtml.includes("history-table-jobs"), "Missing history-table-jobs class");
+assert(jobsHtml.includes('popover="auto"'), "Missing native popover=auto attribute");
+assert(jobsHtml.includes("日志") && jobsHtml.includes("编辑") && jobsHtml.includes("删除"));
+assert(!jobsHtml.includes('role="menu"'), "Popover must not use role=menu");
+assert(!jobsHtml.includes('role="menuitem"'), "Popover must not use role=menuitem");
+assert(!jobsHtml.includes("aria-haspopup"), "Popover trigger must not set aria-haspopup");
+
+const sessionsHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(HistoryView, { ...baseProps, activeTab: "sessions" })
+);
+assert(!sessionsHtml.includes("版本未知"), "Unexpected 版本未知 in sessions HTML");
+assert(sessionsHtml.includes("history-table-sessions"), "Missing history-table-sessions class");
+assert(sessionsHtml.includes("基线 A") && sessionsHtml.includes("候选 B"));
+assert(sessionsHtml.includes("编辑") && sessionsHtml.includes("删除"));
+
+console.log("HISTORY_VIEW_UI_OK");
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", node_test],
+        cwd=str(studio_ui_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "HISTORY_VIEW_UI_OK" in proc.stdout

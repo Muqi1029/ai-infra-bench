@@ -85,22 +85,24 @@ def _display_host(listen_address: str) -> str:
 
 @contextmanager
 def _sigterm_interrupt() -> Iterator[None]:
-    if threading.current_thread() is not threading.main_thread() or not hasattr(
-        signal, "SIGTERM"
-    ):
+    if threading.current_thread() is not threading.main_thread():
         yield
         return
-
-    previous = signal.getsignal(signal.SIGTERM)
 
     def _raise_interrupt(_signum: int, _frame: object) -> None:
         raise KeyboardInterrupt
 
-    signal.signal(signal.SIGTERM, _raise_interrupt)
+    previous_handlers: list[tuple[int, object]] = []
     try:
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            previous_handlers.append((sig, signal.signal(sig, _raise_interrupt)))
         yield
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for sig, previous in reversed(previous_handlers):
+            signal.signal(sig, previous)
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -546,9 +548,11 @@ def run(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("\nStopping monitoring services...")
     finally:
-        if registry_server is not None:
-            registry_server.stop()
-        stack.stop()
+        try:
+            if registry_server is not None:
+                registry_server.stop()
+        finally:
+            stack.stop()
     return 0
 
 

@@ -36,6 +36,8 @@ def ensure_port_available(host: str, port: int, service: str) -> None:
     for family, socktype, protocol, _, address in addresses:
         with socket.socket(family, socktype, protocol) as sock:
             try:
+                if os.name != "nt":
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind(address)
                 return
             except OSError as error:
@@ -80,6 +82,18 @@ class ManagedProcess:
     log_file: IO[bytes]
     log_path: Path
 
+    def _kill_forcefully(self, wait_timeout: float = 5) -> None:
+        if self.process.poll() is not None:
+            return
+        try:
+            if os.name == "posix":
+                os.killpg(os.getpgid(self.process.pid), signal.SIGKILL)
+            else:
+                self.process.kill()
+            self.process.wait(timeout=wait_timeout)
+        except (ProcessLookupError, subprocess.TimeoutExpired) as error:
+            logger.warning("Could not fully stop %s: %s", self.name, error)
+
     def stop(self, timeout: float = 5) -> None:
         if self.process.poll() is not None:
             self.log_file.close()
@@ -92,15 +106,10 @@ class ManagedProcess:
                 self.process.terminate()
             self.process.wait(timeout=timeout)
         except (ProcessLookupError, subprocess.TimeoutExpired):
-            if self.process.poll() is None:
-                try:
-                    if os.name == "posix":
-                        os.killpg(os.getpgid(self.process.pid), signal.SIGKILL)
-                    else:
-                        self.process.kill()
-                    self.process.wait(timeout=5)
-                except (ProcessLookupError, subprocess.TimeoutExpired) as error:
-                    logger.warning("Could not fully stop %s: %s", self.name, error)
+            self._kill_forcefully(wait_timeout=5)
+        except KeyboardInterrupt:
+            self._kill_forcefully(wait_timeout=2)
+            raise
         finally:
             self.log_file.close()
 

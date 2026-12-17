@@ -1480,6 +1480,13 @@ export function App() {
                         </span>
                       )}
                       <span className="font-bold tabular-mono">{inspectedJob.job_id}</span>
+                      {(inspectedJob.model || inspectedJob.revision || inspectedJob.session_name) && (
+                        <span className="text-[11px] text-[var(--text-sec)] tabular-mono break-all">
+                          {[inspectedJob.session_name, inspectedJob.model, inspectedJob.revision]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                      )}
                       {inspectedJob.notes && (
                         <span className="text-[11px] text-[var(--text-muted)] break-all">
                           {inspectedJob.notes}

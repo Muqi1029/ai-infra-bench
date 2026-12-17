@@ -1161,11 +1161,114 @@ def test_registry_server_stop_releases_port_promptly_with_active_sse(tmp_path):
         server.stop()
         elapsed = time.monotonic() - t0
         assert elapsed < 1.5
-        # Port must be re-bindable immediately after stop() (even with an open client).
+        # Port must pass preflight and be re-bindable immediately after stop()
+        # (both with an open SSE client and after closing it into TIME_WAIT).
+        ensure_port_available("127.0.0.1", port, "Registry")
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(("127.0.0.1", port))
+        sse_resp.close()
+        sse_resp = None
+        ensure_port_available("127.0.0.1", port, "Registry")
     finally:
         if sse_resp is not None:
             sse_resp.close()
         server.stop()
+
+
+def test_ensure_port_available_allows_time_wait_after_http_stop(tmp_path):
+    layout = create_runtime_layout(tmp_path / "runtime")
+    registry = TargetRegistry(
+        targets=[],
+        config_path=layout.prometheus_config,
+        scrape_interval="5s",
+        metrics_path="/metrics",
+        prometheus_url="http://127.0.0.1:19090",
+        sd_file_path=layout.targets_sd_path,
+    )
+    server = RegistryServer(registry, "127.0.0.1", 0)
+    server.start()
+    restarted = None
+    try:
+        port = server.port
+        url = f"http://127.0.0.1:{port}/api/targets"
+        with _opener_for_url(url).open(url, timeout=5) as resp:
+            assert resp.status == 200
+            resp.read()
+        server.stop()
+
+        # Server-side HTTP/1.0 close places the socket in TIME_WAIT; preflight
+        # and restart must succeed immediately without waiting 60s.
+        ensure_port_available("127.0.0.1", port, "Registry")
+        restarted = RegistryServer(registry, "127.0.0.1", port)
+        restarted.start()
+        assert restarted.port == port
+    finally:
+        server.stop()
+        if restarted is not None:
+            restarted.stop()
+
+
+def test_sigterm_interrupt_registers_and_restores_term_and_hup():
+    import os
+    import signal
+
+    from ai_infra_bench.monitor.cli import _sigterm_interrupt
+
+    watched = [
+        sig
+        for name in ("SIGTERM", "SIGHUP")
+        if (sig := getattr(signal, name, None)) is not None
+    ]
+    assert watched
+    originals = {sig: signal.getsignal(sig) for sig in watched}
+
+    for sig in watched:
+        with pytest.raises(KeyboardInterrupt):
+            with _sigterm_interrupt():
+                assert signal.getsignal(sig) is not originals[sig]
+                os.kill(os.getpid(), sig)
+        for check_sig, orig in originals.items():
+            assert signal.getsignal(check_sig) is orig
+
+
+def test_cli_run_stops_stack_when_registry_stop_interrupted(tmp_path, monkeypatch):
+    from ai_infra_bench.monitor import cli
+    from ai_infra_bench.monitor.process import MonitoringStack
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+
+    orig_registry_stop = RegistryServer.stop
+    orig_stack_stop = MonitoringStack.stop
+    stack_stop_calls = []
+
+    def interrupted_registry_stop(self):
+        orig_registry_stop(self)
+        raise KeyboardInterrupt
+
+    def tracked_stack_stop(self):
+        stack_stop_calls.append(self)
+        orig_stack_stop(self)
+
+    monkeypatch.setattr(RegistryServer, "stop", interrupted_registry_stop)
+    monkeypatch.setattr(MonitoringStack, "stop", tracked_stack_stop)
+    monkeypatch.setattr(
+        MonitoringStack, "wait", lambda self: (_ for _ in ()).throw(KeyboardInterrupt())
+    )
+
+    args = cli.parse_args(
+        [
+            "--no-prometheus",
+            "--headless",
+            "--runtime-dir",
+            str(tmp_path / "runtime"),
+            "--registry-port",
+            str(free_port),
+        ]
+    )
+    with pytest.raises(KeyboardInterrupt):
+        cli.run(args)
+
+    assert len(stack_stop_calls) == 1
