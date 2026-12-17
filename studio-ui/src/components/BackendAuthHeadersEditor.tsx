@@ -4,7 +4,7 @@ import { isSensitiveHeaderName, type CustomHeaderRow } from "../lib/launchForm";
 import { cn } from "../lib/utils";
 import { Button } from "./ui/button";
 import { Input, Label } from "./ui/input";
-import { Badge } from "./ui/sheet";
+import { Badge } from "./ui/badge";
 
 interface BackendAuthHeadersEditorProps {
   apiKey: string;

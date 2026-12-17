@@ -8,36 +8,27 @@ export const Sheet = DialogPrimitive.Root;
 export const SheetTrigger = DialogPrimitive.Trigger;
 export const SheetClose = DialogPrimitive.Close;
 
-interface SheetContentProps extends React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> {
-  side?: "right" | "left";
+interface SheetContentProps
+  extends React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> {
+  side?: "right";
 }
 
 export const SheetContent = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Content>,
   SheetContentProps
->(({ side = "right", className, children, ...props }, ref) => (
+>(({ side: _side = "right", className, children, ...props }, ref) => (
   <DialogPrimitive.Portal>
     <DialogPrimitive.Overlay className="sheet-overlay fixed inset-0 z-40 bg-black/50 backdrop-blur-[1.5px] overscroll-contain" />
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        "fixed inset-y-0 z-50 flex flex-col bg-[var(--surface)] text-[var(--text)] shadow-[var(--overlay-shadow)] overscroll-contain focus:outline-none",
-        side === "right"
-          ? "sheet-right right-0 w-full max-w-xl border-l border-[var(--border)]"
-          : "sheet-left left-0 w-72 border-r border-[var(--rail-border)] bg-[var(--rail-bg)] text-[var(--rail-text)]",
+        "sheet-right fixed inset-y-0 right-0 z-50 flex w-full max-w-xl flex-col border-l border-[var(--border)] bg-[var(--surface)] text-[var(--text)] shadow-[var(--overlay-shadow)] overscroll-contain focus:outline-none",
         className
       )}
       {...props}
     >
       {children}
-      <DialogPrimitive.Close
-        className={cn(
-          "absolute right-4 top-4 inline-flex h-8 w-8 items-center justify-center rounded-[7px] border border-transparent cursor-pointer transition-colors",
-          side === "right"
-            ? "text-[var(--text-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text)]"
-            : "text-[var(--rail-muted)] hover:bg-[var(--rail-surface)] hover:text-[var(--rail-text)]"
-        )}
-      >
+      <DialogPrimitive.Close className="absolute right-4 top-4 inline-flex h-8 w-8 items-center justify-center rounded-[7px] border border-transparent text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text)] cursor-pointer">
         <X className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
         <span className="sr-only">关闭抽屉</span>
       </DialogPrimitive.Close>
@@ -121,31 +112,5 @@ export function ConfirmDialog({
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>
-  );
-}
-
-export interface BadgeProps extends React.HTMLAttributes<HTMLSpanElement> {
-  tone?: "neutral" | "brand" | "success" | "warning" | "danger";
-}
-
-export function Badge({ tone = "neutral", className, children, ...props }: BadgeProps) {
-  const tones: Record<NonNullable<BadgeProps["tone"]>, string> = {
-    neutral: "bg-[var(--surface-subtle)] text-[var(--text-sec)]",
-    brand: "bg-[var(--brand-soft)] text-[var(--brand)]",
-    success: "bg-[var(--emerald-soft)] text-[var(--emerald)]",
-    warning: "bg-[var(--amber-soft)] text-[var(--amber)]",
-    danger: "bg-[var(--crimson-soft)] text-[var(--crimson)]",
-  };
-  return (
-    <span
-      className={cn(
-        "inline-flex items-center gap-1 rounded-[6px] px-2 py-0.5 text-[11.5px] font-semibold whitespace-nowrap",
-        tones[tone],
-        className
-      )}
-      {...props}
-    >
-      {children}
-    </span>
   );
 }

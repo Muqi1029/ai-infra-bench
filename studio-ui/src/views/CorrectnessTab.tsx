@@ -37,10 +37,11 @@ import {
 } from "../lib/api";
 import { cn, fmtPct, shortId } from "../lib/utils";
 import { Button } from "../components/ui/button";
+import { Card } from "../components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
+import { Badge } from "../components/ui/badge";
 import {
-  Badge,
   Sheet,
   SheetContent,
   SheetDescription,
@@ -586,14 +587,12 @@ export function CorrectnessTab({
                 </div>
               </div>
               <div className="flex items-center gap-2">
-                <a
-                  href={buildBadcaseSuiteExportUrl(suite.suite_id)}
-                  download={`${suite.suite_id}.yaml`}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-[var(--control-border)] bg-[var(--surface)] text-[var(--text-sec)] hover:text-[var(--text)] text-[11.5px] font-medium no-underline"
-                >
-                  <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                  <span>导出 YAML</span>
-                </a>
+                <Button asChild variant="secondary" size="sm">
+                  <a href={buildBadcaseSuiteExportUrl(suite.suite_id)} download={`${suite.suite_id}.yaml`}>
+                    <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    <span>导出 YAML</span>
+                  </a>
+                </Button>
                 <Button variant="secondary" size="sm" onClick={() => handleRunBadcaseSuite(suite)}>
                   <Play className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                   <span>在当前会话复跑</span>
@@ -642,7 +641,7 @@ export function CorrectnessTab({
 
   return (
     <div className="flex flex-col gap-5">
-      <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+      <Card className="overflow-hidden">
         <div className="px-5 py-3.5 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 id="corr-table-heading" className="text-sm font-bold m-0 text-[var(--text)]">
@@ -1007,7 +1006,7 @@ export function CorrectnessTab({
             </tbody>
           </table>
         </div>
-      </div>
+      </Card>
 
       {renderRegressionSuitesSection()}
 
@@ -1019,7 +1018,7 @@ export function CorrectnessTab({
           if (!open) onSyncUrlEval(null, null);
         }}
       >
-        <SheetContent side="right" className="max-w-3xl">
+        <SheetContent className="max-w-3xl">
           <SheetHeader>
             <SheetTitle>
               {evalDoc ? `${evalDoc.suite_name || evalDoc.eval_type} 校验明细` : "正确性明细检视"}
@@ -1496,7 +1495,7 @@ export function CorrectnessTab({
 
       {/* Slide-Over Sheet: Edit & Redact Badcase Draft before Saving */}
       <Sheet open={draftOpen} onOpenChange={setDraftOpen}>
-        <SheetContent side="right" className="max-w-2xl">
+        <SheetContent className="max-w-2xl">
           <SheetHeader>
             <SheetTitle>加入回归集（脱敏预览与规则确认）</SheetTitle>
             <SheetDescription>

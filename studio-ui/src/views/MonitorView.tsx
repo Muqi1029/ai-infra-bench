@@ -24,9 +24,11 @@ import { parseCustomHeaders, type CustomHeaderRow } from "../lib/launchForm";
 import { cn, fmtAgeSeconds, fmtNum } from "../lib/utils";
 import { BackendAuthHeadersEditor } from "../components/BackendAuthHeadersEditor";
 import { Button } from "../components/ui/button";
+import { Card, CardDescription, CardHeader, CardTitle } from "../components/ui/card";
+import { EmptyState } from "../components/ui/empty-state";
 import { Input, Label } from "../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
-import { Badge } from "../components/ui/sheet";
+import { Badge } from "../components/ui/badge";
 import {
   Area,
   AreaChart,
@@ -214,13 +216,13 @@ export function MonitorView({
   return (
     <div className="flex flex-col gap-5">
       {/* Workspace Header + Collapsible Registration Bar */}
-      <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]">
-        <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+      <Card className="divide-y divide-[var(--border)]">
+        <CardHeader>
           <div>
-            <h2 className="text-base font-bold m-0 text-[var(--text)]">服务监控与可用性</h2>
-            <p className="text-xs text-[var(--text-muted)] m-0 mt-0.5">
+            <CardTitle>服务监控与可用性</CardTitle>
+            <CardDescription>
               区分连接模式、遥测新鲜度与推理接口可达性；注销监控不会删除已归档历史记录
-            </p>
+            </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {targets.length > 0 && (
@@ -244,7 +246,7 @@ export function MonitorView({
               <span>自动注册命令</span>
             </Button>
           </div>
-        </div>
+        </CardHeader>
 
         {showRegisterForm && (
           <form onSubmit={handleManualSubmit} aria-label="手动注册推理后端" className="px-5 py-3.5">
@@ -333,7 +335,7 @@ export function MonitorView({
             )}
           </form>
         )}
-      </div>
+      </Card>
 
       {/* Explicit Request Error Banner (distinct from empty DB) */}
       {error && (
@@ -353,16 +355,12 @@ export function MonitorView({
 
       {/* Fleet Matrix or Empty State */}
       {!error && targets.length === 0 ? (
-        <div className="rounded-[12px] border border-dashed border-[var(--control-border)] bg-[var(--surface)] px-6 py-11 text-center">
-          <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-[10px] bg-[var(--surface-subtle)] text-[var(--brand)]">
-            <Server className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
-          </div>
-          <h3 className="text-[15px] font-bold text-[var(--text)] m-0">
-            {loading ? "正在加载在线服务..." : "当前暂无在线注册的推理服务"}
-          </h3>
-          <p className="text-[13px] text-[var(--text-muted)] max-w-xl mx-auto mt-1.5 mb-2.5">
-            在 GPU 节点启动 SGLang / vLLM 时包裹下方命令即可自动上线，或在上方表单手动填入服务地址：
-          </p>
+        <EmptyState
+          icon={Server}
+          title={loading ? "正在加载在线服务..." : "当前暂无在线注册的推理服务"}
+          description="在 GPU 节点启动 SGLang / vLLM 时包裹下方命令即可自动上线，或在上方表单手动填入服务地址："
+          className="rounded-[12px] border border-dashed border-[var(--control-border)] bg-[var(--surface)]"
+        >
           <div className="mb-4">
             <code className="inline-block max-w-full overflow-x-auto whitespace-nowrap tabular-mono text-xs px-2.5 py-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--text-sec)]">
               aib monitor --server {window.location.origin} -- python3 -m sglang.launch_server ...
@@ -378,10 +376,10 @@ export function MonitorView({
               <span>手动填写地址</span>
             </Button>
           </div>
-        </div>
+        </EmptyState>
       ) : targets.length > 0 ? (
         <>
-          <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+          <Card className="overflow-hidden">
             {/* Filter Toolbar */}
             <div className="px-5 py-3 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
               <h3 id="fleet-ledger-heading" className="text-sm font-bold m-0 text-[var(--text)]">
@@ -664,15 +662,12 @@ export function MonitorView({
                           >
                             <div className="inline-flex items-center justify-end gap-1.5">
                               {gLink && (
-                                <a
-                                  href={gLink}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 min-h-[30px] px-2 py-1 text-xs font-semibold rounded-[7px] border border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text)] hover:border-[var(--control-border-hover)] no-underline"
-                                >
-                                  <span>Grafana</span>
-                                  <ExternalLink className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
-                                </a>
+                                <Button asChild variant="secondary" size="sm" className="min-h-[30px] px-2">
+                                  <a href={gLink} target="_blank" rel="noopener noreferrer">
+                                    <span>Grafana</span>
+                                    <ExternalLink className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
+                                  </a>
+                                </Button>
                               )}
                               <Button
                                 variant="primary"
@@ -701,11 +696,11 @@ export function MonitorView({
                 </table>
               </div>
             )}
-          </div>
+          </Card>
 
           {/* Dual Live Telemetry Charts for Selected Target */}
           {activeTarget && (
-            <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+            <Card className="overflow-hidden">
               <div className="px-5 py-3.5 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">
                   <h3 className="text-sm font-bold m-0 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[var(--text)]">
@@ -760,10 +755,10 @@ export function MonitorView({
                           <YAxis tick={{ fontSize: 11, fill: "var(--text-muted)" }} width={46} />
                           <Tooltip
                             contentStyle={{
-                              backgroundColor: "#0f172a",
-                              borderColor: "#334155",
+                              backgroundColor: "var(--surface)",
+                              borderColor: "var(--border)",
                               borderRadius: "8px",
-                              color: "#f8fafc",
+                              color: "var(--text)",
                               fontSize: "12px",
                             }}
                             labelFormatter={(v) => `相对最近采样 ${v}s`}
@@ -806,10 +801,10 @@ export function MonitorView({
                           <YAxis domain={[0, 100]} tick={{ fontSize: 11, fill: "var(--text-muted)" }} width={42} />
                           <Tooltip
                             contentStyle={{
-                              backgroundColor: "#0f172a",
-                              borderColor: "#334155",
+                              backgroundColor: "var(--surface)",
+                              borderColor: "var(--border)",
                               borderRadius: "8px",
-                              color: "#f8fafc",
+                              color: "var(--text)",
                               fontSize: "12px",
                             }}
                             labelFormatter={(v) => `相对最近采样 ${v}s`}
@@ -850,7 +845,7 @@ export function MonitorView({
                   </div>
                 </div>
               </div>
-            </div>
+            </Card>
           )}
         </>
       ) : null}

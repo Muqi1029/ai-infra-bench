@@ -88,6 +88,8 @@ BENCH_CONFIG_ALLOWLIST = (
     "filter_constrained_grammar_requests",
 )
 
+REPEAT_FLUSH_CACHE_BUFFER_SECONDS = 0.5
+
 
 @dataclass
 class BenchRoundResult:
@@ -624,6 +626,15 @@ async def execute_benchmark_rounds(
                     extra_kwargs["run_stats"] = run_stats
                 if on_request_event is not None:
                     extra_kwargs["on_request_event"] = on_request_event
+
+                if flush_enabled and args.repeat > 1 and global_round_index > 1:
+                    logger.info(
+                        "Waiting %.1fs before flushing cache for round %d/%d",
+                        REPEAT_FLUSH_CACHE_BUFFER_SECONDS,
+                        global_round_index,
+                        total_rounds,
+                    )
+                    await asyncio.sleep(REPEAT_FLUSH_CACHE_BUFFER_SECONDS)
 
                 async with _create_bench_client_session(
                     max_concurrency,

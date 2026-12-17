@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import json
+import math
 import shutil
 import sqlite3
 import threading
@@ -46,6 +47,7 @@ CREATE TABLE IF NOT EXISTS service_sessions (
     mode TEXT NOT NULL DEFAULT 'pull',
     status TEXT NOT NULL DEFAULT 'online',
     is_baseline INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
     model TEXT,
     revision TEXT,
     labels_json TEXT NOT NULL DEFAULT '{}',
@@ -70,6 +72,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     status TEXT NOT NULL DEFAULT 'queued',
     result_status TEXT,
     result_passed INTEGER,
+    archived INTEGER NOT NULL DEFAULT 0,
     idempotency_key TEXT,
     params_json TEXT NOT NULL DEFAULT '{}',
     progress_json TEXT NOT NULL DEFAULT '{}',
@@ -400,12 +403,16 @@ class PlatformStore:
         return {r["name"]: r for r in rows}
 
     def _migrate_schema_locked(self) -> None:
-        # 1. service_sessions: add model, revision and backfill
+        # 1. service_sessions: add model, revision, archived and backfill
         sess_cols = self._table_columns_locked("service_sessions")
         if "model" not in sess_cols:
             self._conn.execute("ALTER TABLE service_sessions ADD COLUMN model TEXT")
         if "revision" not in sess_cols:
             self._conn.execute("ALTER TABLE service_sessions ADD COLUMN revision TEXT")
+        if "archived" not in sess_cols:
+            self._conn.execute(
+                "ALTER TABLE service_sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+            )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_model_rev "
             "ON service_sessions(model, revision, started_at DESC)"
@@ -426,12 +433,16 @@ class PlatformStore:
                     (m, rev, r["session_id"]),
                 )
 
-        # 2. jobs: add result_status, result_passed, idempotency_key, name, notes
+        # 2. jobs: add result_status, result_passed, idempotency_key, name, notes, archived
         job_cols = self._table_columns_locked("jobs")
         if "result_status" not in job_cols:
             self._conn.execute("ALTER TABLE jobs ADD COLUMN result_status TEXT")
         if "result_passed" not in job_cols:
             self._conn.execute("ALTER TABLE jobs ADD COLUMN result_passed INTEGER")
+        if "archived" not in job_cols:
+            self._conn.execute(
+                "ALTER TABLE jobs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+            )
         if "idempotency_key" not in job_cols:
             self._conn.execute("ALTER TABLE jobs ADD COLUMN idempotency_key TEXT")
         if "name" not in job_cols:
@@ -646,6 +657,7 @@ class PlatformStore:
                 {"summary": hw_info.get("summary")} if hw_info.get("summary") else {}
             )
 
+        row_keys = row.keys()
         return {
             "session_id": row["session_id"],
             "target_label": row["target_label"],
@@ -655,6 +667,7 @@ class PlatformStore:
             "mode": row["mode"],
             "status": row["status"],
             "is_baseline": bool(row["is_baseline"]),
+            "archived": bool(row["archived"]) if "archived" in row_keys else False,
             "model": model,
             "revision": revision,
             "labels": labels,
@@ -748,14 +761,14 @@ class PlatformStore:
             if target_label:
                 existing_row = self._conn.execute(
                     "SELECT * FROM service_sessions "
-                    "WHERE target_label=? AND status='online' "
+                    "WHERE target_label=? AND status='online' AND COALESCE(archived, 0) = 0 "
                     "ORDER BY started_at DESC LIMIT 1",
                     (target_label,),
                 ).fetchone()
             if existing_row is None:
                 existing_row = self._conn.execute(
                     "SELECT * FROM service_sessions "
-                    "WHERE base_url=? AND status='online' "
+                    "WHERE base_url=? AND status='online' AND COALESCE(archived, 0) = 0 "
                     "ORDER BY started_at DESC LIMIT 1",
                     (normalized_url,),
                 ).fetchone()
@@ -909,14 +922,14 @@ class PlatformStore:
             if exclude_session_id:
                 row = self._conn.execute(
                     "SELECT * FROM service_sessions "
-                    "WHERE base_url=? AND status='online' AND session_id!=? "
-                    "ORDER BY started_at DESC LIMIT 1",
+                    "WHERE base_url=? AND status='online' AND COALESCE(archived, 0) = 0 "
+                    "AND session_id!=? ORDER BY started_at DESC LIMIT 1",
                     (normalized_url, exclude_session_id),
                 ).fetchone()
             else:
                 row = self._conn.execute(
                     "SELECT * FROM service_sessions "
-                    "WHERE base_url=? AND status='online' "
+                    "WHERE base_url=? AND status='online' AND COALESCE(archived, 0) = 0 "
                     "ORDER BY started_at DESC LIMIT 1",
                     (normalized_url,),
                 ).fetchone()
@@ -937,7 +950,8 @@ class PlatformStore:
                 placeholders = ",".join("?" for _ in chunk)
                 rows = self._conn.execute(
                     f"SELECT * FROM service_sessions "
-                    f"WHERE status='online' AND target_label IN ({placeholders}) "
+                    f"WHERE status='online' AND COALESCE(archived, 0) = 0 "
+                    f"AND target_label IN ({placeholders}) "
                     f"ORDER BY started_at DESC, session_id DESC",
                     chunk,
                 ).fetchall()
@@ -1023,6 +1037,7 @@ class PlatformStore:
         self,
         *,
         status: str | None = None,
+        archived: str = "active",
         model: str | None = None,
         revision: str | None = None,
         cluster: str | None = None,
@@ -1035,8 +1050,14 @@ class PlatformStore:
     ) -> dict[str, Any]:
         if limit < 1 or limit > 500:
             raise ValueError("'limit' must be between 1 and 500")
+        if archived not in {"active", "archived", "all"}:
+            raise ValueError("'archived' must be one of: active, archived, all")
         where: list[str] = []
         args: list[Any] = []
+        if archived == "active":
+            where.append("COALESCE(archived, 0) = 0")
+        elif archived == "archived":
+            where.append("COALESCE(archived, 0) = 1")
         if status:
             where.append("status = ?")
             args.append(status)
@@ -1162,9 +1183,10 @@ class PlatformStore:
         labels: Mapping[str, Any] | None = None,
         server_info: Mapping[str, Any] | None = None,
         hardware_info: Mapping[str, Any] | None = None,
-        model: str | None = None,
+        model: Any = _UNSET,
         revision: Any = _UNSET,
         is_baseline: bool | None = None,
+        archived: bool | None = None,
     ) -> dict[str, Any] | None:
         with self._lock:
             cur = self.get_session(session_id)
@@ -1191,11 +1213,14 @@ class PlatformStore:
                 if hardware_info is not None
                 else cur["hardware_info"]
             )
-            new_model = (
-                _clean_opt_str(model)
-                if model is not None
-                else (cur["model"] or _extract_model(None, new_labels, new_srv))
-            )
+            if model is not _UNSET:
+                new_model = _clean_opt_str(model)
+                if new_model is not None:
+                    new_labels["model"] = new_model
+                else:
+                    new_labels.pop("model", None)
+            else:
+                new_model = cur["model"] or _extract_model(None, new_labels, new_srv)
             if revision is not _UNSET:
                 new_revision = _clean_opt_str(revision)
                 if new_revision is not None:
@@ -1211,10 +1236,15 @@ class PlatformStore:
                 if is_baseline is not None
                 else int(cur["is_baseline"])
             )
+            new_archived = (
+                int(bool(archived))
+                if archived is not None
+                else int(bool(cur.get("archived")))
+            )
             self._conn.execute(
                 "UPDATE service_sessions SET name=?, notes=?, model=?, revision=?, "
-                "labels_json=?, server_info_json=?, hardware_info_json=?, is_baseline=? "
-                "WHERE session_id=?",
+                "labels_json=?, server_info_json=?, hardware_info_json=?, is_baseline=?, "
+                "archived=? WHERE session_id=?",
                 (
                     new_name,
                     new_notes,
@@ -1224,6 +1254,7 @@ class PlatformStore:
                     _json_dumps(new_srv),
                     _json_dumps(new_hw),
                     new_base,
+                    new_archived,
                     session_id,
                 ),
             )
@@ -1352,19 +1383,32 @@ class PlatformStore:
         *,
         name: str | None = None,
         notes: str | None = None,
+        archived: bool | None = None,
     ) -> dict[str, Any] | None:
-        """Update mutable user-facing metadata (``name`` and ``notes``) for a job."""
+        """Update mutable user-facing metadata (``name``, ``notes``, ``archived``) for a job."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT name, notes FROM jobs WHERE job_id=?", (job_id,)
+                "SELECT name, notes, status, archived FROM jobs WHERE job_id=?",
+                (job_id,),
             ).fetchone()
             if row is None:
                 return None
+            if archived is True and row["status"] in {"queued", "running"}:
+                raise StoreConflictError(
+                    "运行中或排队中的任务无法归档，请先等待完成或取消",
+                    code="job_active",
+                    field="job_id",
+                )
             new_name = str(name).strip() if name is not None else (row["name"] or "")
             new_notes = str(notes) if notes is not None else (row["notes"] or "")
+            new_archived = (
+                int(bool(archived))
+                if archived is not None
+                else int(row["archived"] or 0)
+            )
             self._conn.execute(
-                "UPDATE jobs SET name=?, notes=? WHERE job_id=?",
-                (new_name, new_notes, job_id),
+                "UPDATE jobs SET name=?, notes=?, archived=? WHERE job_id=?",
+                (new_name, new_notes, new_archived, job_id),
             )
             self._conn.commit()
             return self.get_job(job_id)
@@ -1489,28 +1533,57 @@ class PlatformStore:
             self._conn.commit()
             return self.get_job(job_id)
 
-    def _job_artifacts_map_locked(
-        self, job_ids: Sequence[str]
-    ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    def _job_artifacts_map_locked(self, job_ids: Sequence[str]) -> tuple[
+        dict[str, list[str]],
+        dict[str, list[str]],
+        dict[str, list[dict[str, Any]]],
+        dict[str, float],
+    ]:
         if not job_ids:
-            return {}, {}
+            return {}, {}, {}, {}
         placeholders = ",".join("?" for _ in job_ids)
         run_map: dict[str, list[str]] = {jid: [] for jid in job_ids}
+        peak_tps_map: dict[str, float] = {}
         for r in self._conn.execute(
-            f"SELECT job_id, run_id FROM bench_runs WHERE job_id IN ({placeholders}) "
-            f"ORDER BY created_at ASC, run_id ASC",
+            f"SELECT job_id, run_id, output_throughput_tps FROM bench_runs "
+            f"WHERE job_id IN ({placeholders}) ORDER BY created_at ASC, run_id ASC",
             list(job_ids),
         ).fetchall():
-            run_map.setdefault(r["job_id"], []).append(r["run_id"])
+            jid = r["job_id"]
+            run_map.setdefault(jid, []).append(r["run_id"])
+            tps = r["output_throughput_tps"]
+            if (
+                isinstance(tps, (int, float))
+                and not isinstance(tps, bool)
+                and math.isfinite(float(tps))
+            ):
+                cur_peak = peak_tps_map.get(jid)
+                val = float(tps)
+                if cur_peak is None or val > cur_peak:
+                    peak_tps_map[jid] = val
 
         eval_map: dict[str, list[str]] = {jid: [] for jid in job_ids}
+        eval_summary_map: dict[str, list[dict[str, Any]]] = {jid: [] for jid in job_ids}
         for r in self._conn.execute(
-            f"SELECT job_id, eval_id FROM correctness_runs WHERE job_id IN ({placeholders}) "
-            f"ORDER BY created_at ASC, eval_id ASC",
+            f"SELECT job_id, eval_id, eval_type, suite_name, status, passed, "
+            f"correct_rate, cases_count FROM correctness_runs "
+            f"WHERE job_id IN ({placeholders}) ORDER BY created_at ASC, eval_id ASC",
             list(job_ids),
         ).fetchall():
-            eval_map.setdefault(r["job_id"], []).append(r["eval_id"])
-        return run_map, eval_map
+            jid = r["job_id"]
+            eval_map.setdefault(jid, []).append(r["eval_id"])
+            eval_summary_map.setdefault(jid, []).append(
+                {
+                    "eval_id": r["eval_id"],
+                    "eval_type": r["eval_type"],
+                    "suite_name": r["suite_name"],
+                    "status": r["status"],
+                    "passed": None if r["passed"] is None else bool(r["passed"]),
+                    "correct_rate": r["correct_rate"],
+                    "cases_count": r["cases_count"],
+                }
+            )
+        return run_map, eval_map, eval_summary_map, peak_tps_map
 
     def _deserialize_job(
         self,
@@ -1518,6 +1591,8 @@ class PlatformStore:
         *,
         run_ids: list[str] | None = None,
         eval_ids: list[str] | None = None,
+        eval_summary: list[dict[str, Any]] | None = None,
+        peak_output_tps: float | None = None,
         include_logs: bool = True,
         include_params: bool = True,
         session_meta: Mapping[str, Any] | None = None,
@@ -1536,6 +1611,7 @@ class PlatformStore:
             "status": row["status"],
             "result_status": row["result_status"],
             "result_passed": res_passed,
+            "archived": bool(row["archived"]) if "archived" in row_keys else False,
             "progress": _json_loads(row["progress_json"], {}),
             "error_message": row["error_message"],
             "created_at": row["created_at"],
@@ -1543,6 +1619,8 @@ class PlatformStore:
             "finished_at": row["finished_at"],
             "run_ids": list(run_ids or []),
             "eval_ids": list(eval_ids or []),
+            "eval_summary": list(eval_summary or []),
+            "peak_output_tps": peak_output_tps,
             "params_summary": _params_summary(row["job_type"], params),
         }
         if session_meta:
@@ -1570,7 +1648,9 @@ class PlatformStore:
             ).fetchone()
             if row is None:
                 return None
-            run_map, eval_map = self._job_artifacts_map_locked([job_id])
+            run_map, eval_map, eval_summary_map, peak_tps_map = (
+                self._job_artifacts_map_locked([job_id])
+            )
             srow = self._conn.execute(
                 "SELECT name, model, revision, base_url FROM service_sessions WHERE session_id=?",
                 (row["session_id"],),
@@ -1580,6 +1660,8 @@ class PlatformStore:
                 row,
                 run_ids=run_map.get(job_id, []),
                 eval_ids=eval_map.get(job_id, []),
+                eval_summary=eval_summary_map.get(job_id, []),
+                peak_output_tps=peak_tps_map.get(job_id),
                 include_logs=include_logs,
                 include_params=True,
                 session_meta=smeta,
@@ -1590,6 +1672,7 @@ class PlatformStore:
         *,
         session_id: str | None = None,
         status: str | None = None,
+        archived: str = "active",
         job_type: str | None = None,
         model: str | None = None,
         revision: str | None = None,
@@ -1603,8 +1686,14 @@ class PlatformStore:
     ) -> dict[str, Any]:
         if limit < 1 or limit > 500:
             raise ValueError("'limit' must be between 1 and 500")
+        if archived not in {"active", "archived", "all"}:
+            raise ValueError("'archived' must be one of: active, archived, all")
         where: list[str] = []
         args: list[Any] = []
+        if archived == "active":
+            where.append("COALESCE(j.archived, 0) = 0")
+        elif archived == "archived":
+            where.append("COALESCE(j.archived, 0) = 1")
         if session_id:
             where.append("j.session_id = ?")
             args.append(session_id)
@@ -1651,7 +1740,7 @@ class PlatformStore:
         log_col = "j.logs_text" if include_logs else "LENGTH(j.logs_text) AS logs_len"
         sql = (
             f"SELECT j.job_id, j.session_id, j.job_type, j.name, j.notes, j.status, "
-            f"j.result_status, j.result_passed, j.idempotency_key, "
+            f"j.result_status, j.result_passed, j.archived, j.idempotency_key, "
             f"j.params_json, j.progress_json, {log_col}, j.error_message, "
             f"j.created_at, j.started_at, j.finished_at, "
             f"s.name AS session_name, s.model AS session_model, "
@@ -1666,12 +1755,16 @@ class PlatformStore:
             has_more = len(rows) > limit
             page_rows = rows[:limit]
             jids = [r["job_id"] for r in page_rows]
-            run_map, eval_map = self._job_artifacts_map_locked(jids)
+            run_map, eval_map, eval_summary_map, peak_tps_map = (
+                self._job_artifacts_map_locked(jids)
+            )
             jobs = [
                 self._deserialize_job(
                     r,
                     run_ids=run_map.get(r["job_id"], []),
                     eval_ids=eval_map.get(r["job_id"], []),
+                    eval_summary=eval_summary_map.get(r["job_id"], []),
+                    peak_output_tps=peak_tps_map.get(r["job_id"]),
                     include_logs=include_logs,
                     include_params=include_params,
                     session_meta={

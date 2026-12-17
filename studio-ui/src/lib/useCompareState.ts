@@ -23,6 +23,7 @@ interface UseCompareStateOptions {
   urlEvalId: string | null;
   urlEvalChange: string | null;
   onPopNavigation: (parsed: StudioUrlState) => void;
+  onHistoryPush?: (nextUrl: string) => void;
 }
 
 /**
@@ -43,6 +44,7 @@ export function useCompareState({
   urlEvalId,
   urlEvalChange,
   onPopNavigation,
+  onHistoryPush,
 }: UseCompareStateOptions) {
   const [baseSessionId, setBaseSessionId] = React.useState<string | null>(initialUrl.base);
   const [candSessionId, setCandSessionId] = React.useState<string | null>(initialUrl.candidate);
@@ -71,6 +73,12 @@ export function useCompareState({
     base: Boolean(initialUrl.base),
     cand: Boolean(initialUrl.candidate),
   });
+  const hasAutoInitializedRef = React.useRef(false);
+  const isHandlingPopRef = React.useRef(false);
+  const hasSyncedOnceRef = React.useRef(false);
+  const prevNavKeyRef = React.useRef<string>("");
+  const onHistoryPushRef = React.useRef(onHistoryPush);
+  onHistoryPushRef.current = onHistoryPush;
 
   const setCompareRules = React.useCallback((next: CompareRules) => {
     setCompareRulesState(normalizeCompareRules(next));
@@ -80,29 +88,28 @@ export function useCompareState({
     setCompareRulesState({});
   }, []);
 
-  // Reconcile default A/B selection ONLY when not explicitly pinned by URL or prior choice!
+  // Reconcile default A/B selection ONLY once on initial sessions load when not pinned by URL or cancelled by user!
   React.useEffect(() => {
-    if (!sessions.length) {
-      if (!urlSpecifiedIdsRef.current.base) {
-        setBaseSessionId((prev) => prev);
-      }
-      if (!urlSpecifiedIdsRef.current.cand) {
-        setCandSessionId((prev) => prev);
-      }
+    if (!sessions.length || hasAutoInitializedRef.current) {
       return;
     }
+    hasAutoInitializedRef.current = true;
     const pinned = sessions.find((s) => s.is_baseline);
     const defaultBase = (pinned || sessions[sessions.length - 1]).session_id;
 
-    setBaseSessionId((prev) => prev || defaultBase);
-    setCandSessionId((prev) => {
-      if (prev) return prev;
-      const withDataDiff = sessions.find(
-        (s) => (s.bench_count > 0 || s.eval_count > 0) && s.session_id !== defaultBase
-      );
-      const withDataAny = sessions.find((s) => s.bench_count > 0 || s.eval_count > 0);
-      return (withDataDiff || withDataAny || sessions[0]).session_id;
-    });
+    if (!urlSpecifiedIdsRef.current.base) {
+      setBaseSessionId((prev) => prev || defaultBase);
+    }
+    if (!urlSpecifiedIdsRef.current.cand) {
+      setCandSessionId((prev) => {
+        if (prev) return prev;
+        const withDataDiff = sessions.find(
+          (s) => (s.bench_count > 0 || s.eval_count > 0) && s.session_id !== defaultBase
+        );
+        const withDataAny = sessions.find((s) => s.bench_count > 0 || s.eval_count > 0);
+        return (withDataDiff || withDataAny || sessions[0]).session_id;
+      });
+    }
   }, [sessions]);
 
   // Race-condition-safe `/api/compare` loader
@@ -137,6 +144,8 @@ export function useCompareState({
       }
       const effBase = bId || cId!;
       const effCand = cId || bId!;
+      const effBaseJob = bId ? bJob : cJob;
+      const effCandJob = cId ? cJob : null;
 
       compareAbortRef.current?.abort();
       const ctrl = new AbortController();
@@ -151,8 +160,8 @@ export function useCompareState({
           {
             baseId: effBase,
             candId: effCand,
-            baselineJobId: bJob,
-            candidateJobId: cJob,
+            baselineJobId: effBaseJob,
+            candidateJobId: effCandJob,
             workload: wl,
             stat: st,
             rules: rl,
@@ -184,7 +193,34 @@ export function useCompareState({
     refreshCompare();
   }, [refreshCompare]);
 
-  // Keep browser URL bar in 100% sync with compare parameters (R07)
+  const navKey = React.useMemo(
+    () =>
+      JSON.stringify([
+        view,
+        compareTab,
+        historyTab,
+        jobConsoleOpen ? selectedJobId : null,
+        baseSessionId,
+        candSessionId,
+        baselineJobId,
+        candidateJobId,
+        urlEvalId,
+      ]),
+    [
+      view,
+      compareTab,
+      historyTab,
+      jobConsoleOpen,
+      selectedJobId,
+      baseSessionId,
+      candSessionId,
+      baselineJobId,
+      candidateJobId,
+      urlEvalId,
+    ]
+  );
+
+  // Keep browser URL bar in 100% sync & push history entries on real navigation transitions (R07)
   React.useEffect(() => {
     const nextUrl = serializeStudioUrl({
       view,
@@ -202,8 +238,29 @@ export function useCompareState({
       evalId: urlEvalId,
       change: urlEvalChange,
     });
-    if (window.location.pathname + window.location.search !== nextUrl) {
-      window.history.replaceState(null, "", nextUrl);
+    const currentUrl = window.location.pathname + window.location.search;
+    if (!hasSyncedOnceRef.current) {
+      hasSyncedOnceRef.current = true;
+      prevNavKeyRef.current = navKey;
+      if (currentUrl !== nextUrl) {
+        window.history.replaceState(null, "", nextUrl);
+      }
+      return;
+    }
+    if (isHandlingPopRef.current) {
+      isHandlingPopRef.current = false;
+      prevNavKeyRef.current = navKey;
+      return;
+    }
+    const structuralChanged = prevNavKeyRef.current !== navKey;
+    prevNavKeyRef.current = navKey;
+    if (currentUrl !== nextUrl) {
+      if (structuralChanged) {
+        window.history.pushState(null, "", nextUrl);
+        onHistoryPushRef.current?.(nextUrl);
+      } else {
+        window.history.replaceState(null, "", nextUrl);
+      }
     }
   }, [
     view,
@@ -221,6 +278,7 @@ export function useCompareState({
     selectedJobId,
     urlEvalId,
     urlEvalChange,
+    navKey,
   ]);
 
   // Handle browser back/forward navigation cleanly
@@ -228,6 +286,8 @@ export function useCompareState({
   onPopRef.current = onPopNavigation;
   React.useEffect(() => {
     const onPop = () => {
+      isHandlingPopRef.current = true;
+      hasAutoInitializedRef.current = true;
       const parsed = parseStudioUrl();
       setBaseSessionId(parsed.base);
       setCandSessionId(parsed.candidate);
@@ -243,7 +303,8 @@ export function useCompareState({
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
-  const selectBase = React.useCallback((id: string) => {
+  const selectBase = React.useCallback((id: string | null) => {
+    hasAutoInitializedRef.current = true;
     urlSpecifiedIdsRef.current.base = false;
     if (baseSessionIdRef.current !== id) {
       setBaselineJobId(null);
@@ -252,7 +313,8 @@ export function useCompareState({
     setMissingRecordNotice(null);
   }, []);
 
-  const selectCand = React.useCallback((id: string) => {
+  const selectCand = React.useCallback((id: string | null) => {
+    hasAutoInitializedRef.current = true;
     urlSpecifiedIdsRef.current.cand = false;
     if (candSessionIdRef.current !== id) {
       setCandidateJobId(null);
@@ -261,7 +323,35 @@ export function useCompareState({
     setMissingRecordNotice(null);
   }, []);
 
+  const clearBase = React.useCallback(() => {
+    hasAutoInitializedRef.current = true;
+    urlSpecifiedIdsRef.current.base = true;
+    setBaseSessionId(null);
+    setBaselineJobId(null);
+    setMissingRecordNotice(null);
+  }, []);
+
+  const clearCand = React.useCallback(() => {
+    hasAutoInitializedRef.current = true;
+    urlSpecifiedIdsRef.current.cand = true;
+    setCandSessionId(null);
+    setCandidateJobId(null);
+    setMissingRecordNotice(null);
+  }, []);
+
+  const clearComparePair = React.useCallback(() => {
+    hasAutoInitializedRef.current = true;
+    urlSpecifiedIdsRef.current.base = true;
+    urlSpecifiedIdsRef.current.cand = true;
+    setBaseSessionId(null);
+    setCandSessionId(null);
+    setBaselineJobId(null);
+    setCandidateJobId(null);
+    setMissingRecordNotice(null);
+  }, []);
+
   const selectBaseWithJob = React.useCallback((sid: string, jid: string | null) => {
+    hasAutoInitializedRef.current = true;
     urlSpecifiedIdsRef.current.base = false;
     setBaseSessionId(sid);
     setBaselineJobId(jid);
@@ -269,6 +359,7 @@ export function useCompareState({
   }, []);
 
   const selectCandWithJob = React.useCallback((sid: string, jid: string | null) => {
+    hasAutoInitializedRef.current = true;
     urlSpecifiedIdsRef.current.cand = false;
     setCandSessionId(sid);
     setCandidateJobId(jid);
@@ -277,6 +368,7 @@ export function useCompareState({
 
   const swapSessions = React.useCallback(() => {
     if (!baseSessionId || !candSessionId) return;
+    hasAutoInitializedRef.current = true;
     setBaseSessionId(candSessionId);
     setCandSessionId(baseSessionId);
     setBaselineJobId(candidateJobId);
@@ -284,6 +376,7 @@ export function useCompareState({
   }, [baseSessionId, candSessionId, baselineJobId, candidateJobId]);
 
   const selectJobs = React.useCallback((bJob: string | null, cJob: string | null) => {
+    hasAutoInitializedRef.current = true;
     setBaselineJobId(bJob);
     setCandidateJobId(cJob);
   }, []);
@@ -314,6 +407,9 @@ export function useCompareState({
     refreshCompare,
     selectBase,
     selectCand,
+    clearBase,
+    clearCand,
+    clearComparePair,
     selectBaseWithJob,
     selectCandWithJob,
     swapSessions,

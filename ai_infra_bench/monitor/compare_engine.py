@@ -7,6 +7,7 @@ import json
 import math
 import re
 import urllib.parse
+from datetime import datetime
 from typing import Any, Callable, Mapping, Sequence
 
 from ai_infra_bench.compare import (
@@ -4205,3 +4206,181 @@ def _session_brief(session: Mapping[str, Any]) -> dict[str, Any]:
         "stopped_at": session.get("stopped_at"),
         "labels": redact_secrets(session.get("labels") or {}),
     }
+
+
+def _clean_session_plot_label(session: Mapping[str, Any]) -> str:
+    brief = _session_brief(session)
+    model = str(brief.get("model") or "").strip()
+    rev = str(brief.get("revision") or "").strip()
+    if rev and model and rev.lower() == model.lower():
+        rev = ""
+    raw_name = str(brief.get("name") or "").strip()
+    if model:
+        name_parts = [p.strip() for p in re.split(r"\s*·\s*", raw_name) if p.strip()]
+        has_model = any(p.lower() == model.lower() for p in name_parts)
+        if not raw_name or has_model:
+            return f"{model} ({rev})" if rev else model
+        if rev and rev.lower() not in raw_name.lower():
+            return f"{raw_name} ({rev})"
+        return raw_name
+    if raw_name:
+        if rev and rev.lower() not in raw_name.lower():
+            return f"{raw_name} ({rev})"
+        return raw_name
+    return str(brief.get("session_id") or "session")[:16]
+
+
+def bench_run_to_plot_record(run: Mapping[str, Any], label: str) -> dict[str, Any]:
+    """Convert a SQLite ``bench_runs`` row into a ``plot-metrics`` structured record."""
+    snap = run.get("config_snapshot")
+    if not isinstance(snap, Mapping):
+        snap = {}
+    ts_val = _finite(run.get("created_at"))
+    ts_str = (
+        datetime.fromtimestamp(ts_val).strftime("%Y-%m-%d %H:%M:%S")
+        if ts_val is not None and ts_val > 0
+        else ""
+    )
+
+    wl_dict: dict[str, Any] = {}
+    wl_name = snap.get("workload_name") or run.get("workload")
+    if wl_name:
+        wl_dict["name"] = str(wl_name)
+    for field in ("dataset", "input_len", "output_len", "cache_ratio"):
+        val = snap.get(field)
+        if val is not None:
+            wl_dict[field] = val
+
+    record: dict[str, Any] = {
+        "kind": "performance",
+        "label": label,
+        "timestamp": ts_str,
+        "mode": str(run.get("mode") or snap.get("mode") or "concurrency"),
+        "max_concurrency": run.get("max_concurrency"),
+        "peak_concurrency": run.get("peak_concurrency"),
+        "request_rate": run.get("request_rate"),
+        "summary": dict(run.get("summary") or {}),
+        "metrics": dict(run.get("metrics") or {}),
+        "spec_tokens": dict(run.get("spec_tokens") or {}),
+        "finish_reasons": dict(run.get("finish_reasons") or {}),
+    }
+    if wl_dict:
+        record["workload"] = wl_dict
+    return record
+
+
+def build_sessions_plot_metrics_payload(
+    sessions: Sequence[Mapping[str, Any]],
+    *,
+    baseline_job_id: str | None = None,
+    candidate_job_id: str | None = None,
+    baseline_session_id: str | None = None,
+    workload_filter: str | None = None,
+    workload_q: str | None = None,
+) -> tuple[list[dict[str, Any]], str | None, str]:
+    """Build ``plot-metrics`` input records, default baseline label, and title."""
+
+    def _filtered_runs(
+        sess: Mapping[str, Any], *, job_id_filter: str | None = None
+    ) -> list[Mapping[str, Any]]:
+        out: list[Mapping[str, Any]] = []
+        for run in sess.get("bench_runs") or []:
+            if run.get("subcommand", "bench") != "bench":
+                continue
+            if job_id_filter and run.get("job_id") != job_id_filter:
+                continue
+            if workload_filter or workload_q:
+                cond = _extract_run_conditions(run, sess)
+                entry = {
+                    "cond": cond,
+                    "row_id": _perf_row_id(
+                        cond, is_legacy=bool(cond.get("unknown_fields"))
+                    ),
+                    "display_load_key": _format_load_key_id(cond),
+                    "load_key": _format_load_key_id(cond),
+                }
+                if not _entry_matches_workload(
+                    entry,
+                    workload_filter=workload_filter,
+                    workload_q=workload_q,
+                ):
+                    continue
+            out.append(run)
+        return out
+
+    records: list[dict[str, Any]] = []
+    if not sessions:
+        return records, None, "AI Infra Bench Plot Metrics"
+
+    is_same_session = len(sessions) == 1 or (
+        len(sessions) == 2
+        and sessions[0].get("session_id") == sessions[1].get("session_id")
+    )
+    if (
+        is_same_session
+        and baseline_job_id
+        and candidate_job_id
+        and baseline_job_id != candidate_job_id
+    ):
+        sess = sessions[0]
+        clean = _clean_session_plot_label(sess)
+        base_label = f"基线 A · {clean} ({baseline_job_id[-6:]})"
+        cand_label = f"候选 B · {clean} ({candidate_job_id[-6:]})"
+        for r in _filtered_runs(sess, job_id_filter=baseline_job_id):
+            records.append(bench_run_to_plot_record(r, base_label))
+        for r in _filtered_runs(sess, job_id_filter=candidate_job_id):
+            records.append(bench_run_to_plot_record(r, cand_label))
+        return records, base_label, f"Plot Metrics · {clean}"
+
+    if len(sessions) == 2 and sessions[0].get("session_id") != sessions[1].get(
+        "session_id"
+    ):
+        s0, s1 = sessions[0], sessions[1]
+        c0 = _clean_session_plot_label(s0)
+        c1 = _clean_session_plot_label(s1)
+        l0 = f"基线 A · {c0}"
+        l1 = f"候选 B · {c1}"
+        for r in _filtered_runs(s0, job_id_filter=baseline_job_id):
+            records.append(bench_run_to_plot_record(r, l0))
+        for r in _filtered_runs(s1, job_id_filter=candidate_job_id):
+            records.append(bench_run_to_plot_record(r, l1))
+        default_base = (
+            l1
+            if baseline_session_id and baseline_session_id == s1.get("session_id")
+            else l0
+        )
+        return records, default_base, f"{c0} vs {c1}"
+
+    raw_labels = [_clean_session_plot_label(s) for s in sessions]
+    counts: dict[str, int] = {}
+    for lbl in raw_labels:
+        counts[lbl] = counts.get(lbl, 0) + 1
+    seen_lbls: set[str] = set()
+    assigned_labels: list[str] = []
+    for idx, (sess, base_lbl) in enumerate(zip(sessions, raw_labels), start=1):
+        lbl = base_lbl
+        if counts.get(base_lbl, 0) > 1 or lbl in seen_lbls:
+            sid_tail = str(sess.get("session_id") or idx)[-6:]
+            lbl = f"{base_lbl} #{idx} ({sid_tail})"
+        seen_lbls.add(lbl)
+        assigned_labels.append(lbl)
+
+    single_job = baseline_job_id or candidate_job_id if len(sessions) == 1 else None
+    for sess, lbl in zip(sessions, assigned_labels):
+        for r in _filtered_runs(sess, job_id_filter=single_job):
+            records.append(bench_run_to_plot_record(r, lbl))
+
+    default_base: str | None = None
+    if len(sessions) >= 2:
+        default_base = assigned_labels[0]
+        if baseline_session_id:
+            for sess, lbl in zip(sessions, assigned_labels):
+                if sess.get("session_id") == baseline_session_id:
+                    default_base = lbl
+                    break
+    title = (
+        f"Plot Metrics · {assigned_labels[0]}"
+        if len(sessions) == 1
+        else f"Plot Metrics ({len(sessions)} sessions)"
+    )
+    return records, default_base, title

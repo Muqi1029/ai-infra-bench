@@ -34,11 +34,13 @@ import {
 import { BackendAuthHeadersEditor } from "../components/BackendAuthHeadersEditor";
 import { ApiError, cn, fmtNum } from "../lib/utils";
 import { Button } from "../components/ui/button";
+import { CardDescription, CardHeader, CardTitle, cardClass } from "../components/ui/card";
 import { Input, Label } from "../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
 import { Switch } from "../components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
-import { Badge, Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "../components/ui/sheet";
+import { Badge } from "../components/ui/badge";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "../components/ui/sheet";
 
 export { MANUAL_TARGET_VALUE };
 export type { LaunchTargetPreset };
@@ -456,16 +458,14 @@ export function LaunchView({
         noValidate
         onSubmit={handleSubmit}
         aria-labelledby="launch-form-heading"
-        className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]"
+        className={cn(cardClass, "divide-y divide-[var(--border)]")}
       >
-        <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        <CardHeader>
           <div>
-            <h2 id="launch-form-heading" className="text-base font-bold m-0 text-[var(--text)]">
-              发起测试
-            </h2>
-            <p className="text-xs text-[var(--text-muted)] m-0 mt-0.5">
+            <CardTitle id="launch-form-heading">发起测试</CardTitle>
+            <CardDescription>
               选择服务与常用预设即可提交；同地址任务自动串行排队，不同服务并行互不干扰
-            </p>
+            </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="secondary" size="sm" onClick={() => setAdvOpen(true)}>
@@ -474,7 +474,7 @@ export function LaunchView({
               {advCustomizedCount > 0 && <Badge tone="brand">{advCustomizedCount}</Badge>}
             </Button>
           </div>
-        </div>
+        </CardHeader>
 
         {/* Zone 1: Service, Model, Version & Session Ownership */}
         <div className="p-5 flex flex-col gap-4">
@@ -1666,7 +1666,7 @@ export function LaunchView({
 
       {/* Right Slide-Over Drawer: Advanced Parameters */}
       <Sheet open={advOpen} onOpenChange={setAdvOpen}>
-        <SheetContent side="right" className="max-w-md">
+        <SheetContent className="max-w-md">
           <SheetHeader>
             <SheetTitle>高级测试参数</SheetTitle>
             <SheetDescription>

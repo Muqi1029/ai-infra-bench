@@ -1,15 +1,21 @@
 import * as React from "react";
 import {
+  Archive,
+  ArchiveRestore,
+  BarChart3,
   Check,
-  Copy,
+  ChevronDown,
+  ChevronUp,
   Edit3,
   GitCompareArrows,
   History,
+  Layers,
   MoreHorizontal,
   Pin,
   Play,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   StopCircle,
   Terminal,
   Trash2,
@@ -34,17 +40,20 @@ import type { HistoryTabId } from "../lib/urlState";
 import { formatSessionShortLabel, formatTargetIdentity } from "../lib/historyDisplay";
 import { cn, fmtNum, fmtTimestamp, shortId } from "../lib/utils";
 import { Button } from "../components/ui/button";
+import { Card, CardDescription, CardHeader, CardTitle } from "../components/ui/card";
+import { EmptyState } from "../components/ui/empty-state";
 import { Input, Label } from "../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
+import { Badge } from "../components/ui/badge";
 import {
-  Badge,
   Sheet,
   SheetContent,
   SheetDescription,
   SheetHeader,
   SheetTitle,
 } from "../components/ui/sheet";
+import { PlotMetricsFrame } from "../components/PlotMetricsFrame";
 
 interface HistoryViewProps {
   activeTab: HistoryTabId;
@@ -72,6 +81,8 @@ interface HistoryViewProps {
   selectedBaseSession: ServiceSession | null;
   selectedCandSession: ServiceSession | null;
   onOpenCompare: () => void;
+  onClearBase?: () => void;
+  onClearCand?: () => void;
   onOpenJobConsole: (jobId: string) => void;
   onCancelJob: (jobId: string) => Promise<void>;
   onSelectJobAsBase: (job: JobRecord) => void;
@@ -79,7 +90,13 @@ interface HistoryViewProps {
   onReuseJobConfig: (jobId: string) => Promise<void>;
   onUpdateJobMeta: (
     jobId: string,
-    patch: { name?: string; notes?: string }
+    patch: {
+      name?: string;
+      notes?: string;
+      model?: string | null;
+      revision?: string | null;
+      archived?: boolean;
+    }
   ) => Promise<void>;
   onDeleteJob: (job: JobRecord) => void;
   onSelectAsBase: (sessionId: string, session?: ServiceSession) => void;
@@ -87,7 +104,13 @@ interface HistoryViewProps {
   onPinBaseline: (sessionId: string) => Promise<void>;
   onUpdateSessionMeta: (
     sessionId: string,
-    patch: { name?: string; notes?: string; revision?: string | null }
+    patch: {
+      name?: string;
+      notes?: string;
+      model?: string | null;
+      revision?: string | null;
+      archived?: boolean;
+    }
   ) => Promise<void>;
   onDeleteSession: (session: ServiceSession) => void;
   onJumpToComparePair: (
@@ -105,9 +128,9 @@ function cleanFilters<T extends object>(obj: T): T {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(obj)) {
     const trimmed = typeof v === "string" ? v.trim() : "";
-    if (trimmed && trimmed !== ALL_VAL) {
-      out[k] = trimmed;
-    }
+    if (!trimmed || trimmed === ALL_VAL) continue;
+    if (k === "archived" && trimmed === "active") continue;
+    out[k] = trimmed;
   }
   return out as T;
 }
@@ -138,6 +161,8 @@ export function HistoryView({
   selectedBaseSession,
   selectedCandSession,
   onOpenCompare,
+  onClearBase,
+  onClearCand,
   onOpenJobConsole,
   onCancelJob,
   onSelectJobAsBase,
@@ -159,6 +184,16 @@ export function HistoryView({
   const [revDraft, setRevDraft] = React.useState(activeFilters.revision || "");
   const statusFilter = activeFilters.status || ALL_VAL;
   const typeFilter = activeTab === "jobs" ? jobFilters.job_type || ALL_VAL : ALL_VAL;
+  const archivedFilter = activeFilters.archived || "active";
+  // Secondary filters (archived / model / revision) stay folded away until needed.
+  const [moreOpen, setMoreOpen] = React.useState(
+    () =>
+      archivedFilter !== "active" || Boolean(modelDraft.trim()) || Boolean(revDraft.trim())
+  );
+  const extraFilterCount =
+    (archivedFilter !== "active" ? 1 : 0) +
+    (modelDraft.trim() ? 1 : 0) +
+    (revDraft.trim() ? 1 : 0);
 
   const [reusingJobId, setReusingJobId] = React.useState<string | null>(null);
   const [cancellingJobId, setCancellingJobId] = React.useState<string | null>(null);
@@ -180,12 +215,14 @@ export function HistoryView({
       revision?: string;
       status?: string;
       job_type?: string;
+      archived?: "active" | "archived" | "all";
     }) => {
       const qVal = overrides && "q" in overrides ? overrides.q : searchDraft;
       const mVal = overrides && "model" in overrides ? overrides.model : modelDraft;
       const rVal = overrides && "revision" in overrides ? overrides.revision : revDraft;
       const sVal = overrides && "status" in overrides ? overrides.status : statusFilter;
       const tVal = overrides && "job_type" in overrides ? overrides.job_type : typeFilter;
+      const aVal = overrides && "archived" in overrides ? overrides.archived : archivedFilter;
 
       if (activeTab === "jobs") {
         const next = cleanFilters<JobQueryFilters>({
@@ -194,6 +231,7 @@ export function HistoryView({
           revision: rVal,
           status: sVal,
           job_type: tVal,
+          archived: aVal,
         });
         if (JSON.stringify(next) !== JSON.stringify(jobFilters)) {
           onJobFiltersChange(next);
@@ -204,6 +242,7 @@ export function HistoryView({
           model: mVal,
           revision: rVal,
           status: sVal,
+          archived: aVal,
         });
         if (JSON.stringify(next) !== JSON.stringify(sessionFilters)) {
           onSessionFiltersChange(next);
@@ -217,6 +256,7 @@ export function HistoryView({
       revDraft,
       statusFilter,
       typeFilter,
+      archivedFilter,
       jobFilters,
       sessionFilters,
       onJobFiltersChange,
@@ -236,6 +276,7 @@ export function HistoryView({
       activeFilters.model ||
       activeFilters.revision ||
       activeFilters.status ||
+      (activeFilters.archived && activeFilters.archived !== "active") ||
       (activeTab === "jobs" && jobFilters.job_type) ||
       searchDraft.trim() ||
       modelDraft.trim() ||
@@ -257,6 +298,8 @@ export function HistoryView({
   const [editingJobId, setEditingJobId] = React.useState<string | null>(null);
   const [editJobName, setEditJobName] = React.useState("");
   const [editJobNotes, setEditJobNotes] = React.useState("");
+  const [editJobModel, setEditJobModel] = React.useState("");
+  const [editJobRev, setEditJobRev] = React.useState("");
   const [editJobBusy, setEditJobBusy] = React.useState(false);
 
   // Fallback popover state only for legacy browsers lacking native HTML Popover API
@@ -284,6 +327,7 @@ export function HistoryView({
   // Inline session edit state
   const [editingSid, setEditingSid] = React.useState<string | null>(null);
   const [editName, setEditName] = React.useState("");
+  const [editModel, setEditModel] = React.useState("");
   const [editRev, setEditRev] = React.useState("");
   const [editNotes, setEditNotes] = React.useState("");
   const [editBusy, setEditBusy] = React.useState(false);
@@ -296,6 +340,7 @@ export function HistoryView({
   const [trendGpuPrice, setTrendGpuPrice] = React.useState<string>("");
   const [trendCurrency, setTrendCurrency] = React.useState<string>("CNY");
   const [trendOpen, setTrendOpen] = React.useState(false);
+  const [plotCompareOpen, setPlotCompareOpen] = React.useState(false);
   const [trendLoading, setTrendLoading] = React.useState(false);
   const [trendError, setTrendError] = React.useState<string | null>(null);
   const [trendData, setTrendData] = React.useState<TrendResponse | null>(null);
@@ -397,12 +442,23 @@ export function HistoryView({
       await onUpdateJobMeta(jobId, {
         name: editJobName.trim(),
         notes: editJobNotes,
+        model: editJobModel.trim() ? editJobModel.trim() : null,
+        revision: editJobRev.trim() ? editJobRev.trim() : null,
       });
       setEditingJobId(null);
     } catch (err: any) {
       setActionError(`更新任务失败: ${err?.message || "请求异常"}`);
     } finally {
       setEditJobBusy(false);
+    }
+  };
+
+  const handleToggleJobArchive = async (j: JobRecord) => {
+    setActionError(null);
+    try {
+      await onUpdateJobMeta(j.job_id, { archived: !j.archived });
+    } catch (err: any) {
+      setActionError(`${j.archived ? "取消归档" : "归档"}失败: ${err?.message || "请求异常"}`);
     }
   };
 
@@ -413,13 +469,23 @@ export function HistoryView({
       await onUpdateSessionMeta(sid, {
         name: editName.trim() || undefined,
         notes: editNotes,
+        model: editModel.trim() ? editModel.trim() : null,
         revision: editRev.trim() ? editRev.trim() : null,
       });
       setEditingSid(null);
     } catch (err: any) {
-      setActionError(`更新会话失败: ${err?.message || "请求异常"}`);
+      setActionError(`更新记录失败: ${err?.message || "请求异常"}`);
     } finally {
       setEditBusy(false);
+    }
+  };
+
+  const handleToggleSessionArchive = async (s: ServiceSession) => {
+    setActionError(null);
+    try {
+      await onUpdateSessionMeta(s.session_id, { archived: !s.archived });
+    } catch (err: any) {
+      setActionError(`${s.archived ? "取消归档" : "归档"}失败: ${err?.message || "请求异常"}`);
     }
   };
 
@@ -440,13 +506,13 @@ export function HistoryView({
   return (
     <div className="flex flex-col gap-5">
       {/* Header & Filters Plane */}
-      <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]">
-        <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+      <Card className="divide-y divide-[var(--border)]">
+        <CardHeader>
           <div>
-            <h2 className="text-base font-bold m-0 text-[var(--text)]">任务与历史</h2>
-            <p className="text-xs text-[var(--text-muted)] m-0 mt-0.5">
-              查看排队与历史任务、复用配置复跑、管理离线/在线服务会话并直达版本对比
-            </p>
+            <CardTitle>任务与历史</CardTitle>
+            <CardDescription>
+              管理测试任务与模型版本记录
+            </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Tabs
@@ -457,10 +523,10 @@ export function HistoryView({
             >
               <TabsList aria-label="任务与历史视图切换">
                 <TabsTrigger value="jobs">
-                  任务队列与历史 ({jobs.length}{jobsHasMore ? "+" : ""})
+                  任务 ({jobs.length}{jobsHasMore ? "+" : ""})
                 </TabsTrigger>
                 <TabsTrigger value="sessions">
-                  服务会话账本 ({sessions.length}{sessionsHasMore ? "+" : ""})
+                  模型版本 ({sessions.length}{sessionsHasMore ? "+" : ""})
                 </TabsTrigger>
               </TabsList>
             </Tabs>
@@ -469,7 +535,7 @@ export function HistoryView({
               <span>发起测试</span>
             </Button>
           </div>
-        </div>
+        </CardHeader>
 
         <search aria-label="服务端筛选任务或会话">
           <form
@@ -555,37 +621,77 @@ export function HistoryView({
               </div>
             )}
 
-            <div className="w-40">
-              <Input
-                list="history-model-options"
-                aria-label="按精确模型名筛选"
-                placeholder="精确模型名 (可选)"
-                value={modelDraft}
-                onChange={(e) => setModelDraft(e.target.value)}
-                className="min-h-[32px] text-xs tabular-mono"
-              />
-              <datalist id="history-model-options">
-                {filterChoices.models.map((m) => (
-                  <option key={m} value={m} />
-                ))}
-              </datalist>
-            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-expanded={moreOpen}
+              onClick={() => setMoreOpen((v) => !v)}
+              className="text-xs"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+              <span>更多筛选</span>
+              {extraFilterCount > 0 && <Badge tone="brand">{extraFilterCount}</Badge>}
+              {moreOpen ? (
+                <ChevronUp className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+              )}
+            </Button>
 
-            <div className="w-44">
-              <Input
-                list="history-rev-options"
-                aria-label="按精确版本号筛选"
-                placeholder="精确版本号 (支持全库)"
-                value={revDraft}
-                onChange={(e) => setRevDraft(e.target.value)}
-                className="min-h-[32px] text-xs tabular-mono"
-              />
-              <datalist id="history-rev-options">
-                {filterChoices.revs.map((r) => (
-                  <option key={r} value={r} />
-                ))}
-              </datalist>
-            </div>
+            {moreOpen && (
+              <>
+                <div className="w-28">
+                  <Select
+                    value={archivedFilter}
+                    onValueChange={(v) =>
+                      applyFiltersNow({ archived: v as "active" | "archived" | "all" })
+                    }
+                  >
+                    <SelectTrigger aria-label="按归档状态筛选" className="min-h-[32px] text-xs py-1">
+                      <SelectValue placeholder="未归档" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="active">未归档</SelectItem>
+                      <SelectItem value="archived">已归档</SelectItem>
+                      <SelectItem value="all">全部记录</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="w-40">
+                  <Input
+                    list="history-model-options"
+                    aria-label="按精确模型名筛选"
+                    placeholder="精确模型名 (可选)"
+                    value={modelDraft}
+                    onChange={(e) => setModelDraft(e.target.value)}
+                    className="min-h-[32px] text-xs tabular-mono"
+                  />
+                  <datalist id="history-model-options">
+                    {filterChoices.models.map((m) => (
+                      <option key={m} value={m} />
+                    ))}
+                  </datalist>
+                </div>
+
+                <div className="w-44">
+                  <Input
+                    list="history-rev-options"
+                    aria-label="按精确版本号筛选"
+                    placeholder="精确版本号 (支持全库)"
+                    value={revDraft}
+                    onChange={(e) => setRevDraft(e.target.value)}
+                    className="min-h-[32px] text-xs tabular-mono"
+                  />
+                  <datalist id="history-rev-options">
+                    {filterChoices.revs.map((r) => (
+                      <option key={r} value={r} />
+                    ))}
+                  </datalist>
+                </div>
+              </>
+            )}
 
             {hasActiveFilters && (
               <Button
@@ -602,19 +708,49 @@ export function HistoryView({
           </form>
         </search>
 
-        {/* Pinned Current Baseline A & Candidate B Strip (visible on BOTH jobs and sessions tabs, R11 + F08) */}
+        {/* Pinned Current Baseline A & Candidate B Strip */}
         {(baseSessionId || candSessionId || baselineJobId || candidateJobId) && (
           <div className="px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-[var(--brand-soft)]/30 text-xs">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-semibold text-[var(--text-sec)]">当前对比选择：</span>
-              <Badge tone="neutral" className="tabular-mono">
-                基线 A：{selectedBaseSession ? formatSessionShortLabel(selectedBaseSession) : baseSessionId ? shortId(baseSessionId, 20) : "未选"}
-                {baselineJobId ? ` · 任务 ${shortId(baselineJobId, 14)}` : ""}
-              </Badge>
-              <Badge tone="brand" className="tabular-mono">
-                候选 B：{selectedCandSession ? formatSessionShortLabel(selectedCandSession) : candSessionId ? shortId(candSessionId, 20) : "未选"}
-                {candidateJobId ? ` · 任务 ${shortId(candidateJobId, 14)}` : ""}
-              </Badge>
+              <span className="font-semibold text-[var(--text-sec)]">当前对比：</span>
+              {(baseSessionId || baselineJobId) && (
+                <Badge tone="neutral" className="tabular-mono gap-1 pr-1">
+                  <span>
+                    基线 A：{selectedBaseSession ? formatSessionShortLabel(selectedBaseSession) : baseSessionId ? shortId(baseSessionId, 20) : "未选"}
+                    {baselineJobId ? ` · ${shortId(baselineJobId, 12)}` : ""}
+                  </span>
+                  {onClearBase && (
+                    <button
+                      type="button"
+                      aria-label="取消基线 A"
+                      title="取消基线 A"
+                      onClick={onClearBase}
+                      className="inline-flex h-4 w-4 items-center justify-center rounded hover:bg-black/10 dark:hover:bg-white/10 border-0 bg-transparent cursor-pointer p-0 text-current"
+                    >
+                      <X className="w-3 h-3" strokeWidth={2} aria-hidden="true" />
+                    </button>
+                  )}
+                </Badge>
+              )}
+              {(candSessionId || candidateJobId) && (
+                <Badge tone="brand" className="tabular-mono gap-1 pr-1">
+                  <span>
+                    候选 B：{selectedCandSession ? formatSessionShortLabel(selectedCandSession) : candSessionId ? shortId(candSessionId, 20) : "未选"}
+                    {candidateJobId ? ` · ${shortId(candidateJobId, 12)}` : ""}
+                  </span>
+                  {onClearCand && (
+                    <button
+                      type="button"
+                      aria-label="取消候选 B"
+                      title="取消候选 B"
+                      onClick={onClearCand}
+                      className="inline-flex h-4 w-4 items-center justify-center rounded hover:bg-black/10 dark:hover:bg-white/10 border-0 bg-transparent cursor-pointer p-0 text-current"
+                    >
+                      <X className="w-3 h-3" strokeWidth={2} aria-hidden="true" />
+                    </button>
+                  )}
+                </Badge>
+              )}
             </div>
             <Button type="button" variant="secondary" size="sm" onClick={onOpenCompare}>
               <GitCompareArrows className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
@@ -622,7 +758,7 @@ export function HistoryView({
             </Button>
           </div>
         )}
-      </div>
+      </Card>
 
       {actionError && (
         <div
@@ -638,7 +774,7 @@ export function HistoryView({
 
       {/* TAB 1: JOBS */}
       {activeTab === "jobs" && (
-        <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+        <Card className="overflow-hidden">
           {jobsError ? (
             <div className="p-6 text-center text-xs text-[var(--crimson)] flex flex-col items-center gap-2">
               <XCircle className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
@@ -648,22 +784,21 @@ export function HistoryView({
               </Button>
             </div>
           ) : jobs.length === 0 ? (
-            <div className="px-6 py-12 text-center">
-              <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-[10px] bg-[var(--surface-subtle)] text-[var(--brand)]">
-                <History className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
-              </div>
-              <h3 className="text-[15px] font-bold text-[var(--text)] m-0">
-                {jobsLoading
+            <EmptyState
+              icon={History}
+              title={
+                jobsLoading
                   ? "正在向服务端查询任务记录..."
                   : hasActiveFilters
                   ? "服务端未找到匹配的任务"
-                  : "暂无测试任务记录"}
-              </h3>
-              <p className="text-[13px] text-[var(--text-muted)] max-w-md mx-auto mt-1.5 mb-4">
-                {hasActiveFilters
+                  : "暂无测试任务记录"
+              }
+              description={
+                hasActiveFilters
                   ? "当前搜索或筛选条件在历史库中无匹配项，可放宽条件或清空筛选。"
-                  : "前往「发起测试」提交压测或正确性校验后，所有进度、日志与产出结果将持久保存在此。"}
-              </p>
+                  : "前往「发起测试」提交压测或正确性校验后，所有进度、日志与产出结果将持久保存在此。"
+              }
+            >
               {hasActiveFilters ? (
                 <Button type="button" variant="secondary" size="sm" onClick={handleClearFilters}>
                   <span>清空筛选</span>
@@ -674,7 +809,7 @@ export function HistoryView({
                   <span>去发起测试</span>
                 </Button>
               )}
-            </div>
+            </EmptyState>
           ) : (
             <>
               <div tabIndex={0} role="region" aria-label="任务历史列表" className="history-table-wrap">
@@ -813,34 +948,76 @@ export function HistoryView({
                             )}
                           </td>
                           <td className="py-2.5 px-2.5 min-w-0">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <span
-                                className="font-semibold text-[var(--text)] min-w-0 truncate"
-                                title={target.fullTitle}
-                              >
-                                {target.primary}
-                              </span>
-                              {target.revisionBadge && (
-                                <Badge
-                                  tone="brand"
-                                  className="shrink-0 tabular-mono px-1.5 py-0.5 text-[11px]"
-                                >
-                                  {target.revisionBadge}
-                                </Badge>
-                              )}
-                            </div>
-                            {target.metaParts.length > 0 && (
-                              <div
-                                className="text-[11px] text-[var(--text-muted)] tabular-mono truncate mt-0.5"
-                                title={target.metaParts.join(" · ")}
-                              >
-                                {target.metaParts.join(" · ")}
+                            {isEditingJob ? (
+                              <div className="flex flex-col gap-1.5 min-w-0">
+                                <Input
+                                  aria-label="编辑目标模型"
+                                  placeholder="目标模型 (可选)"
+                                  value={editJobModel}
+                                  onChange={(e) => setEditJobModel(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      void saveJobEdit(j.job_id);
+                                    } else if (e.key === "Escape") {
+                                      setEditingJobId(null);
+                                    }
+                                  }}
+                                  className="min-h-[30px] text-xs w-full min-w-0"
+                                />
+                                <Input
+                                  aria-label="编辑版本标识"
+                                  placeholder="版本标识 (可选)"
+                                  value={editJobRev}
+                                  onChange={(e) => setEditJobRev(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      void saveJobEdit(j.job_id);
+                                    } else if (e.key === "Escape") {
+                                      setEditingJobId(null);
+                                    }
+                                  }}
+                                  className="min-h-[28px] text-xs tabular-mono w-full min-w-0"
+                                />
                               </div>
+                            ) : (
+                              <>
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className="font-semibold text-[var(--text)] min-w-0 truncate"
+                                    title={target.fullTitle}
+                                  >
+                                    {target.primary}
+                                  </span>
+                                  {target.revisionBadge && (
+                                    <Badge
+                                      tone="brand"
+                                      className="shrink-0 tabular-mono px-1.5 py-0.5 text-[11px]"
+                                    >
+                                      {target.revisionBadge}
+                                    </Badge>
+                                  )}
+                                </div>
+                                {target.metaParts.length > 0 && (
+                                  <div
+                                    className="text-[11px] text-[var(--text-muted)] tabular-mono truncate mt-0.5"
+                                    title={target.metaParts.join(" · ")}
+                                  >
+                                    {target.metaParts.join(" · ")}
+                                  </div>
+                                )}
+                              </>
                             )}
                           </td>
                           <td className="py-2.5 px-2.5 min-w-0">
                             <div className="flex items-center gap-1.5 flex-wrap">
                               {renderJobOutcomeBadge(j)}
+                              {j.archived && (
+                                <Badge tone="neutral" className="text-[10.5px] px-1.5 py-0.5">
+                                  已归档
+                                </Badge>
+                              )}
                               {baselineJobId === j.job_id && (
                                 <Badge tone="neutral" className="text-[10.5px] px-1.5 py-0.5">
                                   基线 A
@@ -851,13 +1028,13 @@ export function HistoryView({
                                   候选 B
                                 </Badge>
                               )}
-                              {j.progress?.live_tps != null ? (
+                              {(j.progress?.live_tps ?? j.peak_output_tps) != null ? (
                                 <Badge
                                   tone="brand"
                                   className="tabular-mono font-bold text-[11px] px-1.5 py-0.5"
                                 >
                                   <Zap className="w-3 h-3" strokeWidth={2} aria-hidden="true" />
-                                  <span>{fmtNum(j.progress.live_tps, 1)} tok/s</span>
+                                  <span>{fmtNum(j.progress?.live_tps ?? j.peak_output_tps, 1)} tok/s</span>
                                 </Badge>
                               ) : (isActive || (pct > 0 && pct < 100)) && (
                                 <div className="inline-flex items-center gap-1.5">
@@ -879,6 +1056,17 @@ export function HistoryView({
                                   </span>
                                 </div>
                               )}
+                              {j.eval_summary?.slice(0, 2).map((ev) => (
+                                <Badge
+                                  key={ev.eval_id}
+                                  tone={ev.passed === false ? "danger" : "success"}
+                                  className="tabular-mono font-semibold text-[11px] px-1.5 py-0.5"
+                                  title={`${ev.suite_name}${ev.cases_count != null ? ` · ${ev.cases_count} 题` : ""}`}
+                                >
+                                  {ev.suite_name}{" "}
+                                  {ev.correct_rate != null ? `${fmtNum(ev.correct_rate * 100, 1)}%` : ev.status || "—"}
+                                </Badge>
+                              ))}
                             </div>
                             {j.error_message ? (
                               <div
@@ -943,6 +1131,8 @@ export function HistoryView({
                                       setEditingJobId(j.job_id);
                                       setEditJobName(j.name || "");
                                       setEditJobNotes(j.notes || "");
+                                      setEditJobModel(j.model || "");
+                                      setEditJobRev(j.revision || "");
                                     }}
                                   >
                                     <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
@@ -1018,11 +1208,12 @@ export function HistoryView({
                                                   : "bg-transparent text-[var(--text)] hover:bg-[var(--surface-subtle)]"
                                               )}
                                               onClick={() => {
-                                                onSelectJobAsBase(j);
+                                                if (baselineJobId === j.job_id) onClearBase?.();
+                                                else onSelectJobAsBase(j);
                                                 closeRowPopover(popoverId);
                                               }}
                                             >
-                                              <span>设为基线 A</span>
+                                              <span>{baselineJobId === j.job_id ? "取消基线 A" : "设为基线 A"}</span>
                                               {baselineJobId === j.job_id && (
                                                 <Check className="w-3.5 h-3.5 shrink-0" strokeWidth={2} aria-hidden="true" />
                                               )}
@@ -1036,11 +1227,12 @@ export function HistoryView({
                                                   : "bg-transparent text-[var(--text)] hover:bg-[var(--surface-subtle)]"
                                               )}
                                               onClick={() => {
-                                                onSelectJobAsCand(j);
+                                                if (candidateJobId === j.job_id) onClearCand?.();
+                                                else onSelectJobAsCand(j);
                                                 closeRowPopover(popoverId);
                                               }}
                                             >
-                                              <span>设为候选 B</span>
+                                              <span>{candidateJobId === j.job_id ? "取消候选 B" : "设为候选 B"}</span>
                                               {candidateJobId === j.job_id && (
                                                 <Check className="w-3.5 h-3.5 shrink-0" strokeWidth={2} aria-hidden="true" />
                                               )}
@@ -1060,6 +1252,28 @@ export function HistoryView({
                                           <RotateCcw className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                                           <span>复用配置复跑</span>
                                         </button>
+                                        {!isActive && (
+                                          <button
+                                            type="button"
+                                            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[6px] border-0 bg-transparent text-[var(--text)] hover:bg-[var(--surface-subtle)] cursor-pointer text-left transition-colors"
+                                            onClick={() => {
+                                              closeRowPopover(popoverId);
+                                              void handleToggleJobArchive(j);
+                                            }}
+                                          >
+                                            {j.archived ? (
+                                              <>
+                                                <ArchiveRestore className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                                                <span>取消归档</span>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <Archive className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                                                <span>归档</span>
+                                              </>
+                                            )}
+                                          </button>
+                                        )}
                                       </div>
                                     </div>
                                   )}
@@ -1093,12 +1307,12 @@ export function HistoryView({
               </div>
             </>
           )}
-        </div>
+        </Card>
       )}
 
       {/* TAB 2: SESSIONS */}
       {activeTab === "sessions" && (
-        <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+        <Card className="overflow-hidden">
           {sessionsError ? (
             <div className="p-6 text-center text-xs text-[var(--crimson)] flex flex-col items-center gap-2">
               <XCircle className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
@@ -1108,20 +1322,23 @@ export function HistoryView({
               </Button>
             </div>
           ) : sessions.length === 0 ? (
-            <div className="px-6 py-12 text-center text-xs text-[var(--text-muted)] flex flex-col items-center gap-2.5">
-              <span>
-                {sessionsLoading
+            <EmptyState
+              icon={Layers}
+              title={
+                sessionsLoading
                   ? "正在向服务端查询历史会话..."
                   : hasActiveFilters
                   ? "当前筛选条件下服务端无匹配会话。"
-                  : "暂无服务会话记录"}
-              </span>
+                  : "暂无服务会话记录"
+              }
+              description="每次推理服务上线会自动建立一个会话，压测与正确性校验结果都会归档到对应会话。"
+            >
               {hasActiveFilters && !sessionsLoading && (
                 <Button type="button" variant="secondary" size="sm" onClick={handleClearFilters}>
                   清空筛选
                 </Button>
               )}
-            </div>
+            </EmptyState>
           ) : (
             <>
               {/* A09 Multi-Session Trend Selection Strip */}
@@ -1173,6 +1390,16 @@ export function HistoryView({
                   />
                   <Button
                     type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={trendSelectedIds.length < 2}
+                    onClick={() => setPlotCompareOpen(true)}
+                  >
+                    <BarChart3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    <span>plot-metrics 对比 ({trendSelectedIds.length})</span>
+                  </Button>
+                  <Button
+                    type="button"
                     variant="primary"
                     size="sm"
                     disabled={trendSelectedIds.length < 2}
@@ -1206,9 +1433,9 @@ export function HistoryView({
                   <thead className="bg-[var(--surface-subtle)] text-[var(--text-muted)] text-[11px] uppercase tracking-wider border-b border-[var(--border)]">
                     <tr>
                       <th scope="col" className="py-2.5 pl-3 pr-1.5 text-center font-semibold">趋势</th>
-                      <th scope="col" className="py-2.5 px-2.5 text-left font-semibold">会话 / 模型与版本</th>
+                      <th scope="col" className="py-2.5 px-2.5 text-left font-semibold">模型与版本</th>
                       <th scope="col" className="py-2.5 px-2.5 text-left font-semibold">状态 / 时间</th>
-                      <th scope="col" className="py-2.5 px-2.5 text-right font-semibold">产出 / 峰值</th>
+                      <th scope="col" className="py-2.5 px-2.5 text-right font-semibold">吞吐 / 评测</th>
                       <th scope="col" className="py-2.5 pl-2.5 pr-4 text-right font-semibold">操作</th>
                     </tr>
                   </thead>
@@ -1219,6 +1446,7 @@ export function HistoryView({
                       const isCand = s.session_id === candSessionId;
                       const trendOrderIdx = trendSelectedIds.indexOf(s.session_id);
                       const isTrendChecked = trendOrderIdx >= 0;
+                      const sessPopoverId = `session-actions-${s.session_id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
                       const target = formatTargetIdentity(
                         {
                           name: s.name,
@@ -1256,12 +1484,12 @@ export function HistoryView({
                           <td className="py-2.5 px-2.5 min-w-0">
                             {isEditing ? (
                               <div className="flex flex-col gap-1.5 min-w-0">
-                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                                <div className="grid grid-cols-2 gap-1.5">
                                   <Input
-                                    aria-label="编辑会话名称"
-                                    placeholder="会话名称"
-                                    value={editName}
-                                    onChange={(e) => setEditName(e.target.value)}
+                                    aria-label="编辑目标模型"
+                                    placeholder="模型名 (可选)"
+                                    value={editModel}
+                                    onChange={(e) => setEditModel(e.target.value)}
                                     onKeyDown={(e) => {
                                       if (e.key === "Enter") {
                                         e.preventDefault();
@@ -1270,7 +1498,7 @@ export function HistoryView({
                                         setEditingSid(null);
                                       }
                                     }}
-                                    className="sm:col-span-2 min-h-[30px] text-xs w-full min-w-0"
+                                    className="min-h-[30px] text-xs w-full min-w-0"
                                   />
                                   <Input
                                     aria-label="编辑版本标识"
@@ -1284,25 +1512,42 @@ export function HistoryView({
                                         setEditingSid(null);
                                       }
                                     }}
-                                    placeholder="版本标识 (可留空)"
-                                    className="sm:col-span-1 min-h-[30px] text-xs tabular-mono w-full min-w-0"
+                                    placeholder="版本标识 (可选)"
+                                    className="min-h-[30px] text-xs tabular-mono w-full min-w-0"
                                   />
                                 </div>
-                                <Input
-                                  aria-label="编辑会话备注"
-                                  placeholder="备注 (可选)"
-                                  value={editNotes}
-                                  onChange={(e) => setEditNotes(e.target.value)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === "Enter") {
-                                      e.preventDefault();
-                                      void saveEdit(s.session_id);
-                                    } else if (e.key === "Escape") {
-                                      setEditingSid(null);
-                                    }
-                                  }}
-                                  className="min-h-[28px] text-xs w-full min-w-0"
-                                />
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  <Input
+                                    aria-label="编辑记录名称"
+                                    placeholder="显示名称"
+                                    value={editName}
+                                    onChange={(e) => setEditName(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        void saveEdit(s.session_id);
+                                      } else if (e.key === "Escape") {
+                                        setEditingSid(null);
+                                      }
+                                    }}
+                                    className="min-h-[28px] text-xs w-full min-w-0"
+                                  />
+                                  <Input
+                                    aria-label="编辑备注"
+                                    placeholder="备注 (可选)"
+                                    value={editNotes}
+                                    onChange={(e) => setEditNotes(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        void saveEdit(s.session_id);
+                                      } else if (e.key === "Escape") {
+                                        setEditingSid(null);
+                                      }
+                                    }}
+                                    className="min-h-[28px] text-xs w-full min-w-0"
+                                  />
+                                </div>
                               </div>
                             ) : (
                               <>
@@ -1314,6 +1559,11 @@ export function HistoryView({
                                     >
                                       <Pin className="w-3 h-3" strokeWidth={2} aria-hidden="true" />
                                       <span>默认基线</span>
+                                    </Badge>
+                                  )}
+                                  {s.archived && (
+                                    <Badge tone="neutral" className="shrink-0 px-1.5 py-0.5 text-[11px]">
+                                      已归档
                                     </Badge>
                                   )}
                                   {isBase && (
@@ -1375,6 +1625,28 @@ export function HistoryView({
                             <div className="font-bold tabular-mono text-[var(--text)] truncate">
                               {s.peak_output_tps != null ? `${fmtNum(s.peak_output_tps, 1)} tok/s` : "—"}
                             </div>
+                            {s.eval_brief && Object.keys(s.eval_brief).length > 0 && (
+                              <div className="mt-0.5 flex flex-col items-end gap-0.5">
+                                {Object.entries(s.eval_brief)
+                                  .slice(0, 2)
+                                  .map(([suiteName, ev]) => (
+                                    <span
+                                      key={ev.eval_id || suiteName}
+                                      className={cn(
+                                        "text-[11px] font-semibold tabular-mono truncate max-w-full",
+                                        ev.passed === false
+                                          ? "text-[var(--crimson)]"
+                                          : "text-[var(--emerald)]"
+                                      )}
+                                    >
+                                      {suiteName}{" "}
+                                      {ev.correct_rate != null
+                                        ? `${fmtNum(ev.correct_rate * 100, 1)}%`
+                                        : ev.status || "—"}
+                                    </span>
+                                  ))}
+                              </div>
+                            )}
                             <div className="text-[11px] text-[var(--text-muted)] tabular-mono mt-0.5">
                               {s.bench_count}B / {s.eval_count}E
                             </div>
@@ -1411,30 +1683,33 @@ export function HistoryView({
                                     variant={isBase ? "primary" : "secondary"}
                                     size="sm"
                                     className="min-h-[28px] px-2"
-                                    aria-label={`设为基线 A (${s.name})`}
-                                    onClick={() => onSelectAsBase(s.session_id, s)}
+                                    aria-label={isBase ? `取消基线 A (${s.name})` : `设为基线 A (${s.name})`}
+                                    title={isBase ? "点击取消基线 A" : "设为基线 A"}
+                                    onClick={() => (isBase ? onClearBase?.() : onSelectAsBase(s.session_id, s))}
                                   >
-                                    基线 A
+                                    {isBase ? "取消 A" : "基线 A"}
                                   </Button>
                                   <Button
                                     type="button"
                                     variant={isCand ? "primary" : "secondary"}
                                     size="sm"
                                     className="min-h-[28px] px-2"
-                                    aria-label={`设为候选 B (${s.name})`}
-                                    onClick={() => onSelectAsCand(s.session_id, s)}
+                                    aria-label={isCand ? `取消候选 B (${s.name})` : `设为候选 B (${s.name})`}
+                                    title={isCand ? "点击取消候选 B" : "设为候选 B"}
+                                    onClick={() => (isCand ? onClearCand?.() : onSelectAsCand(s.session_id, s))}
                                   >
-                                    候选 B
+                                    {isCand ? "取消 B" : "候选 B"}
                                   </Button>
                                   <Button
                                     type="button"
                                     variant="secondary"
                                     size="sm"
                                     className="min-h-[28px] px-2 gap-1"
-                                    aria-label={`编辑会话 ${s.name}`}
+                                    aria-label={`编辑记录 ${s.name}`}
                                     onClick={() => {
                                       setEditingSid(s.session_id);
                                       setEditName(s.name);
+                                      setEditModel(s.model || "");
                                       setEditRev(s.revision || "");
                                       setEditNotes(s.notes || "");
                                     }}
@@ -1442,30 +1717,88 @@ export function HistoryView({
                                     <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                                     <span>编辑</span>
                                   </Button>
-                                  {!s.is_baseline && (
-                                    <Button
-                                      variant="secondary"
-                                      size="icon"
-                                      className="min-h-[28px] min-w-[28px] w-7 p-0"
-                                      aria-label={`将 ${s.name} 设为平台默认基线`}
-                                      title="设为平台默认基线"
-                                      onClick={() => onPinBaseline(s.session_id)}
-                                    >
-                                      <Pin className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                    </Button>
-                                  )}
                                   <Button
                                     type="button"
                                     variant="danger"
                                     size="sm"
                                     className="min-h-[28px] px-2 gap-1"
-                                    aria-label={`删除历史会话 ${s.name}`}
-                                    title="永久删除历史会话"
+                                    aria-label={`删除记录 ${s.name}`}
+                                    title="永久删除记录"
                                     onClick={() => onDeleteSession(s)}
                                   >
                                     <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                                     <span>删除</span>
                                   </Button>
+                                  <Button
+                                    type="button"
+                                    variant="secondary"
+                                    size="sm"
+                                    className="min-h-[28px] w-7 px-0"
+                                    aria-label="更多操作"
+                                    title="更多操作（设为默认基线 / 归档）"
+                                    {...(supportsNativePopover
+                                      ? ({ popoverTarget: sessPopoverId } as any)
+                                      : {
+                                          "aria-expanded": fallbackPopoverId === sessPopoverId,
+                                          onClick: () =>
+                                            setFallbackPopoverId((prev) =>
+                                              prev === sessPopoverId ? null : sessPopoverId
+                                            ),
+                                        })}
+                                  >
+                                    <MoreHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                  </Button>
+                                  {(supportsNativePopover || fallbackPopoverId === sessPopoverId) && (
+                                    <div
+                                      id={sessPopoverId}
+                                      {...(supportsNativePopover
+                                        ? ({ popover: "auto" } as any)
+                                        : { role: "region" })}
+                                      aria-label="更多版本记录操作"
+                                      className={cn(
+                                        supportsNativePopover
+                                          ? "row-action-popover"
+                                          : "row-action-popover-fallback",
+                                        "text-left"
+                                      )}
+                                    >
+                                      <div className="flex flex-col gap-0.5 text-xs">
+                                        {!s.is_baseline && (
+                                          <button
+                                            type="button"
+                                            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[6px] border-0 bg-transparent text-[var(--text)] hover:bg-[var(--surface-subtle)] cursor-pointer text-left transition-colors"
+                                            onClick={() => {
+                                              closeRowPopover(sessPopoverId);
+                                              void onPinBaseline(s.session_id);
+                                            }}
+                                          >
+                                            <Pin className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                                            <span>设为默认基线</span>
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[6px] border-0 bg-transparent text-[var(--text)] hover:bg-[var(--surface-subtle)] cursor-pointer text-left transition-colors"
+                                          onClick={() => {
+                                            closeRowPopover(sessPopoverId);
+                                            void handleToggleSessionArchive(s);
+                                          }}
+                                        >
+                                          {s.archived ? (
+                                            <>
+                                              <ArchiveRestore className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                                              <span>取消归档</span>
+                                            </>
+                                          ) : (
+                                            <>
+                                              <Archive className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                                              <span>归档</span>
+                                            </>
+                                          )}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
                                 </>
                               )}
                             </div>
@@ -1496,11 +1829,11 @@ export function HistoryView({
               </div>
             </>
           )}
-        </div>
+        </Card>
       )}
       {/* A09 MULTI-VERSION TREND SHEET */}
       <Sheet open={trendOpen} onOpenChange={setTrendOpen}>
-        <SheetContent side="right" className="max-w-4xl">
+        <SheetContent className="max-w-4xl">
           <SheetHeader>
             <SheetTitle>多版本历史趋势分析</SheetTitle>
             <SheetDescription>
@@ -1821,6 +2154,52 @@ export function HistoryView({
                     </div>
                   );
                 })}
+              </>
+            )}
+          </div>
+        </SheetContent>
+      </Sheet>
+
+      {/* MULTI-SESSION PLOT-METRICS SHEET */}
+      <Sheet open={plotCompareOpen} onOpenChange={setPlotCompareOpen}>
+        <SheetContent className="max-w-6xl">
+          <SheetHeader>
+            <SheetTitle>多会话 plot-metrics 性能对比</SheetTitle>
+            <SheetDescription>
+              复用 aib plot-metrics 交互引擎对比已勾选的多个服务会话，支持基线切换、Pareto 前沿、SLO 阈值线及独立 HTML 导出。
+            </SheetDescription>
+          </SheetHeader>
+          <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4 text-xs">
+            {trendSelectedIds.length >= 2 && (
+              <>
+                <div className="max-w-sm">
+                  <Label className="mb-1 block">基线参考会话 (Baseline)</Label>
+                  <Select
+                    value={trendBaselineId || trendSelectedIds[0] || ""}
+                    onValueChange={(v) => setTrendBaselineId(v)}
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="选择基线会话" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {trendSelectedIds.map((sid, idx) => {
+                        const found = sessions.find((s) => s.session_id === sid);
+                        return (
+                          <SelectItem key={sid} value={sid}>
+                            #{idx + 1} · {found ? formatSessionShortLabel(found) : shortId(sid, 16)}
+                          </SelectItem>
+                        );
+                      })}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <PlotMetricsFrame
+                  sessionIds={trendSelectedIds}
+                  baselineSessionId={trendBaselineId || trendSelectedIds[0]}
+                  title="多会话 plot-metrics 性能对比"
+                  subtitle="复用 aib plot-metrics 交互引擎对比已勾选的多个服务会话"
+                />
               </>
             )}
           </div>

@@ -135,6 +135,7 @@ export interface ServiceSession {
   model?: string | null;
   revision?: string | null;
   is_baseline?: boolean;
+  archived?: boolean;
   labels?: Record<string, string>;
   server_info?: Record<string, any>;
   hardware_info?: Record<string, any>;
@@ -481,6 +482,16 @@ export interface JobStepReport {
   error?: string | null;
 }
 
+export interface JobEvalSummaryItem {
+  eval_id: string;
+  eval_type: string;
+  suite_name: string;
+  status?: string;
+  passed?: boolean | null;
+  correct_rate?: number | null;
+  cases_count?: number | null;
+}
+
 export interface JobRecord {
   job_id: string;
   session_id: string;
@@ -494,6 +505,7 @@ export interface JobRecord {
   status: "queued" | "running" | "succeeded" | "failed" | "cancelled" | string;
   result_status?: "ok" | "partial" | "error" | null | string;
   result_passed?: boolean | null;
+  archived?: boolean;
   progress?: {
     stage?: string;
     pct?: number;
@@ -510,6 +522,8 @@ export interface JobRecord {
   params_summary?: Record<string, any>;
   run_ids?: string[];
   eval_ids?: string[];
+  eval_summary?: JobEvalSummaryItem[];
+  peak_output_tps?: number | null;
   logs_text?: string;
   has_logs?: boolean;
   error_message?: string | null;

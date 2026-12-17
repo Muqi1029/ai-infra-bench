@@ -42,6 +42,7 @@ export function fetchLiveTargets(
 
 export interface SessionQueryFilters {
   status?: string;
+  archived?: "active" | "archived" | "all";
   model?: string;
   revision?: string;
   cluster?: string;
@@ -51,6 +52,7 @@ export interface SessionQueryFilters {
 export interface JobQueryFilters {
   session_id?: string;
   status?: string;
+  archived?: "active" | "archived" | "all";
   job_type?: string;
   model?: string;
   revision?: string;
@@ -131,7 +133,13 @@ export function cancelJobById(jobId: string): Promise<JobRecord> {
 
 export function patchJob(
   jobId: string,
-  body: { name?: string; notes?: string }
+  body: {
+    name?: string;
+    notes?: string;
+    archived?: boolean;
+    model?: string | null;
+    revision?: string | null;
+  }
 ): Promise<JobRecord> {
   return api<JobRecord>(`/api/jobs/${encodeURIComponent(jobId)}`, {
     method: "PATCH",
@@ -203,6 +211,35 @@ export function buildCompareExportUrl(
   )}`;
 }
 
+export interface PlotMetricsUrlParams {
+  sessionIds: string[];
+  baselineJobId?: string | null;
+  candidateJobId?: string | null;
+  baselineSessionId?: string | null;
+  workload?: string | null;
+  stat?: CompareStat;
+  embed?: boolean;
+  theme?: "light" | "dark";
+  download?: boolean;
+  frameId?: string | null;
+}
+
+export function buildPlotMetricsUrl(params: PlotMetricsUrlParams): string {
+  const cleanIds = params.sessionIds.map((s) => s.trim()).filter(Boolean);
+  return `/api/compare/plot-metrics${buildQuery({
+    sessions: cleanIds.join(","),
+    baseline_job_id: params.baselineJobId,
+    candidate_job_id: params.candidateJobId,
+    baseline: params.baselineSessionId,
+    workload: params.workload,
+    stat: params.stat || "p95",
+    embed: params.embed ? "1" : null,
+    theme: params.theme || null,
+    download: params.download ? "1" : null,
+    frame_id: params.frameId || null,
+  })}`;
+}
+
 export function fetchEvalCases(
   evalId: string,
   params: {
@@ -237,9 +274,10 @@ export function patchSession(
     name?: string;
     notes?: string;
     revision?: string | null;
-    model?: string;
+    model?: string | null;
     labels?: Record<string, string>;
     is_baseline?: boolean;
+    archived?: boolean;
   }
 ): Promise<ServiceSession> {
   return api<ServiceSession>(`/api/sessions/${encodeURIComponent(sessionId)}`, {

@@ -1,20 +1,9 @@
 import * as React from "react";
 import {
   Activity,
-  Check,
-  Copy,
-  ExternalLink,
-  Gauge,
   GitCompareArrows,
   History,
-  Menu,
-  Moon,
   Play,
-  RefreshCw,
-  StopCircle,
-  Sun,
-  Terminal,
-  Zap,
 } from "lucide-react";
 import type {
   JobRecord,
@@ -58,18 +47,11 @@ import {
   type PagedLoadMode,
 } from "./lib/pagedQuery";
 import { useCompareState } from "./lib/useCompareState";
-import { cn, fmtNum } from "./lib/utils";
 import { Button } from "./components/ui/button";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select";
-import {
-  Badge,
-  ConfirmDialog,
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from "./components/ui/sheet";
+import { ConfirmDialog } from "./components/ui/sheet";
+import { AppHeader } from "./components/AppHeader";
+import { CliSheet } from "./components/CliSheet";
+import { JobConsoleSheet } from "./components/JobConsoleSheet";
 import { MonitorView } from "./views/MonitorView";
 import { LaunchView } from "./views/LaunchView";
 import { HistoryView } from "./views/HistoryView";
@@ -81,7 +63,6 @@ export function App() {
   const [view, setView] = React.useState<ViewId>(initialUrl.view);
   const [compareTab, setCompareTab] = React.useState<CompareTabId>(initialUrl.compareTab);
   const [historyTab, setHistoryTab] = React.useState<HistoryTabId>(initialUrl.historyTab);
-  const [mobileNavOpen, setMobileNavOpen] = React.useState(false);
 
   // Platform & SSE state
   const [info, setInfo] = React.useState<PlatformInfo>({});
@@ -145,13 +126,10 @@ export function App() {
 
   // Drawers & Dialogs
   const [cliSheetOpen, setCliSheetOpen] = React.useState(false);
-  const [copiedCmd, setCopiedCmd] = React.useState(false);
-  const [copiedLogs, setCopiedLogs] = React.useState(false);
   const [jobConsoleOpen, setJobConsoleOpen] = React.useState(Boolean(initialUrl.job));
   const [selectedJobId, setSelectedJobId] = React.useState<string | null>(initialUrl.job);
   const [inspectedJobDetail, setInspectedJobDetail] = React.useState<JobRecord | null>(null);
   const [inspectedJobError, setInspectedJobError] = React.useState<string | null>(null);
-  const logPreRef = React.useRef<HTMLPreElement>(null);
 
   const [confirmState, setConfirmState] = React.useState<{
     open: boolean;
@@ -229,13 +207,19 @@ export function App() {
     if (parsed.job) {
       setSelectedJobId(parsed.job);
       setJobConsoleOpen(true);
+    } else {
+      setJobConsoleOpen(false);
     }
+    setUrlEvalId(parsed.evalId);
+    setUrlEvalChange(parsed.change);
     if (parsed.evalId) {
       setInitialEvalInspect({
         evalId: parsed.evalId,
         change: parsed.change || "all",
         key: Date.now(),
       });
+    } else {
+      setInitialEvalInspect(null);
     }
   }, []);
 
@@ -266,6 +250,8 @@ export function App() {
     refreshCompare,
     selectBase,
     selectCand,
+    clearBase,
+    clearCand,
     selectBaseWithJob,
     selectCandWithJob,
     swapSessions,
@@ -687,12 +673,6 @@ export function App() {
 
   const inspectedJob = inspectedJobDetail || jobs.find((j) => j.job_id === selectedJobId) || jobs[0] || null;
 
-  React.useEffect(() => {
-    if (jobConsoleOpen && logPreRef.current) {
-      logPreRef.current.scrollTop = logPreRef.current.scrollHeight;
-    }
-  }, [jobConsoleOpen, inspectedJob?.logs_text]);
-
   const handleRefreshAll = async () => {
     await Promise.allSettled([
       loadPlatformInfo(),
@@ -832,273 +812,28 @@ export function App() {
   const sseLabel =
     sseState === "connected" ? "实时在线" : sseState === "reconnecting" ? "断线重连中" : "已断开";
 
-  const renderRailContent = (inSheet = false) => (
-    <div className="flex h-full flex-col justify-between bg-[var(--rail-bg)] text-[var(--rail-text)] select-none">
-      <div>
-        <div className="px-4 pt-4 pb-3.5 border-b border-[var(--rail-border)]">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] bg-[var(--rail-accent)] text-[#06283d]">
-              <Gauge className="w-4 h-4" strokeWidth={2.2} aria-hidden="true" />
-            </div>
-            <div className="min-w-0">
-              {inSheet ? (
-                <div className="text-[13.5px] font-bold tracking-tight truncate">
-                  AI Infra Bench Studio
-                </div>
-              ) : (
-                <h1 className="text-[13.5px] font-bold tracking-tight m-0 truncate">
-                  AI Infra Bench Studio
-                </h1>
-              )}
-              <div className="flex items-center gap-1.5 mt-0.5 text-[11px] text-[var(--rail-muted)] whitespace-nowrap">
-                <span className="truncate max-w-[90px] tabular-mono">v{info.version || "aib"}</span>
-                <span>·</span>
-                <span className="inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap">
-                  <span
-                    className={cn(
-                      "inline-block w-1.5 h-1.5 rounded-full shrink-0",
-                      sseState === "connected"
-                        ? "bg-[#34d399] sse-live-dot"
-                        : sseState === "reconnecting"
-                        ? "bg-[#fbbf24]"
-                        : "bg-[#f87171]"
-                    )}
-                    aria-hidden="true"
-                  />
-                  <span>{sseLabel}</span>
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <nav aria-label="主工作区导航" className="p-2.5 flex flex-col gap-1">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = view === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                aria-current={active ? "page" : undefined}
-                onClick={() => {
-                  setView(item.id);
-                  if (inSheet) setMobileNavOpen(false);
-                }}
-                className={cn(
-                  "relative flex w-full items-center justify-between gap-2 rounded-[8px] px-3 py-2.5 text-[13px] font-semibold cursor-pointer transition-colors text-left border-0",
-                  active
-                    ? "bg-[var(--rail-surface)] text-white"
-                    : "bg-transparent text-[var(--rail-muted)] hover:bg-[var(--rail-surface)]/60 hover:text-white"
-                )}
-              >
-                {active && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-[var(--rail-accent)]"
-                  />
-                )}
-                <span className="inline-flex items-center gap-2.5">
-                  <Icon
-                    className={cn("w-4 h-4 shrink-0", active ? "text-[var(--rail-accent)]" : "")}
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                  <span>{item.label}</span>
-                </span>
-                {item.count != null && (
-                  <span
-                    className={cn(
-                      "rounded-full px-2 py-0.5 text-[11px] tabular-mono",
-                      active
-                        ? "bg-[#38bdf8]/20 text-[var(--rail-accent)]"
-                        : "bg-white/8 text-[var(--rail-muted)]"
-                    )}
-                  >
-                    {item.count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
-      </div>
-
-      {/* Rail Footer: Active Job Status Trigger + Theme/Refresh Controls */}
-      <div className="p-3 border-t border-[var(--rail-border)] flex flex-col gap-2.5">
-        {activeJob ? (
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedJobId(activeJob.job_id);
-              setJobConsoleOpen(true);
-              if (inSheet) setMobileNavOpen(false);
-            }}
-            className="w-full rounded-[8px] border border-[#38bdf8]/40 bg-[#38bdf8]/10 px-3 py-2 text-left cursor-pointer hover:bg-[#38bdf8]/16 transition-colors"
-          >
-            <div className="flex items-center justify-between text-[11.5px] font-semibold text-[#e0f2fe]">
-              <span className="inline-flex items-center gap-1.5">
-                <Terminal className="w-3.5 h-3.5 text-[#38bdf8]" strokeWidth={1.75} aria-hidden="true" />
-                <span>任务运行中</span>
-              </span>
-              <span className="tabular-mono">{activeJob.progress?.pct ?? 0}%</span>
-            </div>
-            {activeJob.progress?.live_tps != null && (
-              <div className="mt-1.5 flex items-center justify-between rounded-[6px] bg-[#0ea5e9]/15 px-2 py-1 text-[#7dd3fc]">
-                <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wide">
-                  <Zap className="w-3 h-3 text-[#38bdf8]" strokeWidth={2} aria-hidden="true" />
-                  <span>实时 TPS</span>
-                </span>
-                <span className="text-sm font-extrabold tabular-mono text-[#e0f2fe]">
-                  {fmtNum(activeJob.progress.live_tps, 1)}{" "}
-                  <span className="text-[10.5px] font-medium text-[#7dd3fc]">tok/s</span>
-                </span>
-              </div>
-            )}
-            <div className="mt-1.5 h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
-              <div
-                className="h-full bg-[#38bdf8] transition-all duration-200"
-                style={{ width: `${activeJob.progress?.pct ?? 0}%` }}
-              />
-            </div>
-            <div className="mt-1 text-[11px] text-[var(--rail-muted)] tabular-mono truncate">
-              {activeJob.progress?.stage || activeJob.job_type}
-            </div>
-          </button>
-        ) : jobs.length > 0 ? (
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedJobId(jobs[0].job_id);
-              setJobConsoleOpen(true);
-              if (inSheet) setMobileNavOpen(false);
-            }}
-            className="flex w-full items-center justify-between rounded-[8px] border border-[var(--rail-border)] bg-[var(--rail-surface)]/50 px-3 py-2 text-xs text-[var(--rail-muted)] hover:text-white cursor-pointer transition-colors"
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <Terminal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-              <span>最近任务日志</span>
-            </span>
-            <span className="tabular-mono text-[11px]">{jobs[0].status}</span>
-          </button>
-        ) : null}
-
-        {grafanaBaseUrl && (
-          <a
-            href={`${grafanaBaseUrl}/d/sglang-dashboard/sglang-overview?orgId=1&refresh=5s`}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="flex items-center justify-between rounded-[8px] border border-[var(--rail-border)] px-3 py-1.5 text-xs font-medium text-[var(--rail-muted)] hover:text-white hover:bg-[var(--rail-surface)] no-underline transition-colors"
-          >
-            <span>Grafana 监控大盘</span>
-            <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-          </a>
-        )}
-
-        <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            onClick={handleRefreshAll}
-            className="inline-flex items-center justify-center gap-1.5 min-h-[34px] rounded-[7px] border border-[var(--rail-border)] bg-transparent text-xs font-semibold text-[var(--rail-muted)] hover:text-white hover:bg-[var(--rail-surface)] cursor-pointer transition-colors"
-          >
-            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-            <span>刷新</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={toggleTheme}
-            className="inline-flex items-center justify-center gap-1.5 min-h-[34px] rounded-[7px] border border-[var(--rail-border)] bg-transparent text-xs font-semibold text-[var(--rail-muted)] hover:text-white hover:bg-[var(--rail-surface)] cursor-pointer transition-colors"
-          >
-            {renderedDark ? (
-              <>
-                <Sun className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                <span>浅色</span>
-              </>
-            ) : (
-              <>
-                <Moon className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                <span>深色</span>
-              </>
-            )}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-
   return (
-    <div className="min-h-screen flex flex-col lg:flex-row bg-[var(--bg)] text-[var(--text)]">
-      {/* Desktop Fixed Rail */}
-      <aside className="hidden lg:block lg:w-[228px] lg:shrink-0 lg:sticky lg:top-0 lg:h-screen border-r border-[var(--rail-border)]">
-        {renderRailContent(false)}
-      </aside>
-
-      {/* Mobile Compact Header */}
-      <header className="lg:hidden sticky top-0 z-30 flex items-center justify-between gap-2 px-3.5 h-13 bg-[var(--rail-bg)] text-[var(--rail-text)] border-b border-[var(--rail-border)]">
-        <div className="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
-            aria-label="打开工作区导航"
-            onClick={() => setMobileNavOpen(true)}
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[7px] text-[var(--rail-text)] hover:bg-[var(--rail-surface)] cursor-pointer border-0 bg-transparent"
-          >
-            <Menu className="w-4.5 h-4.5" strokeWidth={1.75} aria-hidden="true" />
-          </button>
-          <span className="text-sm font-bold truncate">AI Infra Bench Studio</span>
-          <span className="inline-flex items-center gap-1 text-[11px] text-[var(--rail-muted)] shrink-0">
-            <span
-              className={cn(
-                "inline-block w-1.5 h-1.5 rounded-full shrink-0",
-                sseState === "connected" ? "bg-[#34d399] sse-live-dot" : "bg-[#fbbf24]"
-              )}
-              aria-hidden="true"
-            />
-            <span>{sseState === "connected" ? "在线" : "重连"}</span>
-          </span>
-        </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          {jobs.length > 0 && (
-            <button
-              type="button"
-              aria-label="打开任务实时控制台"
-              onClick={() => {
-                setSelectedJobId((activeJob || jobs[0]).job_id);
-                setJobConsoleOpen(true);
-              }}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-[7px] text-[var(--rail-muted)] hover:text-white border border-[var(--rail-border)] bg-transparent cursor-pointer"
-            >
-              <Terminal className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            </button>
-          )}
-          <button
-            type="button"
-            aria-label="切换明暗主题"
-            onClick={toggleTheme}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-[7px] text-[var(--rail-muted)] hover:text-white border border-[var(--rail-border)] bg-transparent cursor-pointer"
-          >
-            {renderedDark ? (
-              <Sun className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            ) : (
-              <Moon className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            )}
-          </button>
-        </div>
-      </header>
-
-      {/* Mobile Navigation Drawer */}
-      <Sheet open={mobileNavOpen} onOpenChange={setMobileNavOpen}>
-        <SheetContent side="left" className="p-0 w-[250px]">
-          <SheetTitle className="sr-only">工作台导航菜单</SheetTitle>
-          <SheetDescription className="sr-only">
-            切换服务监控、发起测试、任务与历史和版本对比视图
-          </SheetDescription>
-          {renderRailContent(true)}
-        </SheetContent>
-      </Sheet>
+    <div className="min-h-screen flex flex-col bg-[var(--bg)] text-[var(--text)]">
+      <AppHeader
+        view={view}
+        items={navItems}
+        sseState={sseState}
+        activeJob={activeJob}
+        jobs={jobs}
+        grafanaBaseUrl={grafanaBaseUrl}
+        renderedDark={renderedDark}
+        onNavigate={(id) => setView(id)}
+        onOpenJob={(jobId) => {
+          setSelectedJobId(jobId);
+          setJobConsoleOpen(true);
+        }}
+        onRefresh={handleRefreshAll}
+        onToggleTheme={toggleTheme}
+      />
 
       {/* Main Work Canvas */}
-      <main className="flex-1 min-w-0 p-4 sm:p-6 max-w-[1480px]">
+      <main className="w-full flex-1 mx-auto max-w-[1480px] px-4 py-5 sm:px-6">
+
         {sseState !== "connected" && (
           <div
             role="status"
@@ -1206,6 +941,8 @@ export function App() {
             selectedBaseSession={selectedBaseSession}
             selectedCandSession={selectedCandSession}
             onOpenCompare={() => setView("compare")}
+            onClearBase={clearBase}
+            onClearCand={clearCand}
             onOpenJobConsole={(jobId) => {
               setSelectedJobId(jobId);
               setJobConsoleOpen(true);
@@ -1233,7 +970,12 @@ export function App() {
               if (selectedJobId === jobId) {
                 setInspectedJobDetail((prev) => (prev ? { ...prev, ...updated } : updated));
               }
-              await loadJobs("refresh_head");
+              await Promise.all([
+                loadJobs("refresh_head"),
+                patch.model !== undefined || patch.revision !== undefined
+                  ? loadSessions("refresh_head")
+                  : Promise.resolve(),
+              ]);
             }}
             onDeleteJob={handleRequestDeleteJob}
             onSelectAsBase={(sid, sessObj) => {
@@ -1258,7 +1000,7 @@ export function App() {
             onUpdateSessionMeta={async (sid, patch) => {
               const updated = await patchSession(sid, patch);
               rememberSession(updated);
-              await loadSessions("refresh_head");
+              await Promise.all([loadSessions("refresh_head"), loadJobs("refresh_head")]);
               if (sid === baseSessionId || sid === candSessionId) {
                 refreshCompare();
               }
@@ -1306,6 +1048,7 @@ export function App() {
             onRetryCompare={() => refreshCompare()}
             onSelectBase={selectBase}
             onSelectCand={selectCand}
+            onClearCand={clearCand}
             onSwapSessions={swapSessions}
             onSelectJobs={selectJobs}
             onPinBaseline={async () => {
@@ -1325,389 +1068,41 @@ export function App() {
         )}
       </main>
 
-      {/* Right Slide-Over Sheet: CLI Auto-Registration & Monitoring Stack Status */}
-      <Sheet open={cliSheetOpen} onOpenChange={setCliSheetOpen}>
-        <SheetContent side="right" className="max-w-lg">
-          <SheetHeader>
-            <SheetTitle>GPU 服务自动注册命令与平台能力</SheetTitle>
-            <SheetDescription>
-              在推理节点启动命令前包裹此命令即可自动注册上线，进程退出自动下线归档
-            </SheetDescription>
-          </SheetHeader>
-          <div className="p-5 flex-1 overflow-y-auto flex flex-col gap-4">
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-semibold text-[var(--text-sec)]">启动包裹命令</span>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(autoRegCommand);
-                    setCopiedCmd(true);
-                    setTimeout(() => setCopiedCmd(false), 1500);
-                  }}
-                >
-                  {copiedCmd ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-[var(--emerald)]" strokeWidth={2} aria-hidden="true" />
-                      <span>已复制</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      <span>复制命令</span>
-                    </>
-                  )}
-                </Button>
-              </div>
-              <pre
-                tabIndex={0}
-                role="region"
-                aria-label="GPU 服务启动自动注册命令"
-                className="m-0 rounded-[8px] border border-[#1e293b] bg-[#0b1120] p-3.5 text-xs text-[#e2e8f0] overflow-x-auto whitespace-pre-wrap break-all tabular-mono"
-              >
-                <code>{autoRegCommand}</code>
-              </pre>
-            </div>
+      <CliSheet
+        open={cliSheetOpen}
+        onOpenChange={setCliSheetOpen}
+        command={autoRegCommand}
+        apiVersion={info.api_version || "1.0"}
+        hiddenStatesAvailable={info.capabilities?.eval_hidden_states !== false}
+        promBaseUrl={promBaseUrl}
+        grafanaBaseUrl={grafanaBaseUrl}
+      />
 
-            <div className="border-t border-[var(--border)] pt-4 flex flex-col gap-2 text-xs">
-              <div className="font-semibold text-[var(--text-sec)]">平台组件与 API 能力</div>
-              <div className="flex items-center justify-between py-1">
-                <span className="text-[var(--text-muted)]">Studio API 版本</span>
-                <Badge tone="brand" className="tabular-mono">
-                  v{info.api_version || "1.0"}
-                </Badge>
-              </div>
-              <div className="flex items-center justify-between py-1">
-                <span className="text-[var(--text-muted)]">Hidden States (numpy)</span>
-                <Badge tone={info.capabilities?.eval_hidden_states === false ? "warning" : "success"}>
-                  {info.capabilities?.eval_hidden_states === false ? "未安装可选依赖" : "可用"}
-                </Badge>
-              </div>
-              <div className="flex items-center justify-between py-1">
-                <span className="text-[var(--text-muted)]">Prometheus 时序采集</span>
-                {promBaseUrl ? (
-                  <a
-                    href={promBaseUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-semibold text-[var(--brand)] tabular-mono"
-                  >
-                    <span>{promBaseUrl}</span>
-                    <ExternalLink className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
-                  </a>
-                ) : (
-                  <Badge tone="neutral" className="tabular-mono">
-                    按需关闭 (--no-prometheus)
-                  </Badge>
-                )}
-              </div>
-              <div className="flex items-center justify-between py-1">
-                <span className="text-[var(--text-muted)]">Grafana 看板</span>
-                {grafanaBaseUrl ? (
-                  <a
-                    href={`${grafanaBaseUrl}/d/sglang-dashboard/sglang-overview?orgId=1&refresh=5s`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-semibold text-[var(--brand)] tabular-mono"
-                  >
-                    <span>{grafanaBaseUrl}</span>
-                    <ExternalLink className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
-                  </a>
-                ) : (
-                  <Badge tone="neutral" className="tabular-mono">
-                    未启用
-                  </Badge>
-                )}
-              </div>
-            </div>
-          </div>
-        </SheetContent>
-      </Sheet>
-
-      {/* Right Slide-Over Sheet: Live Job Console Drawer */}
-      <Sheet open={jobConsoleOpen} onOpenChange={setJobConsoleOpen}>
-        <SheetContent side="right" className="max-w-3xl">
-          <SheetHeader>
-            <SheetTitle>任务实时控制台</SheetTitle>
-            <SheetDescription>
-              按需加载完整阶段进度与脱敏执行日志，支持中断排队或运行中的任务
-            </SheetDescription>
-          </SheetHeader>
-          <div className="p-5 flex-1 overflow-y-auto flex flex-col gap-4">
-            {jobs.length > 0 && (
-              <div className="flex items-center gap-2">
-                <div className="flex-1">
-                  <Select value={inspectedJob?.job_id || ""} onValueChange={setSelectedJobId}>
-                    <SelectTrigger aria-label="选择任务查看日志" className="tabular-mono text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {jobs.map((j) => (
-                        <SelectItem key={j.job_id} value={j.job_id} className="tabular-mono text-xs">
-                          {j.job_id} · {j.job_type} ({j.status})
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-                {inspectedJob &&
-                  (inspectedJob.status === "queued" || inspectedJob.status === "running") && (
-                    <Button
-                      variant="danger"
-                      size="sm"
-                      onClick={() => handleCancelJob(inspectedJob.job_id)}
-                    >
-                      <StopCircle className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      <span>取消任务</span>
-                    </Button>
-                  )}
-              </div>
-            )}
-
-            {inspectedJobError ? (
-              <div role="alert" className="rounded-[8px] border border-[var(--crimson)] bg-[var(--crimson-soft)] p-3 text-xs text-[var(--crimson)]">
-                {inspectedJobError}
-              </div>
-            ) : inspectedJob ? (
-              <>
-                <div className="rounded-[8px] bg-[var(--surface-subtle)] p-3 flex flex-col gap-2 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-col min-w-0">
-                      {inspectedJob.name && (
-                        <span className="font-bold text-[var(--text)] truncate" title={inspectedJob.name}>
-                          {inspectedJob.name}
-                        </span>
-                      )}
-                      <span className="font-bold tabular-mono">{inspectedJob.job_id}</span>
-                      {(inspectedJob.model || inspectedJob.revision || inspectedJob.session_name) && (
-                        <span className="text-[11px] text-[var(--text-sec)] tabular-mono break-all">
-                          {[inspectedJob.session_name, inspectedJob.model, inspectedJob.revision]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </span>
-                      )}
-                      {inspectedJob.notes && (
-                        <span className="text-[11px] text-[var(--text-muted)] break-all">
-                          {inspectedJob.notes}
-                        </span>
-                      )}
-                    </div>
-                    <div className="inline-flex items-center gap-1.5">
-                      <Badge
-                        tone={
-                          inspectedJob.status === "succeeded"
-                            ? inspectedJob.result_passed === false
-                              ? "danger"
-                              : inspectedJob.result_status === "partial"
-                              ? "warning"
-                              : "success"
-                            : inspectedJob.status === "failed"
-                            ? "danger"
-                            : inspectedJob.status === "running"
-                            ? "brand"
-                            : "neutral"
-                        }
-                      >
-                        {inspectedJob.status === "succeeded" && inspectedJob.result_passed === false
-                          ? "执行完成，校验未通过"
-                          : inspectedJob.status}
-                      </Badge>
-                      <span className="tabular-mono font-semibold">
-                        {inspectedJob.status === "succeeded" ? 100 : inspectedJob.progress?.pct ?? 0}%
-                      </span>
-                    </div>
-                  </div>
-                  {(inspectedJob.progress?.live_tps != null || inspectedJob.status === "running") && (
-                    <div className="rounded-[8px] border border-[var(--brand)]/35 bg-[var(--brand-soft)]/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5">
-                        <span
-                          className={cn(
-                            "inline-flex h-8 w-8 items-center justify-center rounded-[8px] bg-[var(--brand)]/15 text-[var(--brand)]",
-                            inspectedJob.status === "running" && "ring-2 ring-[var(--brand)]/25"
-                          )}
-                        >
-                          <Zap className="w-4 h-4" strokeWidth={2} aria-hidden="true" />
-                        </span>
-                        <div className="flex flex-col">
-                          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-sec)]">
-                            {inspectedJob.status === "running" && (
-                              <span
-                                className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--emerald)] sse-live-dot"
-                                aria-hidden="true"
-                              />
-                            )}
-                            <span>
-                              {inspectedJob.status === "running"
-                                ? "实时生成速度 (Live TPS)"
-                                : "实测输出吞吐 (Output TPS)"}
-                            </span>
-                          </span>
-                          <div className="text-xl font-extrabold tabular-mono leading-tight text-[var(--brand)]">
-                            {inspectedJob.progress?.live_tps != null ? (
-                              <>
-                                {fmtNum(inspectedJob.progress.live_tps, 2)}{" "}
-                                <span className="text-xs font-semibold text-[var(--text-sec)]">tok/s</span>
-                              </>
-                            ) : (
-                              <span className="text-sm font-semibold text-[var(--text-muted)]">测算中...</span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex flex-col items-end gap-1 min-w-[140px]">
-                        <span className="text-[11px] text-[var(--text-sec)] tabular-mono">
-                          {inspectedJob.progress?.stage || "—"}
-                        </span>
-                        {inspectedJob.progress?.completed != null && inspectedJob.progress?.total != null && (
-                          <span className="text-[11px] font-semibold text-[var(--text-muted)] tabular-mono">
-                            {inspectedJob.progress.completed} / {inspectedJob.progress.total} reqs
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                  {inspectedJob.progress?.live_tps == null && inspectedJob.status !== "running" && (
-                    <div className="text-[var(--text-sec)] tabular-mono">
-                      阶段：{inspectedJob.progress?.stage || "—"}
-                    </div>
-                  )}
-                  {inspectedJob.error_message && (
-                    <div className="text-[var(--crimson)] font-medium">
-                      错误：{inspectedJob.error_message}
-                    </div>
-                  )}
-
-                  {/* Suite Step Progress */}
-                  {Array.isArray(inspectedJob.progress?.steps) &&
-                    inspectedJob.progress!.steps!.length > 0 && (
-                      <div className="border-t border-[var(--border)] pt-2 flex flex-col gap-1">
-                        <div className="font-semibold text-[var(--text-sec)]">
-                          套件步骤 ({inspectedJob.progress?.completed_steps ?? 0}/
-                          {inspectedJob.progress?.total_steps ?? inspectedJob.progress!.steps!.length})
-                        </div>
-                        {inspectedJob.progress!.steps!.map((st) => (
-                          <div
-                            key={st.index}
-                            className="flex items-center justify-between gap-2 tabular-mono text-[11px]"
-                          >
-                            <span>
-                              #{st.index} {st.type}
-                            </span>
-                            <Badge
-                              tone={
-                                st.status === "succeeded"
-                                  ? st.result_passed === false
-                                    ? "danger"
-                                    : "success"
-                                  : st.status === "failed"
-                                  ? "danger"
-                                  : st.status === "running"
-                                  ? "brand"
-                                  : "neutral"
-                              }
-                            >
-                              {st.status}
-                            </Badge>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                  {((inspectedJob.run_ids?.length || 0) > 0 ||
-                    (inspectedJob.eval_ids?.length || 0) > 0) && (
-                    <div className="border-t border-[var(--border)] pt-2 flex flex-wrap items-center justify-between gap-2">
-                      <span className="tabular-mono text-[11px] text-[var(--text-muted)]">
-                        产出：{inspectedJob.run_ids?.length || 0} 条性能记录 ·{" "}
-                        {inspectedJob.eval_ids?.length || 0} 条正确性记录
-                      </span>
-                      <div className="inline-flex flex-wrap items-center gap-1.5">
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          aria-label={`将任务 ${inspectedJob.job_id} 设为基线 A`}
-                          onClick={() => {
-                            selectBaseWithJob(inspectedJob.session_id, inspectedJob.job_id);
-                            const isEvalOnly =
-                              (inspectedJob.eval_ids?.length || 0) > 0 &&
-                              (inspectedJob.run_ids?.length || 0) === 0;
-                            setCompareTab(isEvalOnly ? "correctness" : "perf");
-                            setJobConsoleOpen(false);
-                            setView("compare");
-                          }}
-                        >
-                          <span>设为基线 A</span>
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="primary"
-                          size="sm"
-                          aria-label={`将任务 ${inspectedJob.job_id} 设为候选 B 并对比`}
-                          onClick={() => {
-                            selectCandWithJob(inspectedJob.session_id, inspectedJob.job_id);
-                            const isEvalOnly =
-                              (inspectedJob.eval_ids?.length || 0) > 0 &&
-                              (inspectedJob.run_ids?.length || 0) === 0;
-                            setCompareTab(isEvalOnly ? "correctness" : "perf");
-                            setJobConsoleOpen(false);
-                            setView("compare");
-                          }}
-                        >
-                          <GitCompareArrows className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                          <span>设为候选 B</span>
-                        </Button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-[var(--text-sec)]">
-                    完整执行日志（含 aib bench 汇总表格）
-                  </span>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={!inspectedJob.logs_text}
-                    onClick={() => {
-                      if (!inspectedJob.logs_text) return;
-                      navigator.clipboard?.writeText(inspectedJob.logs_text);
-                      setCopiedLogs(true);
-                      window.setTimeout(() => setCopiedLogs(false), 1500);
-                    }}
-                  >
-                    {copiedLogs ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-[var(--emerald)]" strokeWidth={2} aria-hidden="true" />
-                        <span>已复制日志</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                        <span>复制完整日志</span>
-                      </>
-                    )}
-                  </Button>
-                </div>
-
-                <pre
-                  ref={logPreRef}
-                  tabIndex={0}
-                  role="region"
-                  aria-label="任务执行日志输出"
-                  className="m-0 flex-1 min-h-[260px] max-h-[55vh] rounded-[10px] border border-[#1e293b] bg-[#0b1120] p-3.5 text-xs text-[#e2e8f0] overflow-auto whitespace-pre tabular-mono leading-relaxed"
-                >
-                  {inspectedJob.logs_text || "等待任务输出日志..."}
-                </pre>
-              </>
-            ) : (
-              <div className="py-12 text-center text-xs text-[var(--text-muted)]">暂无可检视的任务</div>
-            )}
-          </div>
-        </SheetContent>
-      </Sheet>
+      <JobConsoleSheet
+        open={jobConsoleOpen}
+        onOpenChange={setJobConsoleOpen}
+        jobs={jobs}
+        inspectedJob={inspectedJob}
+        inspectedJobError={inspectedJobError}
+        onSelectJob={setSelectedJobId}
+        onCancelJob={handleCancelJob}
+        onSelectAsBase={(job) => {
+          selectBaseWithJob(job.session_id, job.job_id);
+          const isEvalOnly =
+            (job.eval_ids?.length || 0) > 0 && (job.run_ids?.length || 0) === 0;
+          setCompareTab(isEvalOnly ? "correctness" : "perf");
+          setJobConsoleOpen(false);
+          setView("compare");
+        }}
+        onSelectAsCand={(job) => {
+          selectCandWithJob(job.session_id, job.job_id);
+          const isEvalOnly =
+            (job.eval_ids?.length || 0) > 0 && (job.run_ids?.length || 0) === 0;
+          setCompareTab(isEvalOnly ? "correctness" : "perf");
+          setJobConsoleOpen(false);
+          setView("compare");
+        }}
+      />
 
       {/* Centered Destructive Confirm Dialog */}
       <ConfirmDialog

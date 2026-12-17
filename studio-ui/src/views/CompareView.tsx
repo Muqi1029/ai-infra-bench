@@ -15,6 +15,7 @@ import {
   Pin,
   Play,
   Search,
+  X,
   XCircle,
 } from "lucide-react";
 import {
@@ -24,12 +25,9 @@ import {
   LineChart,
   ReferenceLine,
   ResponsiveContainer,
-  Scatter,
-  ScatterChart,
   Tooltip,
   XAxis,
   YAxis,
-  ZAxis,
 } from "recharts";
 import {
   COMPARE_RULE_KEYS,
@@ -57,11 +55,13 @@ import {
 import { PagedListController } from "../lib/pagedQuery";
 import { cn, fmtNum, fmtPct, fmtTimestamp, formatDirectionLabel, shortId } from "../lib/utils";
 import { Button } from "../components/ui/button";
+import { Card, CardHeader, CardTitle } from "../components/ui/card";
+import { EmptyState } from "../components/ui/empty-state";
 import { Input, Label } from "../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
+import { Badge } from "../components/ui/badge";
 import {
-  Badge,
   Sheet,
   SheetContent,
   SheetDescription,
@@ -69,13 +69,29 @@ import {
   SheetTitle,
 } from "../components/ui/sheet";
 import { CorrectnessTab } from "./CorrectnessTab";
+import { PlotMetricsFrame } from "../components/PlotMetricsFrame";
 
 const AUTO_JOB_VALUE = "__auto__";
+const NO_CAND_VALUE = "__none__";
+const ALL_SCOPES_VALUE = "__all__";
 
 function formatJobOption(j: JobRecord): string {
   const runs = j.run_ids?.length ?? 0;
   const evals = j.eval_ids?.length ?? 0;
-  const out = runs > 0 || evals > 0 ? `${runs}B/${evals}E` : j.status;
+  const evalTag =
+    j.eval_summary && j.eval_summary.length > 0
+      ? j.eval_summary
+          .slice(0, 2)
+          .map((e) =>
+            e.correct_rate != null
+              ? `${e.suite_name} ${fmtNum(e.correct_rate * 100, 1)}%`
+              : e.suite_name
+          )
+          .join(", ")
+      : null;
+  const tpsTag =
+    !evalTag && j.peak_output_tps != null ? `${fmtNum(j.peak_output_tps, 1)} tok/s` : null;
+  const out = evalTag || tpsTag || (runs > 0 || evals > 0 ? `${runs}B/${evals}E` : j.status);
   return `${shortId(j.job_id, 18)} · ${j.job_type} · ${out} · ${fmtTimestamp(j.created_at)}`;
 }
 
@@ -124,6 +140,7 @@ interface CompareViewProps {
   onRetryCompare: () => void;
   onSelectBase: (id: string) => void;
   onSelectCand: (id: string) => void;
+  onClearCand?: () => void;
   onSwapSessions: () => void;
   onSelectJobs: (baseJob: string | null, candJob: string | null) => void;
   onPinBaseline: () => Promise<void>;
@@ -166,6 +183,7 @@ export function CompareView({
   onRetryCompare,
   onSelectBase,
   onSelectCand,
+  onClearCand,
   onSwapSessions,
   onSelectJobs,
   onPinBaseline,
@@ -182,8 +200,6 @@ export function CompareView({
   const [ruleDraft, setRuleDraft] = React.useState<Record<string, string>>({});
   const [ruleFormError, setRuleFormError] = React.useState<string | null>(null);
   const [showRoundsDetail, setShowRoundsDetail] = React.useState(false);
-  const [showDiagnostics, setShowDiagnostics] = React.useState(false);
-  const [diagMetric, setDiagMetric] = React.useState<"output_tps" | "ttft_ms" | "tpot_ms" | "latency_ms">("output_tps");
   const [localEvalInspect, setLocalEvalInspect] = React.useState<{
     evalId: string;
     baseEvalId?: string | null;
@@ -517,42 +533,12 @@ export function CompareView({
     }
   }, []);
 
-  // Separate Concurrency vs QPS chart data (NEVER merge different modes or workloads onto one axis!)
-  const { concSweepData, qpsSweepData, kvSweepData } = React.useMemo(() => {
+  const kvSweepData = React.useMemo(() => {
     const sameWl = activePoint
       ? matchedPoints.filter((p) => p.workload === activePoint.workload)
       : matchedPoints;
 
-    const getVal = (pt: MatchedLoadPoint, side: "baseline" | "candidate") => {
-      if (diagMetric === "output_tps") return pt.output_throughput_tps?.[side];
-      if (diagMetric === "ttft_ms") return pt.ttft_ms?.[statKey]?.[side];
-      if (diagMetric === "tpot_ms") return pt.tpot_ms?.[statKey]?.[side];
-      return pt.latency_ms?.[statKey]?.[side];
-    };
-
-    const concPts = sameWl
-      .filter((p) => p.mode === "concurrency" && p.max_concurrency != null)
-      .map((p) => ({
-        x: p.max_concurrency as number,
-        rowId: getRowId(p),
-        loadKey: p.load_key,
-        base: getVal(p, "baseline"),
-        cand: getVal(p, "candidate"),
-      }))
-      .sort((a, b) => a.x - b.x);
-
-    const qpsPts = sameWl
-      .filter((p) => (p.mode === "qps" || p.mode === "qps+concurrency") && p.request_rate != null)
-      .map((p) => ({
-        x: p.request_rate as number,
-        rowId: getRowId(p),
-        loadKey: p.load_key,
-        base: getVal(p, "baseline"),
-        cand: getVal(p, "candidate"),
-      }))
-      .sort((a, b) => a.x - b.x);
-
-    const kvPts = sameWl
+    return sameWl
       .filter((p) => p.telemetry?.baseline_available || p.telemetry?.candidate_available)
       .map((p) => ({
         x: p.mode === "concurrency" ? `c=${p.max_concurrency}` : `qps=${p.request_rate}`,
@@ -563,20 +549,7 @@ export function CompareView({
         baseWait: p.telemetry?.baseline_max_waiting_reqs ?? null,
         candWait: p.telemetry?.candidate_max_waiting_reqs ?? null,
       }));
-
-    return { concSweepData: concPts, qpsSweepData: qpsPts, kvSweepData: kvPts };
-  }, [matchedPoints, activePoint, diagMetric, statKey, getRowId]);
-
-  const paretoSeries = React.useMemo(() => {
-    const bAll = compareData?.pareto?.baseline || [];
-    const cAll = compareData?.pareto?.candidate || [];
-    return {
-      baseFrontier: bAll.filter((p) => p.is_pareto),
-      baseDominated: bAll.filter((p) => !p.is_pareto),
-      candFrontier: cAll.filter((p) => p.is_pareto),
-      candDominated: cAll.filter((p) => !p.is_pareto),
-    };
-  }, [compareData?.pareto]);
+  }, [matchedPoints, activePoint, getRowId]);
 
   const primaryDatasetCorr = React.useMemo(
     () => correctnessItems.find((c) => c.eval_type === "dataset") || null,
@@ -599,10 +572,10 @@ export function CompareView({
   };
 
   const formatSessionOption = (s: ServiceSession) => {
-    const rev = s.revision || "版本未知";
-    const model = s.model || "模型未知";
+    const modelOrName = s.model || s.name || shortId(s.session_id, 12);
+    const revPart = s.revision ? ` · ${s.revision}` : "";
     const prefix = s.is_baseline ? "[平台默认基线] " : "";
-    return `${prefix}${model} · ${rev} · ${fmtTimestamp(s.started_at)} · ${shortId(s.session_id, 12)} (${s.bench_count}B/${s.eval_count}E)`;
+    return `${prefix}${modelOrName}${revPart} · ${fmtTimestamp(s.started_at)} · ${shortId(s.session_id, 12)} (${s.bench_count}B/${s.eval_count}E)`;
   };
 
   const renderDeltaCell = (
@@ -692,42 +665,51 @@ export function CompareView({
   // Empty DB state
   if (!sessions.length && !compareLoading) {
     return (
-      <div className="rounded-[12px] border border-dashed border-[var(--control-border)] bg-[var(--surface)] px-6 py-12 text-center">
-        <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-[10px] bg-[var(--surface-subtle)] text-[var(--brand)]">
-          <GitCompareArrows className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
-        </div>
-        <h2 className="text-[15px] font-bold text-[var(--text)] m-0">暂无可对比的服务会话</h2>
-        <p className="text-[13px] text-[var(--text-muted)] max-w-lg mx-auto mt-1.5 mb-4">
-          前往「发起测试」执行性能压测或正确性评测，或通过 CLI <code className="tabular-mono px-1.5 py-0.5 rounded bg-[var(--surface-subtle)]">--report-to {window.location.origin}</code> 上报结果。基线服务下线后历史记录仍可对比。
-        </p>
+      <EmptyState
+        icon={GitCompareArrows}
+        title="暂无可对比的服务会话"
+        description={
+          <>
+            前往「发起测试」执行性能压测或正确性评测，或通过 CLI{" "}
+            <code className="tabular-mono px-1.5 py-0.5 rounded bg-[var(--surface-subtle)]">
+              --report-to {window.location.origin}
+            </code>{" "}
+            上报结果。基线服务下线后历史记录仍可对比。
+          </>
+        }
+        className="rounded-[12px] border border-dashed border-[var(--control-border)] bg-[var(--surface)]"
+      >
         <Button variant="primary" size="sm" onClick={onJumpToLaunch}>
           <Play className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
           <span>前往发起测试</span>
         </Button>
-      </div>
+      </EmptyState>
     );
   }
 
   const sameSession = Boolean(compareData?.same_session || (baseSessionId && baseSessionId === candSessionId));
   const singleExecution = Boolean(
-    compareData
-      ? compareData.single_execution ?? compareData.comparison_mode === "single"
-      : sameSession && (!baselineJobId || !candidateJobId || baselineJobId === candidateJobId)
+    !candSessionId ||
+      (compareData
+        ? compareData.single_execution ?? compareData.comparison_mode === "single"
+        : sameSession && (!baselineJobId || !candidateJobId || baselineJobId === candidateJobId))
   );
   const canSwap = Boolean(baseSessionId && candSessionId && !singleExecution);
   const baseLabel = compareData?.baseline_session?.name || baseSessionId || "基线 A";
-  const candLabel = compareData?.candidate_session?.name || candSessionId || "候选 B";
-  const baseRev = compareData?.baseline_session?.revision || "版本未知";
-  const candRev = compareData?.candidate_session?.revision || "版本未知";
+  const candLabel = candSessionId
+    ? compareData?.candidate_session?.name || candSessionId
+    : null;
+  const baseRev = compareData?.baseline_session?.revision || null;
+  const candRev = candSessionId ? compareData?.candidate_session?.revision || null : null;
   const statDisplay = statKey === "mean" ? "均值" : statKey.toUpperCase();
 
   return (
     <div className="flex flex-col gap-5">
       {/* Top Bar: Session A/B Selectors, Swap, Pin Global Baseline, Sub-Tabs, Share & Export */}
-      <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]">
-        <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+      <Card className="divide-y divide-[var(--border)]">
+        <CardHeader>
           <div className="flex flex-wrap items-center gap-3">
-            <h2 className="text-base font-bold m-0 text-[var(--text)]">版本对比</h2>
+            <CardTitle>版本对比</CardTitle>
             <Tabs value={activeTab} onValueChange={(v) => onTabChange(v as CompareTabId)}>
               <TabsList aria-label="对比维度切换">
                 <TabsTrigger value="perf">性能对比 ({matchedPoints.length})</TabsTrigger>
@@ -748,42 +730,44 @@ export function CompareView({
 
             {baseSessionId && candSessionId && (
               <>
-                <a
-                  href={buildCompareExportUrl({
-                    baseId: baseSessionId,
-                    candId: candSessionId,
-                    format: "html",
-                    baselineJobId,
-                    candidateJobId,
-                    workload: workloadScope,
-                    stat: statKey,
-                    rules,
-                  })}
-                  className="inline-flex items-center gap-1.5 min-h-[32px] px-2.5 py-1 text-xs font-semibold rounded-[7px] border border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text)] hover:border-[var(--control-border-hover)] no-underline"
-                >
-                  <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                  <span>导出 HTML</span>
-                </a>
-                <a
-                  href={buildCompareExportUrl({
-                    baseId: baseSessionId,
-                    candId: candSessionId,
-                    format: "json",
-                    baselineJobId,
-                    candidateJobId,
-                    workload: workloadScope,
-                    stat: statKey,
-                    rules,
-                  })}
-                  className="inline-flex items-center gap-1.5 min-h-[32px] px-2.5 py-1 text-xs font-semibold rounded-[7px] border border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text)] hover:border-[var(--control-border-hover)] no-underline"
-                >
-                  <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                  <span>JSON</span>
-                </a>
+                <Button asChild variant="secondary" size="sm">
+                  <a
+                    href={buildCompareExportUrl({
+                      baseId: baseSessionId,
+                      candId: candSessionId,
+                      format: "html",
+                      baselineJobId,
+                      candidateJobId,
+                      workload: workloadScope,
+                      stat: statKey,
+                      rules,
+                    })}
+                  >
+                    <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    <span>导出 HTML</span>
+                  </a>
+                </Button>
+                <Button asChild variant="secondary" size="sm">
+                  <a
+                    href={buildCompareExportUrl({
+                      baseId: baseSessionId,
+                      candId: candSessionId,
+                      format: "json",
+                      baselineJobId,
+                      candidateJobId,
+                      workload: workloadScope,
+                      stat: statKey,
+                      rules,
+                    })}
+                  >
+                    <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    <span>JSON</span>
+                  </a>
+                </Button>
               </>
             )}
           </div>
-        </div>
+        </CardHeader>
 
         {/* Selector Row */}
         <div className="p-4 flex flex-col gap-3">
@@ -883,18 +867,45 @@ export function CompareView({
 
             <div className="flex flex-col gap-1.5 flex-1 min-w-[240px]">
               <Label htmlFor="cmp-cand-trigger">候选 B</Label>
-              <Select value={candSessionId || ""} onValueChange={handleSelectCandWithRemember}>
-                <SelectTrigger id="cmp-cand-trigger" className="tabular-mono text-xs">
-                  <SelectValue placeholder="选择候选会话" />
-                </SelectTrigger>
-                <SelectContent>
-                  {filteredSessions.map((s) => (
-                    <SelectItem key={s.session_id} value={s.session_id} className="tabular-mono text-xs">
-                      {formatSessionOption(s)}
+              <div className="flex items-center gap-1.5">
+                <Select
+                  value={candSessionId || NO_CAND_VALUE}
+                  onValueChange={(v) => {
+                    if (v === NO_CAND_VALUE) {
+                      onClearCand?.();
+                    } else {
+                      handleSelectCandWithRemember(v);
+                    }
+                  }}
+                >
+                  <SelectTrigger id="cmp-cand-trigger" className="tabular-mono text-xs flex-1 min-w-0">
+                    <SelectValue placeholder="选择候选版本" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={NO_CAND_VALUE} className="text-xs text-[var(--text-muted)]">
+                      无候选（仅查看单版本）
                     </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                    {filteredSessions.map((s) => (
+                      <SelectItem key={s.session_id} value={s.session_id} className="tabular-mono text-xs">
+                        {formatSessionOption(s)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {candSessionId && onClearCand && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-9 w-9 shrink-0"
+                    aria-label="取消候选 B"
+                    title="取消候选 B"
+                    onClick={onClearCand}
+                  >
+                    <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                  </Button>
+                )}
+              </div>
             </div>
 
             <Button
@@ -943,34 +954,36 @@ export function CompareView({
                 </Select>
               </div>
 
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="cmp-cand-job-trigger" className="text-xs text-[var(--text-sec)]">
-                  候选任务 B（{sameSession ? "同会话对比请指定任务 B" : "可选，默认最新提交"}）
-                </Label>
-                <Select
-                  value={candidateJobId || AUTO_JOB_VALUE}
-                  onValueChange={(v) => onSelectJobs(baselineJobId, v === AUTO_JOB_VALUE ? null : v)}
-                >
-                  <SelectTrigger id="cmp-cand-job-trigger" className="tabular-mono text-xs min-h-[34px] py-1">
-                    <SelectValue placeholder="最新提交（自动）" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={AUTO_JOB_VALUE} className="text-xs">
-                      最新提交（自动）
-                    </SelectItem>
-                    {candidateJobId && !candSessionJobs.some((j) => j.job_id === candidateJobId) && (
-                      <SelectItem value={candidateJobId} className="tabular-mono text-xs">
-                        {shortId(candidateJobId, 24)} (当前已选)
+              {candSessionId && (
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="cmp-cand-job-trigger" className="text-xs text-[var(--text-sec)]">
+                    候选任务 B（{sameSession ? "同会话对比请指定任务 B" : "可选，默认最新提交"}）
+                  </Label>
+                  <Select
+                    value={candidateJobId || AUTO_JOB_VALUE}
+                    onValueChange={(v) => onSelectJobs(baselineJobId, v === AUTO_JOB_VALUE ? null : v)}
+                  >
+                    <SelectTrigger id="cmp-cand-job-trigger" className="tabular-mono text-xs min-h-[34px] py-1">
+                      <SelectValue placeholder="最新提交（自动）" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={AUTO_JOB_VALUE} className="text-xs">
+                        最新提交（自动）
                       </SelectItem>
-                    )}
-                    {candSessionJobs.map((j) => (
-                      <SelectItem key={j.job_id} value={j.job_id} className="tabular-mono text-xs">
-                        {formatJobOption(j)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
+                      {candidateJobId && !candSessionJobs.some((j) => j.job_id === candidateJobId) && (
+                        <SelectItem value={candidateJobId} className="tabular-mono text-xs">
+                          {shortId(candidateJobId, 24)} (当前已选)
+                        </SelectItem>
+                      )}
+                      {candSessionJobs.map((j) => (
+                        <SelectItem key={j.job_id} value={j.job_id} className="tabular-mono text-xs">
+                          {formatJobOption(j)}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
             </div>
           )}
           {sameSession && singleExecution && baseSessionJobs.length >= 2 && (
@@ -981,7 +994,7 @@ export function CompareView({
           )}
         </div>
 
-        {/* First-row Summary Metadata Bar: Versions, Scope, Stat, Verdict (by verdict!) & Reasons */}
+        {/* Summary Bar: identity + verdict, compact scope/coverage meta, rules & config-diff toggles */}
         {compareData && (() => {
           const effVerdict =
             compareData.verdict ||
@@ -999,32 +1012,19 @@ export function CompareView({
               : compareData.incomparable_reason
               ? [compareData.incomparable_reason]
               : [];
+          const jobScoped = Boolean(baselineJobId || candidateJobId);
+          const scopeLabel = workloadScope || compareData.workload || "全部负载";
+          const hasScopeChoices = availableWorkloadScopes.length > 1 || Boolean(workloadScope);
 
           return (
             <div className="px-4 py-2.5 bg-[var(--surface-subtle)]/55 flex flex-col gap-2 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-semibold text-[var(--text)]">
-                    {baseLabel} ({baseRev}) vs {candLabel} ({candRev})
+                    {candLabel
+                      ? `${baseLabel}${baseRev ? ` (${baseRev})` : ""} vs ${candLabel}${candRev ? ` (${candRev})` : ""}`
+                      : `${baseLabel}${baseRev ? ` (${baseRev})` : ""}（单版本查看）`}
                   </span>
-                  <Badge
-                    tone={compareData.workload_match_mode === "fuzzy_fallback" ? "warning" : "neutral"}
-                    className="tabular-mono"
-                  >
-                    范围: {workloadScope || compareData.workload || "全部负载"}
-                    {compareData.workload_match_mode === "fuzzy_fallback" ? " (子串回退匹配)" : ""}
-                  </Badge>
-                  <Badge tone="neutral" className="tabular-mono">
-                    口径: {statDisplay}
-                  </Badge>
-                  <Badge tone="neutral" className="tabular-mono">
-                    匹配 {matchedPoints.length} 点
-                  </Badge>
-                  {unmatchedPoints.length > 0 && (
-                    <Badge tone="warning" className="tabular-mono">
-                      未匹配 {unmatchedPoints.length} 点
-                    </Badge>
-                  )}
                   {effVerdict === "pass" && (
                     <Badge tone="success">
                       <CheckCircle2 className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
@@ -1046,27 +1046,12 @@ export function CompareView({
                   {effVerdict === "observed" && (
                     <Badge tone="neutral">未设规则 · 仅观察</Badge>
                   )}
-                  {workloadScope && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="min-h-[24px] py-0 px-2 text-xs"
-                      onClick={() => onWorkloadScopeChange(null)}
-                    >
-                      清除范围限定 ({workloadScope})
-                    </Button>
-                  )}
-                  {(baselineJobId || candidateJobId) && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="min-h-[24px] py-0 px-2 text-xs"
-                      onClick={() => onSelectJobs(null, null)}
-                    >
-                      清除任务限定 ({baselineJobId ? `A:${shortId(baselineJobId, 10)}` : ""}
-                      {candidateJobId ? ` B:${shortId(candidateJobId, 10)}` : ""})
-                    </Button>
-                  )}
+                  <span className="text-[var(--text-muted)] tabular-mono">
+                    范围 {scopeLabel}
+                    {compareData.workload_match_mode === "fuzzy_fallback" ? "（子串回退）" : ""} · 口径{" "}
+                    {statDisplay} · 匹配 {matchedPoints.length} 点
+                    {unmatchedPoints.length > 0 ? ` · 未匹配 ${unmatchedPoints.length} 点` : ""}
+                  </span>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3">
@@ -1087,17 +1072,6 @@ export function CompareView({
                     )}
                   </button>
 
-                  {activeRuleEntries.length > 0 && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="min-h-[24px] py-0 px-2 text-xs text-[var(--text-sec)]"
-                      onClick={onClearRules}
-                    >
-                      清除规则
-                    </Button>
-                  )}
-
                   <button
                     type="button"
                     onClick={() => setShowConfigDiffs((p) => !p)}
@@ -1116,19 +1090,6 @@ export function CompareView({
                   </button>
                 </div>
               </div>
-
-              {/* Active rule chips (visible even while rule editor is collapsed) */}
-              {activeRuleEntries.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[var(--text-muted)]">当前阈值：</span>
-                  {activeRuleEntries.map((r) => (
-                    <Badge key={r.key} tone="brand" className="tabular-mono">
-                      {r.label} ≤ {formatRuleNumber(r.value)}
-                      {r.unit}
-                    </Badge>
-                  ))}
-                </div>
-              )}
 
               {/* Triggered rule failures / fallback / incomplete reasons directly visible in first header strip */}
               {compareData.workload_match_mode === "fuzzy_fallback" &&
@@ -1186,42 +1147,46 @@ export function CompareView({
                 </div>
               )}
 
-              {/* Scope filter selector (explicit workload scope vs highlighted row load_key) */}
-              {(availableWorkloadScopes.length > 1 || workloadScope) && (
-                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                  <span className="text-[var(--text-muted)]">限定比较范围：</span>
-                  <button
-                    type="button"
-                    aria-pressed={!workloadScope}
-                    onClick={() => onWorkloadScopeChange(null)}
-                    className={cn(
-                      "px-2 py-0.5 rounded-[5px] border text-[11px] font-semibold cursor-pointer",
-                      !workloadScope
-                        ? "border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]"
-                        : "border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text-sec)]"
-                    )}
-                  >
-                    全部负载
-                  </button>
-                  {availableWorkloadScopes.map((wl) => {
-                    const active = workloadScope === wl;
-                    return (
-                      <button
-                        key={wl}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => onWorkloadScopeChange(active ? null : wl)}
-                        className={cn(
-                          "px-2 py-0.5 rounded-[5px] border text-[11px] font-semibold tabular-mono cursor-pointer",
-                          active
-                            ? "border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]"
-                            : "border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text-sec)]"
-                        )}
+              {/* Explicit workload scope (limits what verdict is computed over) + job scope clear */}
+              {(hasScopeChoices || jobScoped) && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {hasScopeChoices && (
+                    <>
+                      <span className="text-[var(--text-muted)]">限定比较范围：</span>
+                      <Select
+                        value={workloadScope || ALL_SCOPES_VALUE}
+                        onValueChange={(v) =>
+                          onWorkloadScopeChange(v === ALL_SCOPES_VALUE ? null : v)
+                        }
                       >
-                        {wl}
-                      </button>
-                    );
-                  })}
+                        <SelectTrigger
+                          aria-label="限定比较范围"
+                          className="min-h-[28px] w-auto min-w-[150px] text-xs py-0.5"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value={ALL_SCOPES_VALUE}>全部负载</SelectItem>
+                          {availableWorkloadScopes.map((wl) => (
+                            <SelectItem key={wl} value={wl} className="tabular-mono text-xs">
+                              {wl}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </>
+                  )}
+                  {jobScoped && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="min-h-[24px] py-0 px-2 text-xs"
+                      onClick={() => onSelectJobs(null, null)}
+                    >
+                      清除任务限定 ({baselineJobId ? `A:${shortId(baselineJobId, 10)}` : ""}
+                      {candidateJobId ? ` B:${shortId(candidateJobId, 10)}` : ""})
+                    </Button>
+                  )}
                 </div>
               )}
             </div>
@@ -1312,7 +1277,7 @@ export function CompareView({
             )}
           </div>
         )}
-      </div>
+      </Card>
 
       {/* Request Error or Loading */}
       {compareError && (
@@ -1331,9 +1296,9 @@ export function CompareView({
       )}
 
       {compareLoading && !compareData && (
-        <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] p-10 text-center text-xs text-[var(--text-muted)]">
+        <Card className="p-10 text-center text-xs text-[var(--text-muted)]">
           正在计算同负载版本对比结果...
-        </div>
+        </Card>
       )}
 
       {/* Multi-submission Ambiguity Notice (S03) */}
@@ -1412,20 +1377,22 @@ export function CompareView({
       {compareData && activeTab === "perf" && (
         <>
           {matchedPoints.length === 0 ? (
-            <div className="rounded-[12px] border border-dashed border-[var(--control-border)] bg-[var(--surface)] px-6 py-10 text-center">
-              <h3 className="text-[15px] font-bold text-[var(--text)] m-0">
-                {compareData.status === "incomparable"
+            <EmptyState
+              icon={GitCompareArrows}
+              title={
+                compareData.status === "incomparable"
                   ? "两侧会话暂无同负载可比性能点"
-                  : "暂无性能压测对比记录"}
-              </h3>
-              <p className="text-xs text-[var(--text-muted)] max-w-lg mx-auto mt-1.5">
-                {compareData.incomparable_reason ||
-                  "相同并发但不同输入/输出长度、或相同 QPS 但不同并发上限的数据不会被混合比较。"}
-              </p>
-            </div>
+                  : "暂无性能压测对比记录"
+              }
+              description={
+                compareData.incomparable_reason ||
+                "相同并发但不同输入/输出长度、或相同 QPS 但不同并发上限的数据不会被混合比较。"
+              }
+              className="rounded-[12px] border border-dashed border-[var(--control-border)] bg-[var(--surface)]"
+            />
           ) : (
             activePoint && (
-              <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+              <Card className="overflow-hidden">
                 {/* First-Viewport Workload + Stat Header */}
                 <div className="px-5 py-3.5 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
                   <div className="flex flex-wrap items-center gap-2.5 min-w-0">
@@ -1489,32 +1456,6 @@ export function CompareView({
                     </Tabs>
                   </div>
                 </div>
-
-                {/* Quick Load-Point Pills when multiple matched points exist */}
-                {matchedPoints.length > 1 && (
-                  <div className="px-5 py-2.5 border-b border-[var(--border)] bg-[var(--surface-subtle)]/40 flex flex-wrap gap-1.5">
-                    {matchedPoints.map((pt) => {
-                      const rk = getRowId(pt);
-                      const active = rk === getRowId(activePoint);
-                      return (
-                        <button
-                          key={rk}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => onHighlightedLoadKeyChange(rk)}
-                          className={cn(
-                            "px-2.5 py-1 rounded-[6px] border text-xs font-semibold tabular-mono cursor-pointer transition-colors",
-                            active
-                              ? "border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]"
-                              : "border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text-sec)]"
-                          )}
-                        >
-                          {pt.load_key}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
 
                 {/* Section 3 Same-Workload Comparison Table */}
                 <div tabIndex={0} role="region" aria-label="同负载性能指标对比表" className="overflow-x-auto">
@@ -1731,13 +1672,13 @@ export function CompareView({
                     </table>
                   </div>
                 )}
-              </div>
+              </Card>
             )
           )}
 
           {/* Section 3 Correctness Summary Strip (click numbers -> jumps to filtered Correctness cases!) */}
           {primaryDatasetCorr && (
-            <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-[13px]">
+            <Card className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-[13px]">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                 <strong className="text-[var(--text)]">
                   独立正确性评测 · {primaryDatasetCorr.suite_name}
@@ -1806,13 +1747,13 @@ export function CompareView({
               <Button variant="secondary" size="sm" onClick={() => onTabChange("correctness")}>
                 查看全部正确性评测
               </Button>
-            </div>
+            </Card>
           )}
 
           {/* Peak & Minimum Summary (explicitly bound to their exact load points — S04!) */}
           {(compareData.peaks?.baseline?.peak_output_throughput ||
             compareData.peaks?.candidate?.peak_output_throughput) && (
-            <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[var(--border)]">
+            <Card className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[var(--border)]">
               <div className="p-4">
                 <div className="text-xs font-semibold text-[var(--text-muted)]">
                   各侧峰值输出吞吐（注明对应负载）
@@ -1880,12 +1821,12 @@ export function CompareView({
                   </div>
                 </div>
               </div>
-            </div>
+            </Card>
           )}
 
           {/* Unmatched Points Explanation Table */}
           {unmatchedPoints.length > 0 && (
-            <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+            <Card className="overflow-hidden">
               <div className="px-5 py-3 border-b border-[var(--border)] flex items-center justify-between">
                 <h3 className="text-sm font-bold m-0 text-[var(--text)]">
                   未匹配负载点 ({unmatchedPoints.length})
@@ -1918,305 +1859,85 @@ export function CompareView({
                   </tbody>
                 </table>
               </div>
-            </div>
+            </Card>
           )}
 
-          {/* Collapsible Advanced Diagnostics Charts (S04 + S11) */}
-          <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
-            <button
-              type="button"
-              onClick={() => setShowDiagnostics((p) => !p)}
-              aria-expanded={showDiagnostics}
-              className="w-full px-5 py-3.5 bg-transparent border-0 flex items-center justify-between gap-2 cursor-pointer text-left hover:bg-[var(--surface-subtle)]/50 transition-colors"
-            >
-              <div>
-                <div className="text-sm font-bold text-[var(--text)]">
-                  进阶诊断图表（负载曲线、非支配 Pareto 前沿与窗口 KV 峰值）
-                </div>
-                <div className="text-xs text-[var(--text-muted)] mt-0.5">
-                  按并发与 QPS 分开绘制，仅对数学非支配点标注 Pareto 前沿
-                </div>
-              </div>
-              {showDiagnostics ? (
-                <ChevronUp className="w-4 h-4 text-[var(--text-muted)]" strokeWidth={1.75} aria-hidden="true" />
-              ) : (
-                <ChevronDown className="w-4 h-4 text-[var(--text-muted)]" strokeWidth={1.75} aria-hidden="true" />
-              )}
-            </button>
-
-            {showDiagnostics && (
-              <div className="border-t border-[var(--border)] divide-y divide-[var(--border)]">
-                {/* Metric Sweep Charts (Concurrency vs QPS separated!) */}
-                <div className="p-4 flex flex-col gap-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h4 className="text-xs font-bold m-0 text-[var(--text-sec)]">
-                      负载扫描曲线（当前工作负载：{activePoint?.workload || "全部"}）
-                    </h4>
-                    <div className="w-52">
-                      <Select value={diagMetric} onValueChange={(v) => setDiagMetric(v as any)}>
-                        <SelectTrigger aria-label="选择诊断图表指标" className="min-h-[30px] text-xs py-1">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="output_tps">输出吞吐 (tok/s)</SelectItem>
-                          <SelectItem value="ttft_ms">TTFT ({statDisplay}, ms)</SelectItem>
-                          <SelectItem value="tpot_ms">TPOT ({statDisplay}, ms)</SelectItem>
-                          <SelectItem value="latency_ms">E2E 延迟 ({statDisplay}, ms)</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                    <div className="min-w-0">
-                      <div className="text-xs text-[var(--text-muted)] mb-2">闭环并发扫描 (Concurrency)</div>
-                      <div className="h-[220px] w-full">
-                        {concSweepData.length > 0 ? (
-                          <ResponsiveContainer width="100%" height="100%">
-                            <LineChart
-                              data={concSweepData}
-                              onClick={(state: any) => {
-                                const rk = state?.activePayload?.[0]?.payload?.rowId || state?.activePayload?.[0]?.payload?.loadKey;
-                                if (rk) onHighlightedLoadKeyChange(rk);
-                              }}
-                              margin={{ top: 8, right: 16, left: 0, bottom: 4 }}
-                            >
-                              <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                              <XAxis dataKey="x" tick={{ fontSize: 11, fill: "var(--text-muted)" }} />
-                              <YAxis tick={{ fontSize: 11, fill: "var(--text-muted)" }} width={52} />
-                              <Tooltip
-                                contentStyle={{
-                                  backgroundColor: "#0f172a",
-                                  borderColor: "#334155",
-                                  borderRadius: "8px",
-                                  color: "#f8fafc",
-                                  fontSize: "12px",
-                                }}
-                              />
-                              <Legend wrapperStyle={{ fontSize: "12px" }} />
-                              {!singleExecution && (
-                                <Line
-                                  type="monotone"
-                                  dataKey="base"
-                                  name="基线 A"
-                                  stroke="var(--text-muted)"
-                                  strokeWidth={2}
-                                  strokeDasharray="5 4"
-                                  isAnimationActive={false}
-                                />
-                              )}
-                              <Line
-                                type="monotone"
-                                dataKey="cand"
-                                name="候选 B"
-                                stroke="var(--brand)"
-                                strokeWidth={2.4}
-                                isAnimationActive={false}
-                              />
-                            </LineChart>
-                          </ResponsiveContainer>
-                        ) : (
-                          <div className="h-full flex items-center justify-center text-xs text-[var(--text-muted)]">
-                            当前工作负载无闭环并发扫描点
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="min-w-0">
-                      <div className="text-xs text-[var(--text-muted)] mb-2">开环速率扫描 (QPS, req/s)</div>
-                      <div className="h-[220px] w-full">
-                        {qpsSweepData.length > 0 ? (
-                          <ResponsiveContainer width="100%" height="100%">
-                            <LineChart
-                              data={qpsSweepData}
-                              onClick={(state: any) => {
-                                const rk = state?.activePayload?.[0]?.payload?.rowId || state?.activePayload?.[0]?.payload?.loadKey;
-                                if (rk) onHighlightedLoadKeyChange(rk);
-                              }}
-                              margin={{ top: 8, right: 16, left: 0, bottom: 4 }}
-                            >
-                              <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                              <XAxis dataKey="x" tick={{ fontSize: 11, fill: "var(--text-muted)" }} />
-                              <YAxis tick={{ fontSize: 11, fill: "var(--text-muted)" }} width={52} />
-                              <Tooltip
-                                contentStyle={{
-                                  backgroundColor: "#0f172a",
-                                  borderColor: "#334155",
-                                  borderRadius: "8px",
-                                  color: "#f8fafc",
-                                  fontSize: "12px",
-                                }}
-                              />
-                              <Legend wrapperStyle={{ fontSize: "12px" }} />
-                              {!singleExecution && (
-                                <Line
-                                  type="monotone"
-                                  dataKey="base"
-                                  name="基线 A"
-                                  stroke="var(--text-muted)"
-                                  strokeWidth={2}
-                                  strokeDasharray="5 4"
-                                  isAnimationActive={false}
-                                />
-                              )}
-                              <Line
-                                type="monotone"
-                                dataKey="cand"
-                                name="候选 B"
-                                stroke="var(--emerald)"
-                                strokeWidth={2.4}
-                                isAnimationActive={false}
-                              />
-                            </LineChart>
-                          </ResponsiveContainer>
-                        ) : (
-                          <div className="h-full flex items-center justify-center text-xs text-[var(--text-muted)]">
-                            当前工作负载无开环 QPS 扫描点
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* True Non-Dominated Pareto Frontier + Windowed KV Peak */}
-                <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-[var(--border)]">
-                  <div className="p-4 min-w-0">
-                    <div className="flex items-center justify-between mb-2">
-                      <h4 className="text-xs font-bold m-0 text-[var(--text-sec)]">
-                        吞吐 vs 单用户速度（Pareto 前沿仅标注非支配点）
-                      </h4>
-                      <span className="text-[11px] text-[var(--text-muted)] tabular-mono">
-                        tok/s vs 1000/TPOT({statDisplay})
-                      </span>
-                    </div>
-                    <div className="h-[220px] w-full">
-                      {paretoSeries.candFrontier.length > 0 || paretoSeries.baseFrontier.length > 0 ? (
-                        <ResponsiveContainer width="100%" height="100%">
-                          <ScatterChart margin={{ top: 8, right: 20, left: 0, bottom: 4 }}>
-                            <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                            <XAxis
-                              type="number"
-                              dataKey="single_user_tps"
-                              name="单用户速度"
-                              unit=" tok/s"
-                              tick={{ fontSize: 11, fill: "var(--text-muted)" }}
-                            />
-                            <YAxis
-                              type="number"
-                              dataKey="output_throughput_tps"
-                              name="总输出吞吐"
-                              tick={{ fontSize: 11, fill: "var(--text-muted)" }}
-                              width={52}
-                            />
-                            <ZAxis range={[45, 45]} />
-                            <Tooltip
-                              cursor={{ strokeDasharray: "3 3" }}
-                              contentStyle={{
-                                backgroundColor: "#0f172a",
-                                borderColor: "#334155",
-                                borderRadius: "8px",
-                                color: "#f8fafc",
-                                fontSize: "12px",
-                              }}
-                            />
-                            <Legend wrapperStyle={{ fontSize: "11.5px" }} />
-                            {!singleExecution && paretoSeries.baseFrontier.length > 0 && (
-                              <Scatter
-                                name="基线 Pareto 前沿"
-                                data={paretoSeries.baseFrontier}
-                                fill="var(--amber)"
-                                line={{ stroke: "var(--amber)", strokeDasharray: "5 4", strokeWidth: 2 }}
-                                isAnimationActive={false}
-                              />
-                            )}
-                            {paretoSeries.candFrontier.length > 0 && (
-                              <Scatter
-                                name="候选 Pareto 前沿"
-                                data={paretoSeries.candFrontier}
-                                fill="var(--brand)"
-                                line={{ stroke: "var(--brand)", strokeWidth: 2.2 }}
-                                isAnimationActive={false}
-                              />
-                            )}
-                            {paretoSeries.candDominated.length > 0 && (
-                              <Scatter
-                                name="候选被支配点"
-                                data={paretoSeries.candDominated}
-                                fill="var(--text-muted)"
-                                isAnimationActive={false}
-                              />
-                            )}
-                          </ScatterChart>
-                        </ResponsiveContainer>
-                      ) : (
-                        <div className="h-full flex items-center justify-center text-xs text-[var(--text-muted)]">
-                          暂无可计算 Pareto 前沿的吞吐与 TPOT 数据
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="p-4 min-w-0">
-                    <div className="flex items-center justify-between mb-2">
-                      <h4 className="text-xs font-bold m-0 text-[var(--text-sec)]">
-                        测试时间窗服务端 KV Cache 峰值 (%)
-                      </h4>
-                      <Badge tone="neutral" className="tabular-mono">
-                        Windowed /metrics
-                      </Badge>
-                    </div>
-                    <div className="h-[220px] w-full">
-                      {kvSweepData.length > 0 ? (
-                        <ResponsiveContainer width="100%" height="100%">
-                          <LineChart data={kvSweepData} margin={{ top: 8, right: 16, left: 0, bottom: 4 }}>
-                            <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                            <XAxis dataKey="x" tick={{ fontSize: 11, fill: "var(--text-muted)" }} />
-                            <YAxis domain={[0, 100]} tick={{ fontSize: 11, fill: "var(--text-muted)" }} width={42} />
-                            <Tooltip
-                              contentStyle={{
-                                backgroundColor: "#0f172a",
-                                borderColor: "#334155",
-                                borderRadius: "8px",
-                                color: "#f8fafc",
-                                fontSize: "12px",
-                              }}
-                            />
-                            <ReferenceLine y={85} stroke="var(--crimson)" strokeDasharray="3 3" />
-                            <Legend wrapperStyle={{ fontSize: "12px" }} />
-                            {!singleExecution && (
-                              <Line
-                                type="monotone"
-                                dataKey="baseKv"
-                                name="基线 KV 峰值 %"
-                                stroke="var(--amber)"
-                                strokeWidth={2}
-                                strokeDasharray="5 4"
-                                isAnimationActive={false}
-                              />
-                            )}
-                            <Line
-                              type="monotone"
-                              dataKey="candKv"
-                              name="候选 KV 峰值 %"
-                              stroke="var(--brand)"
-                              strokeWidth={2.4}
-                              isAnimationActive={false}
-                            />
-                          </LineChart>
-                        </ResponsiveContainer>
-                      ) : (
-                        <div className="h-full flex items-center justify-center text-xs text-[var(--text-muted)]">
-                          本次测试未采集到服务端遥测数据（性能对比结果仍完整有效）
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              </div>
+          {/* Reused aib plot-metrics Interactive Charts (expanded by default) */}
+          {baseSessionId &&
+            (matchedPoints.length > 0 ||
+              unmatchedPoints.length > 0 ||
+              Boolean(
+                compareData.peaks?.baseline?.peak_output_throughput ||
+                  compareData.peaks?.candidate?.peak_output_throughput
+              )) && (
+              <PlotMetricsFrame
+                sessionIds={
+                  !candSessionId || baseSessionId === candSessionId
+                    ? [baseSessionId]
+                    : [baseSessionId, candSessionId]
+                }
+                baselineJobId={baselineJobId}
+                candidateJobId={candSessionId ? candidateJobId : null}
+                baselineSessionId={baseSessionId}
+                workload={workloadScope}
+                stat={statKey}
+              />
             )}
-          </div>
+
+          {/* Windowed Prometheus KV Cache Peak (%) Telemetry */}
+          {kvSweepData.length > 0 && (
+            <Card className="overflow-hidden">
+              <div className="px-5 py-3 border-b border-[var(--border)] flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold m-0 text-[var(--text)]">
+                  测试时间窗服务端 KV Cache 峰值 (%)
+                </h3>
+                <Badge tone="neutral" className="tabular-mono">
+                  Windowed /metrics
+                </Badge>
+              </div>
+              <div className="p-4">
+                <div className="h-[220px] w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={kvSweepData} margin={{ top: 8, right: 16, left: 0, bottom: 4 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                      <XAxis dataKey="x" tick={{ fontSize: 11, fill: "var(--text-muted)" }} />
+                      <YAxis domain={[0, 100]} tick={{ fontSize: 11, fill: "var(--text-muted)" }} width={42} />
+                      <Tooltip
+                        contentStyle={{
+                          backgroundColor: "var(--surface)",
+                          borderColor: "var(--border)",
+                          borderRadius: "8px",
+                          color: "var(--text)",
+                          fontSize: "12px",
+                        }}
+                      />
+                      <ReferenceLine y={85} stroke="var(--crimson)" strokeDasharray="3 3" />
+                      <Legend wrapperStyle={{ fontSize: "12px" }} />
+                      {!singleExecution && (
+                        <Line
+                          type="monotone"
+                          dataKey="baseKv"
+                          name="基线 KV 峰值 %"
+                          stroke="var(--amber)"
+                          strokeWidth={2}
+                          strokeDasharray="5 4"
+                          isAnimationActive={false}
+                        />
+                      )}
+                      <Line
+                        type="monotone"
+                        dataKey="candKv"
+                        name="候选 KV 峰值 %"
+                        stroke="var(--brand)"
+                        strokeWidth={2.4}
+                        isAnimationActive={false}
+                      />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+            </Card>
+          )}
         </>
       )}
 
@@ -2233,7 +1954,7 @@ export function CompareView({
 
       {/* A08 SLOW-REQUEST DRILLDOWN SHEET */}
       <Sheet open={drillOpen} onOpenChange={setDrillOpen}>
-        <SheetContent side="right" className="max-w-3xl">
+        <SheetContent className="max-w-3xl">
           <SheetHeader>
             <SheetTitle>请求级性能下钻 · {activePoint?.display_load_key || activePoint?.load_key || "当前负载点"}</SheetTitle>
             <SheetDescription>

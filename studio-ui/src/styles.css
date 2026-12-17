@@ -18,70 +18,63 @@
 
 @layer base {
   :root {
-    --bg-light: #f3f5f8;
-    --bg-dark: #0b0f17;
+    /* Cool mineral ground + single indigo signal accent (data-dense, minimal) */
+    --bg-light: #f4f4f8;
+    --bg-dark: #0a0a0f;
 
     --surface-light: #ffffff;
-    --surface-dark: #121826;
+    --surface-dark: #12121a;
 
-    --surface-subtle-light: #eef2f7;
-    --surface-subtle-dark: #182032;
+    --surface-subtle-light: #eeeef4;
+    --surface-subtle-dark: #191924;
 
-    --surface-hover-light: #e5ebf3;
-    --surface-hover-dark: #1f2a40;
+    --surface-hover-light: #e3e3ec;
+    --surface-hover-dark: #22222f;
 
-    --border-light: #dce2ec;
-    --border-dark: #212c42;
+    --border-light: #e0e0ea;
+    --border-dark: #262634;
 
-    /* High-clarity >= 3.9:1 control boundaries */
+    /* Control boundaries keep >= 3:1 against the surface in both themes */
     --control-bg-light: #ffffff;
-    --control-bg-dark: #090d16;
-    --control-border-light: #64748b;
-    --control-border-dark: #64748b;
-    --control-border-hover-light: #334155;
-    --control-border-hover-dark: #94a3b8;
+    --control-bg-dark: #0e0e16;
+    --control-border-light: #8b8ba1;
+    --control-border-dark: #6a6a82;
+    --control-border-hover-light: #4b4b60;
+    --control-border-hover-dark: #a3a3bc;
 
-    --text-light: #0f172a;
-    --text-dark: #f1f5f9;
-    --text-sec-light: #334155;
-    --text-sec-dark: #cbd5e1;
-    --text-muted-light: #475569;
-    --text-muted-dark: #94a3b8;
+    --text-light: #101018;
+    --text-dark: #f3f3f8;
+    --text-sec-light: #3a3a4a;
+    --text-sec-dark: #c9c9d8;
+    --text-muted-light: #5d5d73;
+    --text-muted-dark: #8b8ba0;
 
-    --brand-light: #0369a1;
-    --brand-dark: #38bdf8;
+    --brand-light: #5b4bd6;
+    --brand-dark: #a79fff;
     --brand-fg-light: #ffffff;
-    --brand-fg-dark: #06283d;
-    --brand-soft-light: rgb(3 105 161 / 0.10);
-    --brand-soft-dark: rgb(56 189 248 / 0.14);
+    --brand-fg-dark: #15132c;
+    --brand-soft-light: rgb(91 75 214 / 0.10);
+    --brand-soft-dark: rgb(167 159 255 / 0.14);
 
-    --emerald-light: #047857;
+    --emerald-light: #0b7a5b;
     --emerald-dark: #34d399;
-    --emerald-soft-light: rgb(4 120 87 / 0.10);
+    --emerald-soft-light: rgb(11 122 91 / 0.10);
     --emerald-soft-dark: rgb(52 211 153 / 0.14);
 
-    --amber-light: #b45309;
+    --amber-light: #a2630a;
     --amber-dark: #fbbf24;
-    --amber-soft-light: rgb(180 83 9 / 0.12);
+    --amber-soft-light: rgb(162 99 10 / 0.12);
     --amber-soft-dark: rgb(251 191 36 / 0.15);
 
-    --crimson-light: #dc2626;
+    --crimson-light: #c22b2b;
     --crimson-dark: #f87171;
-    --crimson-soft-light: rgb(220 38 38 / 0.10);
+    --crimson-soft-light: rgb(194 43 43 / 0.10);
     --crimson-soft-dark: rgb(248 113 113 / 0.15);
 
-    /* Committed Graphite-Indigo Left Navigation Rail */
-    --rail-bg: #111622;
-    --rail-surface: #1a2234;
-    --rail-border: #232d42;
-    --rail-text: #f1f5f9;
-    --rail-muted: #94a3b8;
-    --rail-accent: #38bdf8;
-
-    --scroll-thumb-light: #64748b;
-    --scroll-thumb-dark: #64748b;
-    --scroll-track-light: #e2e8f0;
-    --scroll-track-dark: #0f172a;
+    --scroll-thumb-light: #a8a8bc;
+    --scroll-thumb-dark: #3a3a50;
+    --scroll-track-light: #ececf3;
+    --scroll-track-dark: #12121a;
 
     /* Fallback defaults */
     --bg: var(--bg-light);
@@ -106,7 +99,7 @@
     --crimson-soft: var(--crimson-soft-light);
     --scrollbar-thumb: var(--scroll-thumb-light);
     --scrollbar-track: var(--scroll-track-light);
-    --overlay-shadow: 0 14px 34px -8px rgb(15 23 42 / 0.22), 0 4px 10px -3px rgb(15 23 42 / 0.10);
+    --overlay-shadow: 0 12px 32px -8px rgb(16 16 24 / 0.18), 0 2px 8px -2px rgb(16 16 24 / 0.08);
 
     @media (prefers-color-scheme: dark) {
       --bg: var(--bg-dark);
@@ -185,7 +178,7 @@
       --crimson-soft: var(--crimson-soft-light);
       --scrollbar-thumb: var(--scroll-thumb-light);
       --scrollbar-track: var(--scroll-track-light);
-      --overlay-shadow: 0 14px 34px -8px rgb(15 23 42 / 0.22), 0 4px 10px -3px rgb(15 23 42 / 0.10);
+      --overlay-shadow: 0 12px 32px -8px rgb(16 16 24 / 0.18), 0 2px 8px -2px rgb(16 16 24 / 0.08);
     }
 
     @supports (color: light-dark(white, black)) {

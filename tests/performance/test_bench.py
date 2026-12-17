@@ -489,6 +489,135 @@ def test_repeat_flushes_cache_when_warmup_is_disabled(monkeypatch):
     ]
 
 
+def test_repeat_gt_1_sleeps_before_flush_cache(monkeypatch):
+    assert bench.REPEAT_FLUSH_CACHE_BUFFER_SECONDS == 0.5
+    requests = [{"prompt": [index], "max_tokens": 1} for index in range(2)]
+    events = _patch_benchmark_run(monkeypatch, requests)
+
+    async def fake_sleep(delay):
+        events.append(("sleep", delay))
+
+    monkeypatch.setattr(bench.asyncio, "sleep", fake_sleep)
+
+    args_r3 = bench_utils.parse_args(
+        [
+            "--base-url",
+            "http://localhost:8888",
+            "--dataset",
+            "random",
+            "--input-len",
+            "1",
+            "--output-len",
+            "1",
+            "--num-requests",
+            "2",
+            "--disable-warmup",
+            "--repeat",
+            "3",
+        ]
+    )
+    validate_args(args_r3)
+    asyncio.run(bench.run_benchmark(args_r3))
+    assert events == [
+        ("flush", None),
+        ("run", requests),
+        ("sleep", bench.REPEAT_FLUSH_CACHE_BUFFER_SECONDS),
+        ("flush", None),
+        ("run", requests),
+        ("sleep", bench.REPEAT_FLUSH_CACHE_BUFFER_SECONDS),
+        ("flush", None),
+        ("run", requests),
+    ]
+
+    events.clear()
+    args_r1 = bench_utils.parse_args(
+        [
+            "--base-url",
+            "http://localhost:8888",
+            "--dataset",
+            "random",
+            "--input-len",
+            "1",
+            "--output-len",
+            "1",
+            "--num-requests",
+            "2",
+            "--disable-warmup",
+            "--repeat",
+            "1",
+        ]
+    )
+    validate_args(args_r1)
+    asyncio.run(bench.run_benchmark(args_r1))
+    assert events == [
+        ("flush", None),
+        ("run", requests),
+    ]
+
+    events.clear()
+    args_no_flush = bench_utils.parse_args(
+        [
+            "--base-url",
+            "http://localhost:8888",
+            "--dataset",
+            "random",
+            "--input-len",
+            "1",
+            "--output-len",
+            "1",
+            "--num-requests",
+            "2",
+            "--disable-warmup",
+            "--disable-flush-cache",
+            "--repeat",
+            "2",
+        ]
+    )
+    validate_args(args_no_flush)
+    asyncio.run(bench.run_benchmark(args_no_flush))
+    assert events == [
+        ("run", requests),
+        ("run", requests),
+    ]
+
+    events.clear()
+    args_sweep = bench_utils.parse_args(
+        [
+            "--base-url",
+            "http://localhost:8888",
+            "--dataset",
+            "random",
+            "--input-len",
+            "1",
+            "--output-len",
+            "1",
+            "--num-requests",
+            "2",
+            "--disable-warmup",
+            "--max-concurrency",
+            "1",
+            "2",
+            "--repeat",
+            "2",
+        ]
+    )
+    validate_args(args_sweep)
+    asyncio.run(bench.run_benchmark(args_sweep))
+    assert events == [
+        ("flush", None),
+        ("run", requests),
+        ("sleep", bench.REPEAT_FLUSH_CACHE_BUFFER_SECONDS),
+        ("flush", None),
+        ("run", requests),
+        ("sleep", bench.REPEAT_FLUSH_CACHE_BUFFER_SECONDS),
+        ("flush", None),
+        ("run", requests),
+        ("sleep", bench.REPEAT_FLUSH_CACHE_BUFFER_SECONDS),
+        ("flush", None),
+        ("run", requests),
+    ]
+
+
 def test_disable_warmup_overrides_debug_mode_warmup(monkeypatch):
     requests = [{"prompt": [index], "max_tokens": 1} for index in range(3)]
     events = _patch_benchmark_run(monkeypatch, requests)

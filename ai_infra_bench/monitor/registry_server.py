@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import ipaddress
 import json
@@ -141,6 +142,21 @@ def _default_push_target_id(target: ScrapeTarget) -> str:
 def _load_studio_html() -> bytes:
     asset = resources.files("ai_infra_bench.monitor").joinpath("assets", "studio.html")
     return asset.read_text(encoding="utf-8").encode("utf-8")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_local_plotly_js() -> bytes | None:
+    """Return local ``plotly.min.js`` bytes when installed, enabling 100% offline plots."""
+    spec = importlib.util.find_spec("plotly")
+    if spec is None or not spec.origin:
+        return None
+    plotly_js = Path(spec.origin).resolve().parent / "package_data" / "plotly.min.js"
+    if not plotly_js.is_file():
+        return None
+    try:
+        return plotly_js.read_bytes()
+    except OSError:
+        return None
 
 
 def _parse_int_param(
@@ -682,6 +698,128 @@ class RegistryServer:
 
                 self._send_json(200, report)
 
+            def _handle_compare_plot_metrics(
+                self, params: Mapping[str, list[str]]
+            ) -> None:
+                from ai_infra_bench.monitor.compare_engine import (
+                    build_sessions_plot_metrics_payload,
+                )
+                from ai_infra_bench.utils.draw import render_metric_tables_html
+
+                raw_groups = params.get("sessions") or params.get("session_ids") or []
+                session_ids: list[str] = []
+                for chunk in raw_groups:
+                    for item in str(chunk).split(","):
+                        cleaned = item.strip()
+                        if cleaned:
+                            session_ids.append(cleaned)
+                if not session_ids:
+                    raise JobValidationError(
+                        "缺少必需的 sessions 参数（例如 sessions=sess_a,sess_b）",
+                        code="missing_field",
+                        field="sessions",
+                    )
+                if len(session_ids) > 20:
+                    raise JobValidationError(
+                        "sessions 最多支持 20 个会话 ID",
+                        code="invalid_param",
+                        field="sessions",
+                    )
+
+                stat = (_first_param(params, "stat") or "p95").lower()
+                stat_map = {"mean": "Mean", "p50": "P50", "p95": "P95", "p99": "P99"}
+                if stat not in stat_map:
+                    raise JobValidationError(
+                        f"不支持的统计口径 {stat!r}，可选: p95, p50, p99, mean",
+                        code="invalid_param",
+                        field="stat",
+                    )
+                mapped_stat = stat_map[stat]
+
+                theme_raw = (_first_param(params, "theme") or "").lower()
+                theme = theme_raw if theme_raw in {"light", "dark"} else None
+                embed = _parse_bool_param(params, "embed", False)
+                download = _parse_bool_param(params, "download", False)
+                frame_id = _first_param(params, "frame_id")
+
+                session_details: list[dict[str, Any]] = []
+                for sid in session_ids:
+                    detail = outer.store.get_session_detail(sid)
+                    if detail is None:
+                        raise StoreNotFoundError(
+                            f"会话不存在: {sid}",
+                            code="session_not_found",
+                            field="sessions",
+                        )
+                    session_details.append(detail)
+
+                baseline_job_id = _first_param(params, "baseline_job_id")
+                candidate_job_id = _first_param(params, "candidate_job_id")
+                if baseline_job_id:
+                    bjob = outer.store.get_job(baseline_job_id, include_logs=False)
+                    if bjob is None:
+                        raise StoreNotFoundError(
+                            f"基线任务不存在: {baseline_job_id}",
+                            code="job_not_found",
+                            field="baseline_job_id",
+                        )
+                    if bjob["session_id"] != session_details[0]["session_id"]:
+                        raise ValueError(
+                            f"baseline_job_id {baseline_job_id!r} 不属于会话 {session_details[0]['session_id']!r}"
+                        )
+                if candidate_job_id:
+                    cjob = outer.store.get_job(candidate_job_id, include_logs=False)
+                    if cjob is None:
+                        raise StoreNotFoundError(
+                            f"候选任务不存在: {candidate_job_id}",
+                            code="job_not_found",
+                            field="candidate_job_id",
+                        )
+                    target_sess = session_details[1 if len(session_details) > 1 else 0]
+                    if cjob["session_id"] != target_sess["session_id"]:
+                        raise ValueError(
+                            f"candidate_job_id {candidate_job_id!r} 不属于会话 {target_sess['session_id']!r}"
+                        )
+
+                records, default_baseline, title = build_sessions_plot_metrics_payload(
+                    session_details,
+                    baseline_job_id=baseline_job_id,
+                    candidate_job_id=candidate_job_id,
+                    baseline_session_id=_first_param(params, "baseline"),
+                    workload_filter=_first_param(params, "workload"),
+                    workload_q=_first_param(params, "workload_q"),
+                )
+                plotly_script_src = (
+                    "/assets/plotly.min.js"
+                    if (not download and _load_local_plotly_js() is not None)
+                    else None
+                )
+                html_text = render_metric_tables_html(
+                    records,
+                    title=title,
+                    default_baseline=default_baseline,
+                    default_stat=mapped_stat,
+                    embed=embed and not download,
+                    frame_id=frame_id,
+                    plotly_script_src=plotly_script_src,
+                    default_theme=theme,
+                )
+                extra_headers = None
+                if download:
+                    slug = re.sub(
+                        r"[^a-zA-Z0-9_.-]+", "-", "-vs-".join(session_ids[:3])
+                    )[:80].strip("-")
+                    fname = f"aib-plot-metrics-{slug or 'compare'}.html"
+                    extra_headers = {
+                        "Content-Disposition": f'attachment; filename="{fname}"'
+                    }
+                self._send_bytes(
+                    200,
+                    html_text.encode("utf-8"),
+                    "text/html; charset=utf-8",
+                    extra_headers=extra_headers,
+                )
+
             # -------------------- GET --------------------
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
@@ -693,6 +831,25 @@ class RegistryServer:
                         self._send_bytes(
                             200, _load_studio_html(), "text/html; charset=utf-8"
                         )
+                        return
+                    if route == "/assets/plotly.min.js":
+                        plotly_js = _load_local_plotly_js()
+                        if plotly_js is None:
+                            self._send_error_json(
+                                404,
+                                "local plotly.min.js not installed",
+                                code="not_found",
+                            )
+                        else:
+                            self.send_response(200)
+                            self.send_header(
+                                "Content-Type",
+                                "application/javascript; charset=utf-8",
+                            )
+                            self.send_header("Cache-Control", "public, max-age=86400")
+                            self.send_header("Content-Length", str(len(plotly_js)))
+                            self.end_headers()
+                            self.wfile.write(plotly_js)
                         return
                     if route == "/health":
                         self._send_json(200, {"status": "ok"})
@@ -773,8 +930,18 @@ class RegistryServer:
                                 code="invalid_param",
                                 field="view",
                             )
+                        archived_filter = (
+                            _first_param(params, "archived") or "active"
+                        ).lower()
+                        if archived_filter not in {"active", "archived", "all"}:
+                            raise JobValidationError(
+                                f"无效的 archived 参数 {archived_filter!r}，可选: active, archived, all",
+                                code="invalid_param",
+                                field="archived",
+                            )
                         page = outer.store.list_sessions_page(
                             status=_first_param(params, "status"),
+                            archived=archived_filter,
                             model=_first_param(params, "model"),
                             revision=_first_param(params, "revision"),
                             cluster=_first_param(params, "cluster"),
@@ -806,9 +973,19 @@ class RegistryServer:
                             params, "limit", default=50, min_value=1, max_value=500
                         )
                         assert limit is not None
+                        archived_filter = (
+                            _first_param(params, "archived") or "active"
+                        ).lower()
+                        if archived_filter not in {"active", "archived", "all"}:
+                            raise JobValidationError(
+                                f"无效的 archived 参数 {archived_filter!r}，可选: active, archived, all",
+                                code="invalid_param",
+                                field="archived",
+                            )
                         page = outer.store.list_jobs_page(
                             session_id=_first_param(params, "session_id"),
                             status=_first_param(params, "status"),
+                            archived=archived_filter,
                             job_type=_first_param(params, "job_type"),
                             model=_first_param(params, "model"),
                             revision=_first_param(params, "revision"),
@@ -974,6 +1151,9 @@ class RegistryServer:
                             code="invalid_param",
                             field="format",
                         )
+                    if route == "/api/compare/plot-metrics":
+                        self._handle_compare_plot_metrics(params)
+                        return
                     if route == "/api/trend":
                         self._handle_trend(params)
                         return
@@ -2010,11 +2190,35 @@ class RegistryServer:
                     "name": body.get("name"),
                     "notes": body.get("notes"),
                     "labels": body.get("labels"),
-                    "model": body.get("model"),
                     "is_baseline": body.get("is_baseline"),
                 }
+                if "model" in body:
+                    raw_model = body.get("model")
+                    if raw_model is not None and not isinstance(raw_model, str):
+                        raise JobValidationError(
+                            "'model' 必须是字符串或 null",
+                            code="invalid_param",
+                            field="model",
+                        )
+                    kwargs["model"] = raw_model
                 if "revision" in body:
-                    kwargs["revision"] = body.get("revision")
+                    raw_rev = body.get("revision")
+                    if raw_rev is not None and not isinstance(raw_rev, str):
+                        raise JobValidationError(
+                            "'revision' 必须是字符串或 null",
+                            code="invalid_param",
+                            field="revision",
+                        )
+                    kwargs["revision"] = raw_rev
+                if "archived" in body:
+                    raw_arch = body.get("archived")
+                    if not isinstance(raw_arch, bool):
+                        raise JobValidationError(
+                            "'archived' 必须是布尔值",
+                            code="invalid_param",
+                            field="archived",
+                        )
+                    kwargs["archived"] = raw_arch
                 updated = outer.store.update_session(session_id, **kwargs)
                 if updated is None:
                     self._send_error_json(
@@ -2031,6 +2235,7 @@ class RegistryServer:
                 body = self._read_json_object()
                 raw_name = body.get("name")
                 raw_notes = body.get("notes")
+                raw_archived = body.get("archived")
                 if (
                     "name" in body
                     and raw_name is not None
@@ -2051,10 +2256,37 @@ class RegistryServer:
                         code="invalid_param",
                         field="notes",
                     )
+                if "archived" in body and not isinstance(raw_archived, bool):
+                    raise JobValidationError(
+                        "'archived' 必须是布尔值",
+                        code="invalid_param",
+                        field="archived",
+                    )
+                sess_patch: dict[str, Any] = {}
+                if "model" in body:
+                    raw_model = body.get("model")
+                    if raw_model is not None and not isinstance(raw_model, str):
+                        raise JobValidationError(
+                            "'model' 必须是字符串或 null",
+                            code="invalid_param",
+                            field="model",
+                        )
+                    sess_patch["model"] = raw_model
+                if "revision" in body:
+                    raw_rev = body.get("revision")
+                    if raw_rev is not None and not isinstance(raw_rev, str):
+                        raise JobValidationError(
+                            "'revision' 必须是字符串或 null",
+                            code="invalid_param",
+                            field="revision",
+                        )
+                    sess_patch["revision"] = raw_rev
+
                 updated = outer.store.update_job_meta(
                     job_id,
                     name=raw_name if "name" in body else None,
                     notes=raw_notes if "notes" in body else None,
+                    archived=raw_archived if "archived" in body else None,
                 )
                 if updated is None:
                     self._send_error_json(
@@ -2063,11 +2295,20 @@ class RegistryServer:
                         code="job_not_found",
                         field="job_id",
                     )
-                else:
-                    outer.runner.events.publish(
-                        "job_updated", _job_sse_snapshot(updated)
+                    return
+
+                if sess_patch:
+                    sess_updated = outer.store.update_session(
+                        updated["session_id"], **sess_patch
                     )
-                    self._send_json(200, updated)
+                    if sess_updated is not None:
+                        outer.runner.events.publish("session_updated", sess_updated)
+                    refreshed = outer.store.get_job(job_id)
+                    if refreshed is not None:
+                        updated = refreshed
+
+                outer.runner.events.publish("job_updated", _job_sse_snapshot(updated))
+                self._send_json(200, updated)
 
             def _handle_delete_job(self, job_id: str) -> None:
                 res = outer.store.delete_job(job_id)

@@ -23,6 +23,7 @@ __all__ = [
     "format_mean",
     "format_percentile",
     "print_table",
+    "render_metric_tables_html",
     "export_metric_tables_html",
     "plot_metric_tables",
     "export_metrics_html",
@@ -810,16 +811,21 @@ def _json_for_script(value: Any) -> str:
     )
 
 
-def export_metric_tables_html(
+def render_metric_tables_html(
     metrics_source: Any,
-    output_path: str | Path,
     *,
     labels_filter: Sequence[str] | None = None,
     sample_size: int | None = None,
     seed: int | None = None,
     title: str = "AI Infra Bench Report",
-) -> Path:
-    """Export YAML/JSON/JSONL benchmark metrics as an interactive HTML dashboard."""
+    default_baseline: str | None = None,
+    default_stat: str | None = None,
+    embed: bool = False,
+    frame_id: str | None = None,
+    plotly_script_src: str | None = None,
+    default_theme: str | None = None,
+) -> str:
+    """Render YAML/JSON/JSONL benchmark metrics into an interactive HTML dashboard string."""
     if sample_size is not None and sample_size < 1:
         raise ValueError("sample_size must be >= 1")
     records = _load_metric_records(metrics_source)
@@ -852,7 +858,7 @@ def export_metric_tables_html(
             labels, min(sample_size, len(labels))
         )
 
-    page_data = {
+    page_data: Dict[str, Any] = {
         "title": title,
         "default_x_mode": default_x_mode,
         "aggregation_method": "median",
@@ -862,14 +868,58 @@ def export_metric_tables_html(
         "runs": run_rows,
         "aggregated_runs": aggregated_runs,
     }
+    if default_baseline and default_baseline in labels:
+        page_data["default_baseline"] = default_baseline
+    if default_stat:
+        page_data["default_stat"] = default_stat
+    if embed:
+        page_data["embed"] = True
+    if frame_id:
+        page_data["frame_id"] = frame_id
+
     data_json = _json_for_script(page_data)
     safe_title = html.escape(title, quote=True)
-    output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-
     html_document = REPORT_HTML_TEMPLATE.replace("__AIB_TITLE__", safe_title).replace(
         "__AIB_DATA_JSON__", data_json
     )
+    if embed:
+        html_document = html_document.replace(
+            '<html lang="en">', '<html lang="en" class="aib-embed">', 1
+        )
+    if default_theme in {"light", "dark"}:
+        html_document = html_document.replace(
+            '<meta name="color-scheme" content="light dark">',
+            f'<meta name="color-scheme" content="{default_theme}">',
+            1,
+        )
+    if plotly_script_src:
+        html_document = html_document.replace(
+            "https://cdn.plot.ly/plotly-2.35.2.min.js",
+            html.escape(plotly_script_src, quote=True),
+            1,
+        )
+    return html_document
+
+
+def export_metric_tables_html(
+    metrics_source: Any,
+    output_path: str | Path,
+    *,
+    labels_filter: Sequence[str] | None = None,
+    sample_size: int | None = None,
+    seed: int | None = None,
+    title: str = "AI Infra Bench Report",
+) -> Path:
+    """Export YAML/JSON/JSONL benchmark metrics as an interactive HTML dashboard."""
+    html_document = render_metric_tables_html(
+        metrics_source,
+        labels_filter=labels_filter,
+        sample_size=sample_size,
+        seed=seed,
+        title=title,
+    )
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(html_document, encoding="utf-8")
     return output
 

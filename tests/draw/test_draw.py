@@ -4,7 +4,10 @@ import pytest
 
 from ai_infra_bench.cli import main as cli_main
 from ai_infra_bench.utils import draw
-from ai_infra_bench.utils.draw import export_metric_tables_html
+from ai_infra_bench.utils.draw import (
+    export_metric_tables_html,
+    render_metric_tables_html,
+)
 
 
 def _metrics(label, throughput, concurrency=1, ttft=10, dynamic_summary=False):
@@ -352,3 +355,38 @@ def test_dashboard_includes_modern_comparison_controls_and_a11y_hooks(tmp_path):
     assert "computeParetoHull" in doc
     assert "renderCacheHierarchyPanel" in doc
     assert "renderFinishReasonPanel" in doc
+
+
+def test_render_metric_tables_html_embed_options_and_empty():
+    doc = render_metric_tables_html(
+        [_metrics("run-a", 100), _metrics("run-b", 150)],
+        title="Embedded Compare",
+        default_baseline="run-a",
+        default_stat="P95",
+        embed=True,
+        frame_id="frame-test",
+        plotly_script_src="/assets/plotly.min.js",
+        default_theme="dark",
+    )
+    assert '<html lang="en" class="aib-embed">' in doc
+    assert '<meta name="color-scheme" content="dark">' in doc
+    assert 'src="/assets/plotly.min.js"' in doc
+    assert "aib-plot-metrics-height" in doc
+
+    data_start = doc.index('<script id="metrics-data" type="application/json">')
+    data_start = doc.index(">", data_start) + 1
+    data_end = doc.index("</script>", data_start)
+    page_data = json.loads(doc[data_start:data_end])
+    assert page_data["default_baseline"] == "run-a"
+    assert page_data["default_stat"] == "P95"
+    assert page_data["embed"] is True
+    assert page_data["frame_id"] == "frame-test"
+
+    empty_doc = render_metric_tables_html([], title="Empty Plot", embed=True)
+    assert "Empty Plot" in empty_doc
+    empty_start = empty_doc.index('<script id="metrics-data" type="application/json">')
+    empty_start = empty_doc.index(">", empty_start) + 1
+    empty_end = empty_doc.index("</script>", empty_start)
+    empty_data = json.loads(empty_doc[empty_start:empty_end])
+    assert empty_data["labels"] == []
+    assert empty_data["runs"] == []

@@ -7357,3 +7357,840 @@ console.log("HISTORY_VIEW_UI_OK");
         check=True,
     )
     assert "HISTORY_VIEW_UI_OK" in proc.stdout
+
+
+def test_api_compare_plot_metrics_and_studio_integration(tmp_path):
+    """Verify /api/compare/plot-metrics (A/B, dual-job, multi-session, embed/download) & Studio UI wiring."""
+    import importlib.util
+    import shutil
+    import subprocess
+    import urllib.error
+    from pathlib import Path
+
+    server, base = _make_server(tmp_path)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _fetch_raw(url: str):
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with opener.open(req, timeout=8) as resp:
+                return resp.status, dict(resp.headers), resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return (
+                exc.code,
+                dict(exc.headers),
+                exc.read().decode("utf-8", errors="replace"),
+            )
+
+    def _extract_page_data(doc: str) -> dict:
+        s = doc.index('<script id="metrics-data" type="application/json">')
+        s = doc.index(">", s) + 1
+        e = doc.index("</script>", s)
+        return json.loads(doc[s:e])
+
+    try:
+        store = server.store
+        s1 = store.upsert_online_session(
+            base_url="http://127.0.0.1:31001",
+            target_label="server-0",
+            model="Qwen4-35B",
+            revision="tp2",
+        )["session_id"]
+        s2 = store.upsert_online_session(
+            base_url="http://127.0.0.1:31002",
+            target_label="server-1",
+            model="Qwen4-35B",
+            revision="tp4",
+        )["session_id"]
+        s3 = store.upsert_online_session(
+            base_url="http://127.0.0.1:31003",
+            target_label="server-2",
+            model="Qwen4-35B",
+            revision="tp8",
+        )["session_id"]
+
+        j1 = store.create_job(s1, "bench", {"dataset": "random"})["job_id"]
+        j2 = store.create_job(s1, "bench", {"dataset": "random"})["job_id"]
+
+        def _make_rec(tps: float, ttft: float, tpot: float, conc: int = 8) -> dict:
+            return {
+                "mode": "concurrency",
+                "max_concurrency": conc,
+                "peak_concurrency": conc,
+                "summary": {
+                    "duration_s": 10.0,
+                    "request_throughput_rps": tps / 50.0,
+                    "output_throughput_tps": tps,
+                    "total_token_throughput_tps": tps * 2.0,
+                    "total_requests": 32,
+                    "successful_requests": 32,
+                },
+                "metrics": {
+                    "ttft_ms": {
+                        "mean": ttft,
+                        "p50": ttft,
+                        "p95": ttft * 1.4,
+                        "p99": ttft * 1.8,
+                    },
+                    "tpot_ms": {
+                        "mean": tpot,
+                        "p50": tpot,
+                        "p95": tpot * 1.3,
+                        "p99": tpot * 1.6,
+                    },
+                    "latency_ms": {
+                        "mean": ttft + tpot * 32,
+                        "p95": (ttft + tpot * 32) * 1.3,
+                    },
+                },
+                "spec_tokens": {
+                    "total_proposed_drafts": 100,
+                    "total_correct_drafts": 60,
+                    "total_verify_count": 40,
+                    "accept_rate_pct": 60.0,
+                    "accept_length": 1.5,
+                },
+                "finish_reasons": {"stop": {"requests": 32, "pct": 100.0}},
+            }
+
+        snap = {"dataset": "random", "input_len": 512, "output_len": 128}
+        store.add_bench_run(
+            session_id=s1,
+            job_id=j1,
+            yaml_record=_make_rec(1000.0, 20.0, 12.0, 8),
+            workload="random 512/128",
+            config_snapshot=snap,
+        )
+        store.add_bench_run(
+            session_id=s1,
+            job_id=j2,
+            yaml_record=_make_rec(1250.0, 18.0, 10.0, 8),
+            workload="random 512/128",
+            config_snapshot=snap,
+        )
+        store.add_bench_run(
+            session_id=s2,
+            yaml_record=_make_rec(1400.0, 16.0, 9.0, 8),
+            workload="random 512/128",
+            config_snapshot=snap,
+        )
+        store.add_bench_run(
+            session_id=s3,
+            yaml_record=_make_rec(1650.0, 14.0, 8.0, 8),
+            workload="random 512/128",
+            config_snapshot=snap,
+        )
+
+        # 1. Two-session A/B comparison
+        st, _hdrs, doc = _fetch_raw(
+            f"{base}/api/compare/plot-metrics?sessions={s1},{s2}&stat=p95"
+        )
+        assert st == 200
+        pdata = _extract_page_data(doc)
+        assert len(pdata["labels"]) == 2
+        assert pdata["default_baseline"] == pdata["labels"][0]
+        assert pdata["default_stat"] == "P95"
+        cat_names = {c["name"] for c in pdata["categories"]}
+        assert {
+            "Benchmark Summary",
+            "Latency & Token Metrics",
+            "Spec Tokens Statistics",
+            "Finish Reason Statistics",
+        }.issubset(cat_names)
+
+        # 2. Same-session dual-job comparison
+        st, _hdrs, job_doc = _fetch_raw(
+            f"{base}/api/compare/plot-metrics?sessions={s1}&baseline_job_id={j1}&candidate_job_id={j2}"
+        )
+        assert st == 200
+        jp = _extract_page_data(job_doc)
+        assert len(jp["labels"]) == 2
+        assert jp["default_baseline"] == jp["labels"][0]
+        tps_vals = sorted(r["Output throughput"] for r in jp["runs"])
+        assert tps_vals == [1000.0, 1250.0]
+
+        # 3. Multi-session 3-session comparison
+        st, _hdrs, multi_doc = _fetch_raw(
+            f"{base}/api/compare/plot-metrics?sessions={s1},{s2},{s3}&baseline={s2}"
+        )
+        assert st == 200
+        mp = _extract_page_data(multi_doc)
+        assert len(mp["labels"]) == 3
+        assert "tp4" in mp["default_baseline"]
+
+        # 4. Embed + theme + local plotly asset
+        st, _hdrs, embed_doc = _fetch_raw(
+            f"{base}/api/compare/plot-metrics?sessions={s1},{s2}&embed=1&theme=dark&stat=p99&frame_id=frm-abc"
+        )
+        assert st == 200
+        assert '<html lang="en" class="aib-embed">' in embed_doc
+        assert '<meta name="color-scheme" content="dark">' in embed_doc
+        ep = _extract_page_data(embed_doc)
+        assert ep["embed"] is True
+        assert ep["frame_id"] == "frm-abc"
+        assert ep["default_stat"] == "P99"
+        if importlib.util.find_spec("plotly") is not None:
+            assert 'src="/assets/plotly.min.js"' in embed_doc
+            ast_code, ahdrs, abody = _fetch_raw(f"{base}/assets/plotly.min.js")
+            assert ast_code == 200
+            assert "javascript" in ahdrs.get("Content-Type", "")
+            assert len(abody) > 10000
+
+        # 5. Standalone download uses CDN Plotly and attachment header
+        st, dl_hdrs, dl_doc = _fetch_raw(
+            f"{base}/api/compare/plot-metrics?sessions={s1},{s2}&download=1"
+        )
+        assert st == 200
+        assert "attachment" in dl_hdrs.get("Content-Disposition", "")
+        assert "https://cdn.plot.ly/plotly-2.35.2.min.js" in dl_doc
+        assert 'class="aib-embed"' not in dl_doc
+
+        # 6. Error handling (400 missing sessions, 404 unknown session)
+        st_bad, _h, _b = _fetch_raw(f"{base}/api/compare/plot-metrics")
+        assert st_bad == 400
+        st_missing, _h, _b = _fetch_raw(
+            f"{base}/api/compare/plot-metrics?sessions=sess_does_not_exist"
+        )
+        assert st_missing == 404
+
+        # 7. Studio UI SSR checks for CompareView iframe + HistoryView plot-metrics button
+        node_bin = shutil.which("node")
+        studio_ui_dir = Path(__file__).resolve().parents[2] / "studio-ui"
+        if node_bin and (studio_ui_dir / "node_modules" / "esbuild").exists():
+            node_test = r"""
+const esbuild = require("esbuild");
+const React = require("react");
+const ReactDOMServer = require("react-dom/server");
+const assert = require("node:assert/strict");
+
+function loadTsx(entryPoint) {
+  const out = esbuild.buildSync({
+    entryPoints: [entryPoint],
+    bundle: true,
+    write: false,
+    format: "cjs",
+    platform: "node",
+    packages: "external",
+    jsx: "automatic",
+  });
+  const mod = { exports: {} };
+  new Function("exports", "module", "require", out.outputFiles[0].text)(
+    mod.exports,
+    mod,
+    require
+  );
+  return mod.exports;
+}
+
+const { CompareView } = loadTsx("src/views/CompareView.tsx");
+const { HistoryView } = loadTsx("src/views/HistoryView.tsx");
+
+const noop = () => {};
+const asyncNoop = async () => {};
+const sessA = {
+  session_id: "sess_a",
+  name: "Qwen4-35B · tp2",
+  base_url: "http://127.0.0.1:30000",
+  status: "online",
+  mode: "pull",
+  model: "Qwen4-35B",
+  revision: "tp2",
+  bench_count: 1,
+  eval_count: 0,
+};
+const sessB = {
+  session_id: "sess_b",
+  name: "Qwen4-35B · tp4",
+  base_url: "http://127.0.0.1:30001",
+  status: "online",
+  mode: "pull",
+  model: "Qwen4-35B",
+  revision: "tp4",
+  bench_count: 1,
+  eval_count: 0,
+};
+
+const cmpHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(CompareView, {
+    sessions: [sessA, sessB],
+    sessionsHasMore: false,
+    selectedBaseSession: sessA,
+    selectedCandSession: sessB,
+    onRememberSession: noop,
+    platformInfo: {},
+    activeTab: "perf",
+    onTabChange: noop,
+    baseSessionId: "sess_a",
+    candSessionId: "sess_b",
+    baselineJobId: null,
+    candidateJobId: null,
+    statKey: "p95",
+    onStatKeyChange: noop,
+    workloadScope: null,
+    onWorkloadScopeChange: noop,
+    highlightedLoadKey: null,
+    onHighlightedLoadKeyChange: noop,
+    rules: {},
+    onRulesChange: noop,
+    onClearRules: noop,
+    compareData: {
+      baseline_session: sessA,
+      candidate_session: sessB,
+      matched: [
+        {
+          row_id: "r1",
+          load_key: "c=8",
+          workload: "random",
+          mode: "concurrency",
+          max_concurrency: 8,
+          request_rate: null,
+          rounds: 1,
+          baseline_rounds: 1,
+          candidate_rounds: 1,
+          baseline_run_ids: ["ra"],
+          candidate_run_ids: ["rb"],
+          status: "ok",
+          output_throughput_tps: { baseline: 1000, candidate: 1400, delta: 400, delta_pct: 40, direction: "improved", unit: "tok/s" },
+          total_token_throughput_tps: { baseline: 2000, candidate: 2800, delta: 800, delta_pct: 40, direction: "improved", unit: "tok/s" },
+          request_throughput_rps: { baseline: 10, candidate: 14, delta: 4, delta_pct: 40, direction: "improved", unit: "req/s" },
+          ttft_p95_ms: { baseline: 20, candidate: 16, delta: -4, delta_pct: -20, direction: "improved", unit: "ms" },
+          tpot_p95_ms: { baseline: 12, candidate: 9, delta: -3, delta_pct: -25, direction: "improved", unit: "ms" },
+          e2e_p95_ms: { baseline: 200, candidate: 150, delta: -50, delta_pct: -25, direction: "improved", unit: "ms" },
+          ttft_ms: { p95: { baseline: 20, candidate: 16, delta: -4, delta_pct: -20, direction: "improved", unit: "ms" } },
+          tpot_ms: { p95: { baseline: 12, candidate: 9, delta: -3, delta_pct: -25, direction: "improved", unit: "ms" } },
+          itl_ms: { p95: { baseline: 12, candidate: 9, delta: -3, delta_pct: -25, direction: "improved", unit: "ms" } },
+          latency_ms: { p95: { baseline: 200, candidate: 150, delta: -50, delta_pct: -25, direction: "improved", unit: "ms" } },
+          failure_rate: { baseline: 0, candidate: 0, delta: 0, delta_pp: 0, direction: "unchanged", unit: "%" },
+          goodput_rps: { configured: false, baseline: null, candidate: null, delta: null, direction: "unknown", unit: "req/s" },
+        },
+      ],
+      unmatched: [],
+      correctness: [],
+      config_diffs: [],
+      ambiguities: [],
+    },
+    compareLoading: false,
+    compareError: null,
+    missingRecordNotice: null,
+    onRetryCompare: noop,
+    onSelectBase: noop,
+    onSelectCand: noop,
+    onSwapSessions: noop,
+    onSelectJobs: noop,
+    onPinBaseline: asyncNoop,
+    onSyncUrlEval: noop,
+    initialEvalInspect: null,
+    onJumpToLaunch: noop,
+  })
+);
+assert(cmpHtml.includes("/api/compare/plot-metrics"), "CompareView missing plot-metrics iframe");
+
+const histHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(HistoryView, {
+    activeTab: "sessions",
+    onTabChange: noop,
+    jobs: [],
+    jobFilters: {},
+    onJobFiltersChange: noop,
+    jobsHasMore: false,
+    jobsLoading: false,
+    jobsError: null,
+    onLoadMoreJobs: noop,
+    onRetryJobs: noop,
+    sessions: [sessA, sessB],
+    sessionFilters: {},
+    onSessionFiltersChange: noop,
+    sessionsHasMore: false,
+    sessionsLoading: false,
+    sessionsError: null,
+    onLoadMoreSessions: noop,
+    onRetrySessions: noop,
+    baseSessionId: null,
+    candSessionId: null,
+    baselineJobId: null,
+    candidateJobId: null,
+    selectedBaseSession: null,
+    selectedCandSession: null,
+    onOpenCompare: noop,
+    onOpenJobConsole: noop,
+    onCancelJob: asyncNoop,
+    onSelectJobAsBase: noop,
+    onSelectJobAsCand: noop,
+    onReuseJobConfig: asyncNoop,
+    onUpdateJobMeta: asyncNoop,
+    onDeleteJob: noop,
+    onSelectAsBase: noop,
+    onSelectAsCand: noop,
+    onPinBaseline: asyncNoop,
+    onUpdateSessionMeta: asyncNoop,
+    onDeleteSession: noop,
+    onJumpToComparePair: noop,
+    onJumpToLaunch: noop,
+  })
+);
+assert(histHtml.includes("plot-metrics 对比"), "HistoryView missing plot-metrics button");
+console.log("PLOT_METRICS_UI_OK");
+"""
+            proc = subprocess.run(
+                [node_bin, "-e", node_test],
+                cwd=str(studio_ui_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert "PLOT_METRICS_UI_OK" in proc.stdout
+    finally:
+        server.stop()
+
+
+def test_archive_edit_model_revision_and_job_eval_summary(tmp_path):
+    """Verify archive/restore, model/revision editing sync, job eval_summary, and SSR UI."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    server, base = _make_server(tmp_path)
+    opener = _opener_for_url(base)
+    try:
+        sess = server.store.upsert_online_session(
+            base_url="http://127.0.0.1:30099",
+            mode="external",
+            name="qwen-offline",
+            model="Qwen4-Old",
+            revision="tp1",
+            force_new=True,
+        )
+        sid = sess["session_id"]
+        job_done = server.store.create_job(
+            sid,
+            "eval_dataset",
+            {"suite": "gsm8k"},
+            name="initial-eval",
+        )
+        jid_done = job_done["job_id"]
+        server.store.add_bench_run(
+            session_id=sid,
+            job_id=jid_done,
+            workload="sharegpt",
+            round_num=1,
+            config_snapshot={"workload_name": "sharegpt", "num_requests": 10},
+            yaml_record={
+                "mode": "concurrency",
+                "max_concurrency": 4,
+                "request_rate": None,
+                "summary": {
+                    "output_throughput_tps": 567.8,
+                    "request_throughput_rps": 12.0,
+                    "total_requests": 10,
+                    "successful_requests": 10,
+                    "failed_requests": 0,
+                },
+                "metrics": {
+                    "ttft_ms": {"p95": 45.0},
+                    "tpot_ms": {"p95": 12.0},
+                    "latency_ms": {"p95": 180.0},
+                },
+            },
+        )
+        server.store.add_correctness_run(
+            session_id=sid,
+            job_id=jid_done,
+            eval_type="dataset",
+            suite_name="gsm8k",
+            passed=True,
+            correct_rate=0.925,
+            summary={"total_cases": 40, "correct_cases": 37},
+            cases=[{"idx": i, "correct": i < 37} for i in range(40)],
+        )
+        server.store.update_job(jid_done, status="succeeded", result_passed=True)
+
+        job_running = server.store.create_job(
+            sid,
+            "bench",
+            {"num_requests": 20},
+        )
+        jid_running = job_running["job_id"]
+        server.store.update_job(jid_running, status="running")
+
+        # 1. GET /api/jobs exposes eval_summary + peak_output_tps
+        st, jobs_payload = _http_json(opener, f"{base}/api/jobs?limit=20")
+        assert st == 200
+        fetched_done = next(j for j in jobs_payload["jobs"] if j["job_id"] == jid_done)
+        assert fetched_done["peak_output_tps"] == 567.8
+        assert len(fetched_done["eval_summary"]) == 1
+        assert fetched_done["eval_summary"][0]["suite_name"] == "gsm8k"
+        assert fetched_done["eval_summary"][0]["correct_rate"] == 0.925
+        assert fetched_done["eval_summary"][0]["cases_count"] == 40
+        assert fetched_done["eval_summary"][0]["passed"] is True
+
+        # 2. PATCH /api/jobs updates model/revision and syncs to parent session
+        st, patched_job = _http_json(
+            opener,
+            f"{base}/api/jobs/{jid_done}",
+            "PATCH",
+            {
+                "model": "Qwen4-35B",
+                "revision": "tp4-fp8",
+                "name": "gsm8k-tp4",
+                "notes": "tuned",
+            },
+        )
+        assert st == 200
+        assert patched_job["model"] == "Qwen4-35B"
+        assert patched_job["revision"] == "tp4-fp8"
+        assert patched_job["name"] == "gsm8k-tp4"
+        assert patched_job["notes"] == "tuned"
+
+        st, sess_after = _http_json(opener, f"{base}/api/sessions/{sid}")
+        assert st == 200
+        assert sess_after["model"] == "Qwen4-35B"
+        assert sess_after["revision"] == "tp4-fp8"
+
+        # 3. PATCH /api/jobs rejects archiving a running job with 409
+        st, err_409 = _http_json(
+            opener, f"{base}/api/jobs/{jid_running}", "PATCH", {"archived": True}
+        )
+        assert st == 409
+
+        # 4. Archive/restore & archived query filters on /api/jobs and /api/sessions
+        st, arch_job = _http_json(
+            opener, f"{base}/api/jobs/{jid_done}", "PATCH", {"archived": True}
+        )
+        assert st == 200 and arch_job["archived"] is True
+
+        st, active_jobs = _http_json(opener, f"{base}/api/jobs")
+        assert st == 200
+        assert all(j["job_id"] != jid_done for j in active_jobs["jobs"])
+
+        st, archived_jobs = _http_json(opener, f"{base}/api/jobs?archived=archived")
+        assert st == 200
+        assert [j["job_id"] for j in archived_jobs["jobs"]] == [jid_done]
+
+        st, all_jobs = _http_json(opener, f"{base}/api/jobs?archived=all")
+        assert st == 200
+        assert {j["job_id"] for j in all_jobs["jobs"]} >= {jid_done, jid_running}
+
+        st, arch_sess = _http_json(
+            opener,
+            f"{base}/api/sessions/{sid}",
+            "PATCH",
+            {"archived": True, "model": "Qwen4-Final", "revision": "rev-final"},
+        )
+        assert st == 200
+        assert arch_sess["archived"] is True
+        assert arch_sess["model"] == "Qwen4-Final"
+        assert arch_sess["revision"] == "rev-final"
+
+        st, active_sess = _http_json(opener, f"{base}/api/sessions")
+        assert st == 200 and all(
+            s["session_id"] != sid for s in active_sess["sessions"]
+        )
+
+        st, archived_sess = _http_json(opener, f"{base}/api/sessions?archived=archived")
+        assert st == 200 and [s["session_id"] for s in archived_sess["sessions"]] == [
+            sid
+        ]
+
+        st, restored_sess = _http_json(
+            opener, f"{base}/api/sessions/{sid}", "PATCH", {"archived": False}
+        )
+        assert st == 200 and restored_sess["archived"] is False
+
+        # 5. Studio UI SSR checks for simplified labels, eval scores, archived badge & candidate cancel
+        node_bin = shutil.which("node")
+        studio_ui_dir = Path(__file__).resolve().parents[2] / "studio-ui"
+        if node_bin and (studio_ui_dir / "node_modules" / "esbuild").exists():
+            node_test = r"""
+const esbuild = require("esbuild");
+const React = require("react");
+const ReactDOMServer = require("react-dom/server");
+const assert = require("node:assert/strict");
+
+function loadTsx(entryPoint) {
+  const out = esbuild.buildSync({
+    entryPoints: [entryPoint],
+    bundle: true,
+    write: false,
+    format: "cjs",
+    platform: "node",
+    packages: "external",
+    jsx: "automatic",
+  });
+  const mod = { exports: {} };
+  new Function("exports", "module", "require", out.outputFiles[0].text)(
+    mod.exports,
+    mod,
+    require
+  );
+  return mod.exports;
+}
+
+const { HistoryView } = loadTsx("src/views/HistoryView.tsx");
+const { CompareView } = loadTsx("src/views/CompareView.tsx");
+const noop = () => {};
+const asyncNoop = async () => {};
+
+const archivedJob = {
+  job_id: "job_eval_1",
+  session_id: "sess_1",
+  job_type: "eval_dataset",
+  status: "succeeded",
+  model: "Qwen4-35B",
+  revision: "tp4",
+  archived: true,
+  peak_output_tps: 567.8,
+  eval_summary: [{ eval_id: "ev_1", suite_name: "gsm8k", correct_rate: 0.925, cases_count: 40, passed: true }],
+  run_ids: ["run_1"],
+  eval_ids: ["ev_1"],
+  created_at: 1700000000,
+};
+
+const sessItem = {
+  session_id: "sess_1",
+  name: "Qwen4-35B · tp4",
+  base_url: "http://127.0.0.1:30000",
+  status: "offline",
+  mode: "offline",
+  model: "Qwen4-35B",
+  revision: "tp4",
+  archived: true,
+  bench_count: 1,
+  eval_count: 1,
+  peak_output_tps: 567.8,
+  eval_brief: { gsm8k: { eval_id: "ev_1", eval_type: "dataset", status: "ok", passed: true, correct_rate: 0.925 } },
+};
+
+const jobsHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(HistoryView, {
+    activeTab: "jobs",
+    onTabChange: noop,
+    jobs: [archivedJob],
+    jobFilters: {},
+    onJobFiltersChange: noop,
+    jobsHasMore: false,
+    jobsLoading: false,
+    jobsError: null,
+    onLoadMoreJobs: noop,
+    onRetryJobs: noop,
+    sessions: [sessItem],
+    sessionFilters: {},
+    onSessionFiltersChange: noop,
+    sessionsHasMore: false,
+    sessionsLoading: false,
+    sessionsError: null,
+    onLoadMoreSessions: noop,
+    onRetrySessions: noop,
+    baseSessionId: "sess_1",
+    candSessionId: "sess_1",
+    baselineJobId: null,
+    candidateJobId: "job_eval_1",
+    selectedBaseSession: sessItem,
+    selectedCandSession: sessItem,
+    onOpenCompare: noop,
+    onClearBase: noop,
+    onClearCand: noop,
+    onOpenJobConsole: noop,
+    onCancelJob: asyncNoop,
+    onSelectJobAsBase: noop,
+    onSelectJobAsCand: noop,
+    onReuseJobConfig: asyncNoop,
+    onUpdateJobMeta: asyncNoop,
+    onDeleteJob: noop,
+    onSelectAsBase: noop,
+    onSelectAsCand: noop,
+    onPinBaseline: asyncNoop,
+    onUpdateSessionMeta: asyncNoop,
+    onDeleteSession: noop,
+    onJumpToComparePair: noop,
+    onJumpToLaunch: noop,
+  })
+);
+assert(jobsHtml.includes("模型版本"), "Missing 模型版本 tab label");
+assert(!jobsHtml.includes("服务会话账本"), "Unexpected 服务会话账本 label");
+assert(!jobsHtml.includes("版本未知"), "Unexpected 版本未知");
+assert(jobsHtml.includes("gsm8k") && jobsHtml.includes("92.5%"), "Missing eval score in jobs table");
+assert(jobsHtml.includes("已归档"), "Missing 已归档 badge");
+assert(jobsHtml.includes("取消候选 B"), "Missing 取消候选 B action");
+assert(jobsHtml.includes('popover="auto"'), "Missing native popover");
+
+const sessHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(HistoryView, {
+    activeTab: "sessions",
+    onTabChange: noop,
+    jobs: [archivedJob],
+    jobFilters: {},
+    onJobFiltersChange: noop,
+    jobsHasMore: false,
+    jobsLoading: false,
+    jobsError: null,
+    onLoadMoreJobs: noop,
+    onRetryJobs: noop,
+    sessions: [sessItem],
+    sessionFilters: {},
+    onSessionFiltersChange: noop,
+    sessionsHasMore: false,
+    sessionsLoading: false,
+    sessionsError: null,
+    onLoadMoreSessions: noop,
+    onRetrySessions: noop,
+    baseSessionId: "sess_1",
+    candSessionId: "sess_1",
+    baselineJobId: null,
+    candidateJobId: null,
+    selectedBaseSession: sessItem,
+    selectedCandSession: sessItem,
+    onOpenCompare: noop,
+    onClearBase: noop,
+    onClearCand: noop,
+    onOpenJobConsole: noop,
+    onCancelJob: asyncNoop,
+    onSelectJobAsBase: noop,
+    onSelectJobAsCand: noop,
+    onReuseJobConfig: asyncNoop,
+    onUpdateJobMeta: asyncNoop,
+    onDeleteJob: noop,
+    onSelectAsBase: noop,
+    onSelectAsCand: noop,
+    onPinBaseline: asyncNoop,
+    onUpdateSessionMeta: asyncNoop,
+    onDeleteSession: noop,
+    onJumpToComparePair: noop,
+    onJumpToLaunch: noop,
+  })
+);
+assert(sessHtml.includes("gsm8k") && sessHtml.includes("92.5%"), "Missing eval score in sessions table");
+assert(sessHtml.includes("取消 B") && sessHtml.includes('popover="auto"'));
+assert(!sessHtml.includes("版本未知"));
+
+const cmpSingleHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(CompareView, {
+    sessions: [sessItem],
+    sessionsHasMore: false,
+    selectedBaseSession: sessItem,
+    selectedCandSession: null,
+    onRememberSession: noop,
+    platformInfo: {},
+    activeTab: "perf",
+    onTabChange: noop,
+    baseSessionId: "sess_1",
+    candSessionId: null,
+    baselineJobId: null,
+    candidateJobId: null,
+    statKey: "p95",
+    onStatKeyChange: noop,
+    workloadScope: null,
+    onWorkloadScopeChange: noop,
+    highlightedLoadKey: null,
+    onHighlightedLoadKeyChange: noop,
+    rules: {},
+    onRulesChange: noop,
+    onClearRules: noop,
+    compareData: {
+      baseline_session: sessItem,
+      candidate_session: null,
+      comparison_mode: "single",
+      single_execution: true,
+      matched: [
+        {
+          load_key: "sharegpt:c4",
+          workload: "sharegpt",
+          mode: "concurrency",
+          max_concurrency: 4,
+          request_rate: null,
+          baseline_run_ids: ["run_1"],
+          candidate_run_ids: [],
+          output_throughput_tps: { baseline: 567.8, candidate: null, direction: "equal" },
+          ttft_ms: { baseline: 45.0, candidate: null, direction: "equal" },
+          tpot_ms: { baseline: 12.0, candidate: null, direction: "equal" },
+          e2e_ms: { baseline: 180.0, candidate: null, direction: "equal" },
+          failure_rate: { baseline: 0, candidate: null, direction: "equal" },
+          telemetry: { baseline_available: false, candidate_available: false },
+        },
+      ],
+      unmatched: [],
+      correctness: [],
+    },
+    compareLoading: false,
+    compareError: null,
+    missingRecordNotice: null,
+    onRetryCompare: noop,
+    onSelectBase: noop,
+    onSelectCand: noop,
+    onClearBase: noop,
+    onClearCand: noop,
+    onSwapSessions: noop,
+    onSelectJobs: noop,
+    onPinBaseline: asyncNoop,
+    onSyncUrlEval: noop,
+    initialEvalInspect: null,
+    onJumpToLaunch: noop,
+  })
+);
+assert(cmpSingleHtml.includes("单版本查看"), "Missing single-version indicator");
+assert(cmpSingleHtml.includes("/api/compare/plot-metrics"), "Missing single-version plot-metrics iframe");
+assert(!cmpSingleHtml.includes("版本未知"));
+
+const cmpDualHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(CompareView, {
+    sessions: [sessItem],
+    sessionsHasMore: false,
+    selectedBaseSession: sessItem,
+    selectedCandSession: sessItem,
+    onRememberSession: noop,
+    platformInfo: {},
+    activeTab: "perf",
+    onTabChange: noop,
+    baseSessionId: "sess_1",
+    candSessionId: "sess_1",
+    baselineJobId: null,
+    candidateJobId: null,
+    statKey: "p95",
+    onStatKeyChange: noop,
+    workloadScope: null,
+    onWorkloadScopeChange: noop,
+    highlightedLoadKey: null,
+    onHighlightedLoadKeyChange: noop,
+    rules: {},
+    onRulesChange: noop,
+    onClearRules: noop,
+    compareData: {
+      baseline_session: sessItem,
+      candidate_session: sessItem,
+      comparison_mode: "dual",
+      single_execution: false,
+      matched: [],
+      unmatched: [],
+      correctness: [],
+    },
+    compareLoading: false,
+    compareError: null,
+    missingRecordNotice: null,
+    onRetryCompare: noop,
+    onSelectBase: noop,
+    onSelectCand: noop,
+    onClearBase: noop,
+    onClearCand: noop,
+    onSwapSessions: noop,
+    onSelectJobs: noop,
+    onPinBaseline: asyncNoop,
+    onSyncUrlEval: noop,
+    initialEvalInspect: null,
+    onJumpToLaunch: noop,
+  })
+);
+assert(cmpDualHtml.includes("取消候选 B"), "Missing 取消候选 B button");
+assert(!cmpDualHtml.includes("版本未知"));
+console.log("UX_UPGRADE_SSR_OK");
+"""
+            proc = subprocess.run(
+                [node_bin, "-e", node_test],
+                cwd=str(studio_ui_dir),
+                capture_output=True,
+                text=True,
+            )
+            assert (
+                proc.returncode == 0
+            ), f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            assert "UX_UPGRADE_SSR_OK" in proc.stdout
+    finally:
+        server.stop()

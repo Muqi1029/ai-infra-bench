@@ -8,9 +8,11 @@ REPORT_HTML_TEMPLATE = r"""<!doctype html>
   <meta name="color-scheme" content="light dark">
   <script>
   try {
-    var s = localStorage.getItem("aib-color-scheme");
-    if (s === "light" || s === "dark") {
-      document.querySelector('meta[name="color-scheme"]').content = s;
+    if (!document.documentElement.classList.contains("aib-embed")) {
+      var s = localStorage.getItem("aib-color-scheme");
+      if (s === "light" || s === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = s;
+      }
     }
   } catch (_e) {}
   </script>
@@ -1012,6 +1014,66 @@ REPORT_HTML_TEMPLATE = r"""<!doctype html>
       .band-divider {
         display: none;
       }
+    }
+
+    /* Studio iframe embed mode */
+    html.aib-embed body {
+      background: var(--surface);
+      overflow-x: hidden;
+    }
+    html.aib-embed .brand,
+    html.aib-embed #theme-toggle,
+    html.aib-embed footer {
+      display: none !important;
+    }
+    html.aib-embed .masthead {
+      position: static;
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      color: var(--text);
+    }
+    html.aib-embed .masthead-inner {
+      max-width: none;
+      padding: 8px 14px;
+      justify-content: flex-start;
+    }
+    html.aib-embed .masthead .seg-group {
+      background: var(--control-bg);
+      border: 1px solid var(--border);
+    }
+    html.aib-embed .masthead .seg-btn {
+      color: var(--text-muted);
+    }
+    html.aib-embed .masthead .seg-btn:hover {
+      color: var(--text);
+    }
+    html.aib-embed .masthead .seg-btn.active {
+      background: var(--brand);
+      color: var(--brand-fg);
+    }
+    html.aib-embed .masthead .rail-btn {
+      background: var(--control-bg);
+      border: 1px solid var(--control-border);
+      color: var(--text);
+    }
+    html.aib-embed .masthead .rail-btn:hover {
+      border-color: var(--control-border-hover);
+      background: var(--surface-subtle);
+    }
+    html.aib-embed .masthead .rail-btn[aria-pressed="true"] {
+      border-color: var(--brand);
+      background: var(--brand-soft);
+      color: var(--brand);
+    }
+    html.aib-embed .masthead .rail-btn-primary {
+      background: var(--brand);
+      border-color: var(--brand);
+      color: var(--brand-fg);
+    }
+    html.aib-embed main {
+      max-width: none;
+      padding: 14px 16px 20px;
+      gap: 14px;
     }
   </style>
 </head>
@@ -2799,6 +2861,7 @@ function render() {
       : "Select one or more run labels above to compare performance curves and telemetry.";
     dashboard.append(empty);
   }
+  postEmbedHeight();
 }
 
 function randomizeLabels() {
@@ -2814,8 +2877,9 @@ function randomizeLabels() {
 
 function exportSelectedHtml() {
   const selected = selectedLabels();
+  const { embed: _embed, frame_id: _frameId, ...baseData } = DATA;
   const exportedData = {
-    ...DATA,
+    ...baseData,
     labels: selected,
     selected_labels: selected,
     runs: (DATA.runs || []).filter((r) => selected.includes(r.label)),
@@ -2829,11 +2893,16 @@ function exportSelectedHtml() {
   };
   const serialized = JSON.stringify(exportedData).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
   const clone = document.documentElement.cloneNode(true);
+  clone.classList.remove("aib-embed");
   ["#dashboard", "#kpi-strip", "#label-chips", "#label-select", "#baseline-select", "#section-nav"].forEach((sel) => {
     const node = clone.querySelector(sel);
     if (node) node.replaceChildren();
   });
-  const source = clone.outerHTML;
+  let source = clone.outerHTML;
+  source = source.replace(
+    'src="/assets/plotly.min.js"',
+    'src="https://cdn.plot.ly/plotly-2.35.2.min.js"'
+  );
   const marker = /(<script id="metrics-data" type="application\/json">)[\s\S]*?(<\/script>)/;
   const exported = source.replace(marker, (_m, prefix, suffix) => prefix + serialized + suffix);
   const blob = new Blob(["<!doctype html>\n" + exported], { type: "text/html;charset=utf-8" });
@@ -2960,6 +3029,56 @@ window.addEventListener("storage", (event) => {
     render();
   }
 });
+
+let embedHeightRaf = 0;
+function postEmbedHeight() {
+  if (!DATA.embed || !window.parent || window.parent === window) return;
+  if (embedHeightRaf) cancelAnimationFrame(embedHeightRaf);
+  embedHeightRaf = requestAnimationFrame(() => {
+    embedHeightRaf = 0;
+    const h = Math.ceil(
+      Math.max(
+        document.documentElement ? document.documentElement.scrollHeight : 0,
+        document.body ? document.body.scrollHeight : 0
+      )
+    );
+    window.parent.postMessage(
+      { type: "aib-plot-metrics-height", height: h, frameId: DATA.frame_id || "" },
+      window.location.origin
+    );
+  });
+}
+
+if (DATA.default_baseline && DATA.labels.includes(DATA.default_baseline)) {
+  baselineLabel = DATA.default_baseline;
+}
+
+if (DATA.default_stat) {
+  const statBtns = [...document.querySelectorAll("#stat-tabs .seg-btn")];
+  const targetBtn = statBtns.find((b) => b.dataset.stat === DATA.default_stat);
+  if (targetBtn) {
+    statBtns.forEach((b) => b.classList.remove("active"));
+    targetBtn.classList.add("active");
+    activeStats = new Set(targetBtn.dataset.stat.split(","));
+  }
+}
+
+if (DATA.embed && window.parent && window.parent !== window) {
+  window.addEventListener("message", (event) => {
+    if (event.origin !== window.location.origin || !event.data) return;
+    if (event.data.type === "aib-studio-theme") {
+      const nextTheme = event.data.theme;
+      if ((nextTheme === "light" || nextTheme === "dark") && colorSchemeMeta) {
+        colorSchemeMeta.content = nextTheme;
+        syncControls();
+        render();
+      }
+    }
+  });
+  if (typeof ResizeObserver !== "undefined" && document.body) {
+    new ResizeObserver(() => postEmbedHeight()).observe(document.body);
+  }
+}
 
 syncControls();
 render();
