@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
+import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 compatibility
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 
 import pytest
 
@@ -203,12 +212,49 @@ def test_cli_and_studio_execute_identical_requests_rounds_and_counts(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def _load_pyproject(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8")
+    if tomllib is not None:
+        return tomllib.loads(text)
+
+    # Minimal stdlib fallback when running on Python 3.10 without tomli.
+    section = ""
+    project: dict = {"dependencies": [], "optional-dependencies": {}}
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        raw = lines[idx].strip()
+        idx += 1
+        if not raw or raw.startswith("#"):
+            continue
+        if raw.startswith("[") and raw.endswith("]"):
+            section = raw[1:-1].strip()
+            continue
+        if (
+            section not in {"project", "project.optional-dependencies"}
+            or "=" not in raw
+        ):
+            continue
+        key, rhs = raw.split("=", 1)
+        key = key.strip()
+        val_str = rhs.strip()
+        while val_str.count("[") > val_str.count("]") and idx < len(lines):
+            val_str += "\n" + lines[idx]
+            idx += 1
+        if not val_str.startswith("["):
+            continue
+        # Strip inline TOML comments outside quotes before ast.literal_eval
+        clean_lines = [re.sub(r"\s+#.*$", "", ln) for ln in val_str.splitlines()]
+        parsed_list = ast.literal_eval("\n".join(clean_lines))
+        if section == "project" and key == "dependencies":
+            project["dependencies"] = parsed_list
+        elif section == "project.optional-dependencies":
+            project["optional-dependencies"][key] = parsed_list
+    return {"project": project}
+
+
 def test_pyproject_default_dependencies_exclude_numpy():
-    pyproject = tomllib.loads(
-        (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(
-            encoding="utf-8"
-        )
-    )
+    pyproject = _load_pyproject(Path(__file__).resolve().parents[1] / "pyproject.toml")
     deps = pyproject["project"]["dependencies"]
     assert sorted(deps) == ["PyYAML", "aiohttp", "tqdm"]
     extras = pyproject["project"]["optional-dependencies"]
