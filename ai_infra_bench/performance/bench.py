@@ -311,6 +311,20 @@ def load_requests(args: Namespace) -> List[Dict]:
                 f"Prepared {len(requests)} ShareGPT requests with "
                 f"input_len={args.input_len}, output_len={args.output_len}"
             )
+        elif getattr(args, "output_len", None) is not None:
+            max_out = int(args.output_len)
+            updated_requests: List[Dict] = []
+            for payload in requests:
+                item = dict(payload)
+                if "max_completion_tokens" in item:
+                    item["max_completion_tokens"] = max_out
+                else:
+                    item["max_tokens"] = max_out
+                updated_requests.append(item)
+            requests = updated_requests
+            logger.info(
+                f"Applied max output_len={max_out} to {len(requests)} {args.dataset} requests"
+            )
     else:
         raise ValueError("one of --dataset or --payload-path is required")
 
@@ -821,9 +835,12 @@ async def run_benchmark(args: Namespace) -> int:
                     dict(goodput_thresholds) if goodput_thresholds else None
                 ),
             }
+            in_len_cfg = cfg_snap["input_len"]
+            out_len_cfg = cfg_snap["output_len"]
             workload_desc = (
-                f"{ds_kind}"
-                f"({getattr(args, 'input_len', '')}/{getattr(args, 'output_len', '')})"
+                f"{ds_kind}({in_len_cfg}/{out_len_cfg})"
+                if in_len_cfg is not None
+                else f"{ds_kind}(max_out={out_len_cfg})"
             )
             report_to_platform(
                 report_to,

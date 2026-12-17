@@ -223,10 +223,12 @@ def _first_param(params: Mapping[str, list[str]], name: str) -> str | None:
 class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
     address_family = socket.AF_INET6
     daemon_threads = True
+    block_on_close = False
 
 
 class _IPv4ThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    block_on_close = False
 
 
 class RegistryServer:
@@ -321,25 +323,29 @@ class RegistryServer:
             self.runner.start()
         self._thread = threading.Thread(
             target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.1},
             name="aib-monitor-registry",
             daemon=True,
         )
         self._thread.start()
 
     def stop(self) -> None:
+        self.runner.events.close_all()
         if self._thread is None:
+            self._server.server_close()
             if self._owns_runner:
                 self.runner.stop()
             if self._owns_store:
                 self.store.close()
             return
-        self.runner.events.close_all()
-        if self._owns_runner:
-            self.runner.stop()
+        # Shutdown and close the HTTP server first so the listening port is
+        # released immediately without waiting for background runner teardown.
         self._server.shutdown()
         self._server.server_close()
-        self._thread.join(timeout=5)
+        self._thread.join(timeout=2)
         self._thread = None
+        if self._owns_runner:
+            self.runner.stop()
         if self._owns_store:
             self.store.close()
 

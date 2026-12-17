@@ -931,8 +931,9 @@ export function LaunchView({
               </Tabs>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              <div className="flex flex-col gap-1.5">
+            {/* Standalone Workload Dataset Row */}
+            <div className="pb-4 border-b border-[var(--border)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="flex flex-col gap-1.5 sm:w-72">
                 <Label htmlFor="b-dataset-trigger">负载数据集</Label>
                 <Select value={form.bDataset} onValueChange={(v) => setField("bDataset", v)}>
                   <SelectTrigger id="b-dataset-trigger">
@@ -946,6 +947,14 @@ export function LaunchView({
                   </SelectContent>
                 </Select>
               </div>
+              <p className="m-0 text-xs text-[var(--text-muted)] sm:max-w-md">
+                {form.bDataset === "random"
+                  ? "random 模式按设定长度合成输入与输出 token，可配置输入/输出长度及前缀缓存比例。"
+                  : "非 random 数据集的输入内容来自真实样本，无法限制输入长度，仅支持设置最大输出长度。"}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
 
               {form.loadMode === "concurrency" ? (
                 <div className="flex flex-col gap-1.5">
@@ -1032,37 +1041,46 @@ export function LaunchView({
                 )}
               </div>
 
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="b-in-len">输入长度 (Input Tokens)</Label>
-                <Input
-                  id="b-in-len"
-                  type="number"
-                  min={1}
-                  value={form.bInLen}
-                  onChange={(e) => setField("bInLen", e.target.value)}
-                  aria-invalid={fieldErrors["b-in-len"] ? "true" : "false"}
-                  aria-describedby={fieldErrors["b-in-len"] ? errId("b-in-len") : undefined}
-                  className={cn("tabular-mono", fieldErrors["b-in-len"] && "border-[var(--crimson)]")}
-                />
-                {fieldErrors["b-in-len"] && (
-                  <span id={errId("b-in-len")} className="text-xs text-[var(--crimson)]">
-                    {fieldErrors["b-in-len"]}
-                  </span>
-                )}
-              </div>
+              {form.bDataset === "random" && (
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="b-in-len">输入长度 (Input Tokens)</Label>
+                  <Input
+                    id="b-in-len"
+                    type="number"
+                    min={1}
+                    value={form.bInLen}
+                    onChange={(e) => setField("bInLen", e.target.value)}
+                    aria-invalid={fieldErrors["b-in-len"] ? "true" : "false"}
+                    aria-describedby={fieldErrors["b-in-len"] ? errId("b-in-len") : undefined}
+                    className={cn("tabular-mono", fieldErrors["b-in-len"] && "border-[var(--crimson)]")}
+                  />
+                  {fieldErrors["b-in-len"] && (
+                    <span id={errId("b-in-len")} className="text-xs text-[var(--crimson)]">
+                      {fieldErrors["b-in-len"]}
+                    </span>
+                  )}
+                </div>
+              )}
 
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="b-out-len">输出长度 (Output Tokens)</Label>
+                <Label htmlFor="b-out-len">
+                  {form.bDataset === "random" ? "输出长度 (Output Tokens)" : "最大输出长度 (Max Output Tokens)"}
+                </Label>
                 <Input
                   id="b-out-len"
                   type="number"
-                  min={0}
+                  min={form.bDataset === "random" ? 0 : 1}
                   value={form.bOutLen}
                   onChange={(e) => setField("bOutLen", e.target.value)}
                   aria-invalid={fieldErrors["b-out-len"] ? "true" : "false"}
                   aria-describedby={fieldErrors["b-out-len"] ? errId("b-out-len") : undefined}
                   className={cn("tabular-mono", fieldErrors["b-out-len"] && "border-[var(--crimson)]")}
                 />
+                {form.bDataset !== "random" && !fieldErrors["b-out-len"] && (
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    输入长度由 {form.bDataset} 数据集决定，仅限制最大生成 token 数
+                  </span>
+                )}
                 {fieldErrors["b-out-len"] && (
                   <span id={errId("b-out-len")} className="text-xs text-[var(--crimson)]">
                     {fieldErrors["b-out-len"]}
@@ -1629,26 +1647,32 @@ export function LaunchView({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="b-cache-ratio">前缀缓存比例 (0~1)</Label>
-                <Input
-                  id="b-cache-ratio"
-                  value={form.bCacheRatio}
-                  onChange={(e) => setField("bCacheRatio", e.target.value)}
-                  className="tabular-mono"
-                />
+            {form.bDataset === "random" ? (
+              <div className="grid grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="b-cache-ratio">前缀缓存比例 (0~1)</Label>
+                  <Input
+                    id="b-cache-ratio"
+                    value={form.bCacheRatio}
+                    onChange={(e) => setField("bCacheRatio", e.target.value)}
+                    className="tabular-mono"
+                  />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="b-range-ratio">长度随机范围比例 (0~1)</Label>
+                  <Input
+                    id="b-range-ratio"
+                    value={form.bRangeRatio}
+                    onChange={(e) => setField("bRangeRatio", e.target.value)}
+                    className="tabular-mono"
+                  />
+                </div>
               </div>
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="b-range-ratio">长度随机范围比例 (0~1)</Label>
-                <Input
-                  id="b-range-ratio"
-                  value={form.bRangeRatio}
-                  onChange={(e) => setField("bRangeRatio", e.target.value)}
-                  className="tabular-mono"
-                />
+            ) : (
+              <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface-subtle)]/45 px-3 py-2 text-xs text-[var(--text-muted)]">
+                前缀缓存比例与长度随机范围比例仅适用于 <span className="tabular-mono">random</span> 数据集。
               </div>
-            </div>
+            )}
 
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="b-goodput">Goodput SLO 阈值 (留空表示不设 SLO)</Label>

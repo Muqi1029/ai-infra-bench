@@ -1,18 +1,26 @@
 import hashlib
+import http.client
 import logging
 import os
 import platform
 import shutil
+import socket
 import stat
+import struct
+import sys
 import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from tqdm import tqdm
+
 logger = logging.getLogger(__name__)
+_DEFAULT_URLOPEN = urllib.request.urlopen
 
 
 class BinaryError(RuntimeError):
@@ -191,8 +199,279 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _download(spec: ArchiveSpec, destination: Path, attempts: int = 3) -> None:
-    logger.info("Downloading %s %s from %s", spec.product, spec.version, spec.url)
+_SUPPORTED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
+
+
+def _normalize_proxy_url(proxy: str | None) -> str | None:
+    if proxy is None:
+        return None
+    cleaned = proxy.strip()
+    if not cleaned:
+        return None
+    if "://" not in cleaned:
+        cleaned = f"http://{cleaned}"
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in _SUPPORTED_PROXY_SCHEMES or not parsed.hostname:
+        raise BinaryError(
+            f"unsupported proxy URL {proxy!r}; expected http://, https://, socks5://, or socks5h://"
+        )
+    return cleaned
+
+
+def _redact_proxy_url(proxy_url: str) -> str:
+    parsed = urllib.parse.urlsplit(proxy_url)
+    if parsed.password is None:
+        return proxy_url
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{parsed.username}:***@{host}"
+    if parsed.port is not None:
+        netloc = f"{netloc}:{parsed.port}"
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
+    )
+
+
+def _resolve_proxy(url: str, proxy: str | None = None) -> tuple[str | None, bool]:
+    explicit = _normalize_proxy_url(proxy) or _normalize_proxy_url(
+        os.environ.get("AIB_MONITOR_PROXY")
+    )
+    if explicit is not None:
+        return explicit, True
+
+    parsed_target = urllib.parse.urlsplit(url)
+    target_host = parsed_target.hostname or ""
+    if target_host and urllib.request.proxy_bypass(target_host):
+        return None, False
+
+    proxies = urllib.request.getproxies()
+    scheme = parsed_target.scheme.lower()
+    env_proxy = proxies.get(scheme) or proxies.get("all")
+    if not env_proxy:
+        env_proxy = os.environ.get("ALL_PROXY") or os.environ.get("all_proxy")
+        from_all_proxy = bool(env_proxy)
+    else:
+        from_all_proxy = False
+    normalized = _normalize_proxy_url(env_proxy)
+    if normalized is None:
+        return None, False
+    proxy_scheme = urllib.parse.urlsplit(normalized).scheme.lower()
+    use_custom_opener = from_all_proxy or proxy_scheme in {"socks5", "socks5h"}
+    return normalized, use_custom_opener
+
+
+def _recv_exact(sock: socket.socket, count: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = count
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            raise OSError("SOCKS5 proxy closed connection unexpectedly")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _socks5_connect(
+    proxy_url: str,
+    target_host: str,
+    target_port: int,
+    timeout: float | None = None,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    parsed = urllib.parse.urlsplit(proxy_url)
+    scheme = parsed.scheme.lower()
+    proxy_host = parsed.hostname
+    if not proxy_host:
+        raise BinaryError(f"invalid SOCKS5 proxy URL: {proxy_url}")
+    proxy_port = parsed.port or 1080
+    username = (
+        urllib.parse.unquote(parsed.username) if parsed.username is not None else None
+    )
+    password = (
+        urllib.parse.unquote(parsed.password) if parsed.password is not None else None
+    )
+
+    sock = socket.create_connection(
+        (proxy_host, proxy_port),
+        timeout=timeout,
+        source_address=source_address,
+    )
+    try:
+        if username is not None and password is not None:
+            sock.sendall(b"\x05\x02\x00\x02")
+        else:
+            sock.sendall(b"\x05\x01\x00")
+        ver, method = _recv_exact(sock, 2)
+        if ver != 5:
+            raise OSError(f"unexpected SOCKS version from proxy: {ver}")
+        if method == 0x02:
+            if username is None or password is None:
+                raise OSError("SOCKS5 proxy requires username/password authentication")
+            u_bytes = username.encode("utf-8")
+            p_bytes = password.encode("utf-8")
+            if len(u_bytes) > 255 or len(p_bytes) > 255:
+                raise OSError("SOCKS5 username/password exceeds 255 bytes")
+            sock.sendall(
+                b"\x01"
+                + bytes([len(u_bytes)])
+                + u_bytes
+                + bytes([len(p_bytes)])
+                + p_bytes
+            )
+            auth_ver, auth_status = _recv_exact(sock, 2)
+            if auth_ver != 1 or auth_status != 0:
+                raise OSError("SOCKS5 username/password authentication failed")
+        elif method != 0x00:
+            raise OSError(f"SOCKS5 proxy rejected authentication method: {method:#x}")
+
+        addr_payload: bytes | None = None
+        for family, atyp in ((socket.AF_INET, b"\x01"), (socket.AF_INET6, b"\x04")):
+            try:
+                addr_payload = atyp + socket.inet_pton(family, target_host)
+                break
+            except OSError:
+                continue
+
+        if addr_payload is None and scheme == "socks5":
+            try:
+                infos = socket.getaddrinfo(
+                    target_host, target_port, type=socket.SOCK_STREAM
+                )
+                for family, _, _, _, sockaddr in infos:
+                    if family == socket.AF_INET:
+                        addr_payload = b"\x01" + socket.inet_pton(
+                            socket.AF_INET, sockaddr[0]
+                        )
+                        break
+                    if family == socket.AF_INET6:
+                        addr_payload = b"\x04" + socket.inet_pton(
+                            socket.AF_INET6, sockaddr[0]
+                        )
+                        break
+            except OSError:
+                addr_payload = None
+
+        if addr_payload is None:
+            host_bytes = target_host.encode("idna")
+            if len(host_bytes) > 255:
+                raise OSError(f"hostname too long for SOCKS5: {target_host}")
+            addr_payload = b"\x03" + bytes([len(host_bytes)]) + host_bytes
+
+        sock.sendall(b"\x05\x01\x00" + addr_payload + struct.pack("!H", target_port))
+        reply = _recv_exact(sock, 4)
+        if reply[0] != 5:
+            raise OSError(f"unexpected SOCKS5 reply version: {reply[0]}")
+        if reply[1] != 0:
+            raise OSError(f"SOCKS5 CONNECT failed with code {reply[1]:#x}")
+        atyp = reply[3]
+        if atyp == 1:
+            _recv_exact(sock, 6)
+        elif atyp == 4:
+            _recv_exact(sock, 18)
+        elif atyp == 3:
+            domain_len = _recv_exact(sock, 1)[0]
+            _recv_exact(sock, domain_len + 2)
+        else:
+            raise OSError(f"unexpected SOCKS5 ATYP in reply: {atyp:#x}")
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def _build_socks5_opener(proxy_url: str) -> urllib.request.OpenerDirector:
+    class _Socks5HTTPConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self.sock = _socks5_connect(
+                proxy_url,
+                self.host,
+                self.port,
+                timeout=self.timeout,
+                source_address=self.source_address,
+            )
+
+    class _Socks5HTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            target_host = self._tunnel_host or self.host
+            target_port = self._tunnel_port or self.port
+            sock = _socks5_connect(
+                proxy_url,
+                target_host,
+                target_port,
+                timeout=self.timeout,
+                source_address=self.source_address,
+            )
+            server_hostname = self._tunnel_host if self._tunnel_host else self.host
+            self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+
+    class _Socks5HTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+            return self.do_open(_Socks5HTTPConnection, req)
+
+    class _Socks5HTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+            return self.do_open(_Socks5HTTPSConnection, req, context=self._context)
+
+    return urllib.request.build_opener(_Socks5HTTPHandler(), _Socks5HTTPSHandler())
+
+
+def _open_request(
+    request: urllib.request.Request,
+    timeout: float,
+    proxy: str | None = None,
+):
+    if proxy is None and urllib.request.urlopen is not _DEFAULT_URLOPEN:
+        return urllib.request.urlopen(request, timeout=timeout)
+
+    resolved_proxy, use_custom_opener = _resolve_proxy(request.full_url, proxy)
+    if resolved_proxy is None or not use_custom_opener:
+        return urllib.request.urlopen(request, timeout=timeout)
+
+    scheme = urllib.parse.urlsplit(resolved_proxy).scheme.lower()
+    if scheme in {"socks5", "socks5h"}:
+        return _build_socks5_opener(resolved_proxy).open(request, timeout=timeout)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": resolved_proxy, "https": resolved_proxy})
+    )
+    return opener.open(request, timeout=timeout)
+
+
+def _parse_total_bytes(headers: object, downloaded: int, status: int) -> int | None:
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    if status == 206:
+        content_range = headers.get("Content-Range")
+        if isinstance(content_range, str) and "/" in content_range:
+            total_part = content_range.rsplit("/", 1)[-1].strip()
+            if total_part.isdigit():
+                return int(total_part)
+    content_length = headers.get("Content-Length")
+    if isinstance(content_length, str) and content_length.strip().isdigit():
+        length = int(content_length.strip())
+        return downloaded + length if status == 206 else length
+    return None
+
+
+def _download(
+    spec: ArchiveSpec,
+    destination: Path,
+    attempts: int = 3,
+    proxy: str | None = None,
+) -> None:
+    resolved_proxy, _ = _resolve_proxy(spec.url, proxy)
+    if resolved_proxy:
+        logger.info(
+            "Downloading %s %s from %s (via proxy %s)",
+            spec.product,
+            spec.version,
+            spec.url,
+            _redact_proxy_url(resolved_proxy),
+        )
+    else:
+        logger.info("Downloading %s %s from %s", spec.product, spec.version, spec.url)
     last_error: Exception | None = None
 
     for attempt in range(1, attempts + 1):
@@ -212,31 +491,42 @@ def _download(spec: ArchiveSpec, destination: Path, attempts: int = 3) -> None:
         request = urllib.request.Request(spec.url, headers=headers)
 
         try:
-            with urllib.request.urlopen(request, timeout=120) as response:
-                status = getattr(response, "status", response.getcode())
+            with _open_request(request, timeout=120, proxy=proxy) as response:
+                status = (
+                    response.status
+                    if hasattr(response, "status")
+                    else response.getcode()
+                )
                 append = downloaded > 0 and status == 206
                 if not append:
                     downloaded = 0
-                next_report = ((downloaded // (25 * 1024 * 1024)) + 1) * (
-                    25 * 1024 * 1024
+                total_bytes = _parse_total_bytes(
+                    getattr(response, "headers", None), downloaded, status
                 )
                 mode = "ab" if append else "wb"
-                with destination.open(mode) as output:
+                is_tty = sys.stderr.isatty()
+                with (
+                    destination.open(mode) as output,
+                    tqdm(
+                        total=total_bytes,
+                        initial=downloaded,
+                        unit="B",
+                        unit_scale=True,
+                        unit_divisor=1024,
+                        desc=f"{spec.product} {spec.version}",
+                        mininterval=0.2 if is_tty else 5.0,
+                        leave=True,
+                    ) as progress,
+                ):
                     while True:
-                        chunk = response.read(1024 * 1024)
+                        chunk = response.read(256 * 1024)
                         if not chunk:
                             break
                         downloaded += len(chunk)
                         if downloaded > 1024 * 1024 * 1024:
                             raise BinaryError(f"{spec.product} download exceeded 1 GiB")
                         output.write(chunk)
-                        if downloaded >= next_report:
-                            logger.info(
-                                "Downloaded %.0f MiB of %s",
-                                downloaded / 1024 / 1024,
-                                spec.product,
-                            )
-                            next_report += 25 * 1024 * 1024
+                        progress.update(len(chunk))
 
             actual = _file_sha256(destination)
             if actual == spec.sha256:
@@ -247,7 +537,12 @@ def _download(spec: ArchiveSpec, destination: Path, attempts: int = 3) -> None:
             destination.unlink(missing_ok=True)
         except BinaryError:
             raise
-        except (OSError, TimeoutError, urllib.error.URLError) as error:
+        except (
+            OSError,
+            TimeoutError,
+            urllib.error.URLError,
+            http.client.HTTPException,
+        ) as error:
             last_error = error
 
         if attempt < attempts:
@@ -288,7 +583,11 @@ def _find_executable(product: str, root: Path) -> Path:
     return executable
 
 
-def download_binary(product: str, cache_dir: Path) -> ResolvedBinary:
+def download_binary(
+    product: str,
+    cache_dir: Path,
+    proxy: str | None = None,
+) -> ResolvedBinary:
     spec = archive_spec(product)
     os_key, arch_key = _platform_key()
     install_dir = cache_dir.expanduser().resolve() / (
@@ -311,7 +610,7 @@ def download_binary(product: str, cache_dir: Path) -> ResolvedBinary:
         archive_path = temporary / "download.tar.gz"
         extracted = temporary / "extracted"
         extracted.mkdir()
-        _download(spec, archive_path)
+        _download(spec, archive_path, proxy=proxy)
         try:
             with tarfile.open(archive_path, "r:gz") as archive:
                 _validate_archive(archive, extracted)
@@ -338,6 +637,7 @@ def resolve_binary(
     cache_dir: Path,
     explicit: Path | None = None,
     grafana_home: Path | None = None,
+    proxy: str | None = None,
 ) -> ResolvedBinary:
     if runtime != "download":
         found = find_system_binary(product, explicit, grafana_home)
@@ -351,4 +651,4 @@ def resolve_binary(
             )
     if explicit is not None:
         return _resolve_explicit(product, explicit, grafana_home)
-    return download_binary(product, cache_dir)
+    return download_binary(product, cache_dir, proxy=proxy)

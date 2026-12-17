@@ -1,3 +1,4 @@
+import concurrent.futures
 import logging
 import os
 import signal
@@ -79,7 +80,7 @@ class ManagedProcess:
     log_file: IO[bytes]
     log_path: Path
 
-    def stop(self, timeout: float = 10) -> None:
+    def stop(self, timeout: float = 5) -> None:
         if self.process.poll() is not None:
             self.log_file.close()
             return
@@ -155,12 +156,25 @@ class MonitoringStack:
             time.sleep(0.5)
 
     def stop(self) -> None:
-        for managed in reversed(self.processes):
-            try:
-                managed.stop()
-            except OSError as error:
-                logger.warning("Could not stop %s: %s", managed.name, error)
+        processes = list(reversed(self.processes))
         self.processes.clear()
+        if not processes:
+            return
+        if len(processes) == 1:
+            try:
+                processes[0].stop()
+            except OSError as error:
+                logger.warning("Could not stop %s: %s", processes[0].name, error)
+            return
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(processes)
+        ) as executor:
+            futures = {executor.submit(p.stop): p for p in processes}
+            for fut, proc in futures.items():
+                try:
+                    fut.result()
+                except OSError as error:
+                    logger.warning("Could not stop %s: %s", proc.name, error)
 
 
 def prometheus_command(

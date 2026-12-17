@@ -156,6 +156,15 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default="auto",
         help="Use system binaries or download verified standalone binaries (default: %(default)s)",
     )
+    parser.add_argument(
+        "--proxy",
+        default=os.environ.get("AIB_MONITOR_PROXY"),
+        metavar="PROXY_URL",
+        help=(
+            "HTTP/HTTPS/SOCKS5 proxy URL for downloading Prometheus/Grafana "
+            "(default: $AIB_MONITOR_PROXY, or $HTTPS_PROXY/$HTTP_PROXY/$ALL_PROXY)"
+        ),
+    )
     parser.add_argument("--prometheus-bin", type=Path, help="Prometheus executable")
     parser.add_argument("--grafana-bin", type=Path, help="Grafana executable")
     parser.add_argument(
@@ -431,6 +440,7 @@ def run(args: argparse.Namespace) -> int:
             args.runtime,
             args.cache_dir,
             explicit=args.prometheus_bin,
+            proxy=args.proxy,
         )
     grafana = None
     if use_grafana:
@@ -440,6 +450,7 @@ def run(args: argparse.Namespace) -> int:
             args.cache_dir,
             explicit=args.grafana_bin,
             grafana_home=args.grafana_home,
+            proxy=args.proxy,
         )
 
     host = _display_host(args.listen_address)

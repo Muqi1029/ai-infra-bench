@@ -356,7 +356,14 @@ export function formatPreservedStepSummary(step: PreservedSuiteStep, index: numb
   const labelPrefix = `[${index + 1}] `;
   if (step.type === "bench") {
     const wl = p.workload_name || p.name || p.dataset || "bench";
-    const lenTxt = p.input_len != null || p.output_len != null ? ` ${p.input_len ?? "?"}/${p.output_len ?? "?"}` : "";
+    const lenTxt =
+      p.dataset === "random" || p.input_len != null
+        ? p.input_len != null || p.output_len != null
+          ? ` ${p.input_len ?? "?"}/${p.output_len ?? "?"}`
+          : ""
+        : p.output_len != null
+        ? ` 最大输出=${p.output_len}`
+        : "";
     const qpsTxt = Array.isArray(p.qps) && p.qps.length ? `QPS=[${p.qps.join(", ")}]` : "";
     const concVals = Array.isArray(p.max_concurrency)
       ? p.max_concurrency.filter((x: any) => x !== null && x !== undefined)
@@ -600,9 +607,12 @@ export function buildJobSubmission(
   }
 
   if (form.enableBench) {
-    const inLen = parseStrictInt(form.bInLen, { min: 1 });
-    if (!inLen.ok) addError("b-in-len", inLen.error);
-    const outLen = parseStrictInt(form.bOutLen, { min: 0 });
+    const isRandomDataset = form.bDataset === "random";
+    const inLen = isRandomDataset
+      ? parseStrictInt(form.bInLen, { min: 1 })
+      : { ok: true as const, value: null as number | null };
+    if (isRandomDataset && !inLen.ok) addError("b-in-len", inLen.error);
+    const outLen = parseStrictInt(form.bOutLen, { min: isRandomDataset ? 0 : 1 });
     if (!outLen.ok) addError("b-out-len", outLen.error);
     const numReq = parseStrictInt(form.bNumReq, { min: 1 });
     if (!numReq.ok) addError("b-num-req", numReq.error);
@@ -612,10 +622,14 @@ export function buildJobSubmission(
     if (!repeat.ok) addError("b-repeat", repeat.error);
     const seed = parseStrictInt(form.bSeed);
     if (!seed.ok) addError("b-seed", seed.error);
-    const cacheRatio = parseStrictFloat(form.bCacheRatio, { min: 0, max: 1 });
-    if (!cacheRatio.ok) addError("b-cache-ratio", cacheRatio.error);
-    const rangeRatio = parseStrictFloat(form.bRangeRatio, { min: 0, max: 1 });
-    if (!rangeRatio.ok) addError("b-range-ratio", rangeRatio.error);
+    const cacheRatio = isRandomDataset
+      ? parseStrictFloat(form.bCacheRatio, { min: 0, max: 1 })
+      : { ok: true as const, value: 0 };
+    if (isRandomDataset && !cacheRatio.ok) addError("b-cache-ratio", cacheRatio.error);
+    const rangeRatio = isRandomDataset
+      ? parseStrictFloat(form.bRangeRatio, { min: 0, max: 1 })
+      : { ok: true as const, value: 1 };
+    if (isRandomDataset && !rangeRatio.ok) addError("b-range-ratio", rangeRatio.error);
     const burstiness = parseStrictFloat(form.bBurstiness, { min: 0 });
     if (!burstiness.ok) addError("b-burstiness", burstiness.error);
 
@@ -688,15 +702,16 @@ export function buildJobSubmission(
         dataset: form.bDataset,
         max_concurrency: maxConcurrency,
         qps,
-        input_len: inLen.value,
+        ...(isRandomDataset ? { input_len: inLen.value } : {}),
         output_len: outLen.value,
         num_requests: numReq.value,
         num_warmup_requests: warmup.value,
         disable_warmup: warmup.value === 0,
         repeat: repeat.value,
         seed: seed.value,
-        cache_ratio: cacheRatio.value,
-        random_range_ratio: rangeRatio.value,
+        ...(isRandomDataset
+          ? { cache_ratio: cacheRatio.value, random_range_ratio: rangeRatio.value }
+          : {}),
         burstiness: burstiness.value,
         goodput: form.bGoodput.trim() || null,
         disable_flush_cache: form.bNoFlush,
@@ -704,8 +719,11 @@ export function buildJobSubmission(
         ...(form.apiKey.trim() ? { api_key: form.apiKey.trim() } : {}),
       };
       steps.push({ type: "bench", params: benchParams });
+      const lenDesc = isRandomDataset
+        ? `${inLen.value}/${outLen.value}`
+        : `最大输出 ${outLen.value}`;
       previewLines.push(
-        `性能压测 · ${form.bDataset} ${inLen.value}/${outLen.value} · ${loadSummary} · 每轮 ${numReq.value} 请求 × ${repeat.value} 轮 · 预热 ${warmup.value} · ${form.bNoFlush ? "不清缓存" : "每轮清缓存"}`
+        `性能压测 · ${form.bDataset} ${lenDesc} · ${loadSummary} · 每轮 ${numReq.value} 请求 × ${repeat.value} 轮 · 预热 ${warmup.value} · ${form.bNoFlush ? "不清缓存" : "每轮清缓存"}`
       );
     }
   }
@@ -927,7 +945,13 @@ export function analyzeSimpleFormLoss(steps: PreservedSuiteStep[]): string[] {
         if (!isDefaultCond) extra.push("conditions");
       }
       if (p.seed !== undefined && p.seed !== null) extra.push("seed");
-      if (benchStep && (p.input_len !== benchStep.params?.input_len || p.output_len !== benchStep.params?.output_len)) {
+      if (
+        benchStep &&
+        ((p.input_len != null &&
+          benchStep.params?.input_len != null &&
+          p.input_len !== benchStep.params?.input_len) ||
+          p.output_len !== benchStep.params?.output_len)
+      ) {
         extra.push("input_len/output_len");
       }
       if (extra.length) reasons.push(`${prefix} 含普通表单未涵盖字段：${extra.join(", ")}`);

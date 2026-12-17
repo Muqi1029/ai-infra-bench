@@ -450,9 +450,11 @@ def validate_args(args: Namespace) -> None:
 
     validate_output_args(args)
 
-    if getattr(args, "input_len", 1) < 1:
+    input_len = getattr(args, "input_len", None)
+    if input_len is not None and input_len < 1:
         raise ValueError("--input-len must be >= 1")
-    if getattr(args, "output_len", 0) < 0:
+    output_len = getattr(args, "output_len", None)
+    if output_len is not None and output_len < 0:
         raise ValueError("--output-len must be >= 0")
 
     random_range_ratio = getattr(args, "random_range_ratio", 1.0)
@@ -492,7 +494,7 @@ def validate_args(args: Namespace) -> None:
                 f"--num-requests is not provided, set to {args.num_requests}"
             )
 
-    if dataset == "sharegpt":
+    if dataset == "sharegpt" and getattr(args, "input_len", None) is not None:
         if not getattr(args, "tokenizer", None) and not getattr(args, "model", None):
             raise ValueError(
                 "--tokenizer or --model must be provided when setting ShareGPT lengths"

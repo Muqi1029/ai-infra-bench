@@ -5796,6 +5796,7 @@ def test_f07_reuse_job_config_round_trip_with_server_preview(tmp_path):
     import pytest
 
     studio_ui_dir = Path(__file__).resolve().parents[2] / "studio-ui"
+
     node_bin = shutil.which("node")
     if not node_bin or not (studio_ui_dir / "node_modules" / "esbuild").exists():
         pytest.skip("node/esbuild not available for studio-ui launchForm verification")
@@ -6108,6 +6109,7 @@ def test_f08_f09_same_session_job_ui_and_stale_append_race(tmp_path):
     import pytest
 
     studio_ui_dir = Path(__file__).resolve().parents[2] / "studio-ui"
+
     node_bin = shutil.which("node")
     if not node_bin or not (studio_ui_dir / "node_modules" / "esbuild").exists():
         pytest.skip("node/esbuild not available for studio-ui verification")
@@ -6339,3 +6341,85 @@ if (!expUrl.includes(`baseline_job_id=${j1}`) || !expUrl.includes(`candidate_job
         check=True,
     )
     assert "F08_F09_OK" in proc.stdout
+
+
+def test_bench_dataset_input_output_len_contract():
+    from ai_infra_bench.monitor.suite_config import validate_bench_params
+
+    rand_params = validate_bench_params({"dataset": "random", "output_len": 256})
+    assert rand_params["input_len"] == 1024
+    assert rand_params["output_len"] == 256
+
+    for ds in ("gsm8k", "gpqa", "sharegpt"):
+        ds_params = validate_bench_params({"dataset": ds, "output_len": 512})
+        assert ds_params["input_len"] is None
+        assert ds_params["output_len"] == 512
+
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node_bin = shutil.which("node")
+    studio_ui_dir = Path(__file__).resolve().parents[2] / "studio-ui"
+    if node_bin and (studio_ui_dir / "node_modules" / "esbuild").exists():
+        node_test = r"""
+const esbuild = require("esbuild");
+const out = esbuild.buildSync({
+  entryPoints: ["src/lib/launchForm.ts"],
+  bundle: true,
+  write: false,
+  format: "cjs",
+  platform: "node",
+});
+const mod = { exports: {} };
+new Function("exports", "module", "require", out.outputFiles[0].text)(mod.exports, mod, require);
+const lf = mod.exports;
+
+const target = {
+  onlineTarget: lf.MANUAL_TARGET_VALUE,
+  baseUrl: "http://127.0.0.1:30000",
+  sessionName: "",
+  model: "demo-model",
+  revision: "",
+};
+
+const formGsm = {
+  ...lf.createDefaultLaunchForm(),
+  enableBench: true,
+  bDataset: "gsm8k",
+  bInLen: "", // should be ignored for non-random datasets!
+  bOutLen: "512",
+  bCacheRatio: "0.5", // should be ignored for non-random datasets!
+};
+const resGsm = lf.buildJobSubmission(target, formGsm);
+if (!resGsm.ok) throw new Error("Expected non-random bench form to pass: " + JSON.stringify(resGsm.fieldErrors));
+if ("input_len" in resGsm.payload.params) throw new Error("Expected input_len omitted for gsm8k");
+if (resGsm.payload.params.output_len !== 512) throw new Error("Expected output_len=512");
+if ("cache_ratio" in resGsm.payload.params) throw new Error("Expected cache_ratio omitted for gsm8k");
+const cliGsm = lf.buildRedactedCliSnippet(resGsm.payload, "http://127.0.0.1:9091");
+if (cliGsm.includes("--input-len") || !cliGsm.includes("--output-len 512")) {
+  throw new Error("Unexpected CLI snippet for gsm8k: " + cliGsm);
+}
+
+const formRand = {
+  ...lf.createDefaultLaunchForm(),
+  enableBench: true,
+  bDataset: "random",
+  bInLen: "2048",
+  bOutLen: "128",
+};
+const resRand = lf.buildJobSubmission(target, formRand);
+if (!resRand.ok) throw new Error("Expected random bench form to pass");
+if (resRand.payload.params.input_len !== 2048 || resRand.payload.params.output_len !== 128) {
+  throw new Error("Unexpected random lengths: " + JSON.stringify(resRand.payload.params));
+}
+console.log("LAUNCH_DATASET_OK");
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", node_test],
+            cwd=str(studio_ui_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "LAUNCH_DATASET_OK" in proc.stdout

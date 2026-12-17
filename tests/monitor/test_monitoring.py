@@ -943,3 +943,229 @@ def test_s07_monitor_live_push_only_freshness_filters_and_deregister(tmp_path):
         assert hist_detail["status"] == "offline"
     finally:
         server.stop()
+
+
+def test_download_reports_progress_and_supports_all_proxy_and_redaction(
+    tmp_path, monkeypatch
+):
+    from ai_infra_bench.monitor import binaries
+    from ai_infra_bench.monitor.cli import parse_args
+
+    assert binaries._redact_proxy_url("socks5://user:secret@127.0.0.1:1080") == (
+        "socks5://user:***@127.0.0.1:1080"
+    )
+    with pytest.raises(BinaryError, match="unsupported proxy URL"):
+        binaries._normalize_proxy_url("ftp://127.0.0.1:21")
+
+    monkeypatch.delenv("AIB_MONITOR_PROXY", raising=False)
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    monkeypatch.delenv("http_proxy", raising=False)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:10808")
+
+    resolved, use_custom = binaries._resolve_proxy("https://github.com/a.tar.gz")
+    assert resolved == "socks5://127.0.0.1:10808"
+    assert use_custom is True
+
+    args = parse_args(["--proxy", "http://127.0.0.1:7890", "--no-prometheus"])
+    assert args.proxy == "http://127.0.0.1:7890"
+
+    payload = b"hello-prometheus-archive"
+    import hashlib
+
+    sha = hashlib.sha256(payload).hexdigest()
+    observed_tqdm = {}
+
+    class FakeTqdm:
+        def __init__(self, **kwargs):
+            observed_tqdm["init"] = kwargs
+            observed_tqdm["updates"] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def update(self, n):
+            observed_tqdm["updates"].append(n)
+
+    class FakeResponse:
+        status = 200
+        headers = {"Content-Length": str(len(payload))}
+
+        def __init__(self):
+            self._buf = io.BytesIO(payload)
+
+        def read(self, size):
+            return self._buf.read(size)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(binaries, "tqdm", FakeTqdm)
+    monkeypatch.setattr(
+        "urllib.request.urlopen", lambda req, timeout=120: FakeResponse()
+    )
+
+    dest = tmp_path / "archive.tar.gz"
+    spec = ArchiveSpec("prometheus", "3.13.2", "https://example.test/a.tar.gz", sha)
+    _download(spec, dest, attempts=1)
+
+    assert dest.read_bytes() == payload
+    assert observed_tqdm["init"]["total"] == len(payload)
+    assert sum(observed_tqdm["updates"]) == len(payload)
+
+
+def test_download_through_socks5_proxy(tmp_path):
+    import hashlib
+    import http.server
+    import struct
+    import threading
+
+    from ai_infra_bench.monitor.binaries import _download
+
+    payload = b"socks5-verified-archive-payload"
+    sha = hashlib.sha256(payload).hexdigest()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            return
+
+    http_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    http_port = http_srv.server_port
+    http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
+    http_thread.start()
+
+    proxy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    proxy_sock.bind(("127.0.0.1", 0))
+    proxy_sock.listen(4)
+    proxy_port = proxy_sock.getsockname()[1]
+    saw_connect = []
+
+    def _relay(src: socket.socket, dst: socket.socket):
+        try:
+            while True:
+                data = src.recv(4096)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def _serve_socks5():
+        while True:
+            try:
+                client, _ = proxy_sock.accept()
+            except OSError:
+                break
+            ver, nmethods = client.recv(2)
+            assert ver == 5
+            client.recv(nmethods)
+            client.sendall(b"\x05\x00")
+            ver, cmd, _, atyp = client.recv(4)
+            assert ver == 5 and cmd == 1
+            if atyp == 1:
+                host = socket.inet_ntoa(client.recv(4))
+            elif atyp == 3:
+                dlen = client.recv(1)[0]
+                host = client.recv(dlen).decode("ascii")
+            else:
+                raise AssertionError(f"unexpected atyp {atyp}")
+            port = struct.unpack("!H", client.recv(2))[0]
+            saw_connect.append((host, port))
+            upstream = socket.create_connection((host, port), timeout=5)
+            client.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            t1 = threading.Thread(target=_relay, args=(client, upstream), daemon=True)
+            t2 = threading.Thread(target=_relay, args=(upstream, client), daemon=True)
+            t1.start()
+            t2.start()
+
+    proxy_thread = threading.Thread(target=_serve_socks5, daemon=True)
+    proxy_thread.start()
+
+    try:
+        dest = tmp_path / "proxied.tar.gz"
+        spec = ArchiveSpec(
+            "prometheus",
+            "3.13.2",
+            f"http://127.0.0.1:{http_port}/prometheus.tar.gz",
+            sha,
+        )
+        _download(
+            spec,
+            dest,
+            attempts=1,
+            proxy=f"socks5h://127.0.0.1:{proxy_port}",
+        )
+        assert dest.read_bytes() == payload
+        assert saw_connect == [("127.0.0.1", http_port)]
+    finally:
+        proxy_sock.close()
+        http_srv.shutdown()
+        http_srv.server_close()
+
+
+def test_registry_server_stop_releases_port_promptly_with_active_sse(tmp_path):
+    import time
+
+    from ai_infra_bench.monitor.runner import EventBroker
+
+    broker = EventBroker()
+    full_q = broker.subscribe()
+    for i in range(full_q.maxsize):
+        broker.publish("tick", {"i": i})
+    broker.close_all()
+    # Even when full, close_all delivers the None sentinel and closes future subscriptions.
+    items = []
+    while not full_q.empty():
+        items.append(full_q.get_nowait())
+    assert items[-1] is None
+    assert broker.subscribe().get_nowait() is None
+
+    layout = create_runtime_layout(tmp_path / "runtime")
+    registry = TargetRegistry(
+        targets=[],
+        config_path=layout.prometheus_config,
+        scrape_interval="5s",
+        metrics_path="/metrics",
+        prometheus_url="http://127.0.0.1:19090",
+        sd_file_path=layout.targets_sd_path,
+    )
+    server = RegistryServer(registry, "127.0.0.1", 0)
+    server.start()
+    sse_resp = None
+    try:
+        sse_url = f"http://127.0.0.1:{server.port}/api/events"
+        sse_resp = _opener_for_url(sse_url).open(sse_url, timeout=5)
+        assert sse_resp.readline().startswith(b": connected")
+        port = server.port
+        t0 = time.monotonic()
+        server.stop()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.5
+        # Port must be re-bindable immediately after stop() (even with an open client).
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("127.0.0.1", port))
+    finally:
+        if sse_resp is not None:
+            sse_resp.close()
+        server.stop()

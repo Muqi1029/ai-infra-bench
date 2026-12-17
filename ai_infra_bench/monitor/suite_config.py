@@ -282,12 +282,24 @@ def validate_bench_params(
     else:
         mc_list = [_as_int(raw_mc, field=f"{prefix}.max_concurrency", min_value=1)]
 
-    input_len = _as_int(
-        params.get("input_len"),
-        field=f"{prefix}.input_len",
-        default=1024,
-        min_value=1,
-    )
+    raw_in_len = params.get("input_len")
+    if dataset == "random":
+        input_len = _as_int(
+            raw_in_len,
+            field=f"{prefix}.input_len",
+            default=1024,
+            min_value=1,
+        )
+    else:
+        input_len = (
+            _as_int(
+                raw_in_len,
+                field=f"{prefix}.input_len",
+                min_value=1,
+            )
+            if raw_in_len is not None
+            else None
+        )
     output_len = _as_int(
         params.get("output_len"),
         field=f"{prefix}.output_len",
@@ -357,7 +369,7 @@ def validate_bench_params(
         default=False,
     )
 
-    assert input_len is not None and cache_ratio is not None and range_ratio is not None
+    assert cache_ratio is not None and range_ratio is not None
     if cache_ratio > 0.0:
         if dataset != "random":
             raise JobValidationError(
@@ -365,6 +377,7 @@ def validate_bench_params(
                 code="invalid_param",
                 field=f"{prefix}.cache_ratio",
             )
+        assert input_len is not None
         prefix_len = compute_shared_prefix_len(input_len, cache_ratio)
         min_cacheable = max(int(input_len * range_ratio), 1) - 1
         if prefix_len < 1:

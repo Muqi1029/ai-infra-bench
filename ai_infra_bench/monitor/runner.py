@@ -46,10 +46,14 @@ class EventBroker:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._subscribers: set[queue.Queue[dict[str, Any] | None]] = set()
+        self._closed = False
 
     def subscribe(self) -> queue.Queue[dict[str, Any] | None]:
         q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=128)
         with self._lock:
+            if self._closed:
+                q.put_nowait(None)
+                return q
             self._subscribers.add(q)
         return q
 
@@ -62,6 +66,8 @@ class EventBroker:
         safe_data = redact_secrets(data)
         payload = {"event": event_type, "data": safe_data, "ts": round(time.time(), 3)}
         with self._lock:
+            if self._closed:
+                return
             subscribers = list(self._subscribers)
         for q in subscribers:
             try:
@@ -75,13 +81,18 @@ class EventBroker:
 
     def close_all(self) -> None:
         with self._lock:
+            self._closed = True
             subscribers = list(self._subscribers)
             self._subscribers.clear()
         for q in subscribers:
             try:
                 q.put_nowait(None)
             except queue.Full:
-                pass
+                try:
+                    q.get_nowait()
+                    q.put_nowait(None)
+                except (queue.Empty, queue.Full):
+                    pass
 
 
 class _JobProgressBar:
@@ -220,7 +231,7 @@ class PlatformRunner:
             if self._stop_async is not None:
                 self._loop.call_soon_threadsafe(self._stop_async.set)
             self.events.close_all()
-            self._thread.join(timeout=5.0)
+            self._thread.join(timeout=2.5)
             self._thread = None
             self._loop = None
             with self._secrets_lock:
@@ -691,7 +702,9 @@ class PlatformRunner:
 
         model = self._resolve_model(session, params)
         input_len = (
-            int(params["input_len"]) if params.get("input_len") is not None else 1024
+            int(params["input_len"])
+            if params.get("input_len") is not None
+            else (1024 if dataset == "random" else None)
         )
         output_len = (
             int(params["output_len"]) if params.get("output_len") is not None else 256
@@ -782,7 +795,11 @@ class PlatformRunner:
         workload_desc = (
             str(workload_name)
             if workload_name
-            else f"{dataset or 'custom'} {input_len}/{output_len}"
+            else (
+                f"{dataset or 'custom'} {input_len}/{output_len}"
+                if input_len is not None
+                else f"{dataset or 'custom'} max_out={output_len}"
+            )
             + (f" cache={cache_ratio:g}" if cache_ratio else "")
         )
         current_stage: dict[str, Any] = {

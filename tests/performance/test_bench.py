@@ -1702,3 +1702,29 @@ def test_r09_execute_benchmark_rounds_releases_outputs_after_callback(monkeypatc
         )
     )
     assert [len(r.outputs) for r in results_no_cb] == [16, 16]
+
+
+@pytest.mark.parametrize("dataset", ["gsm8k", "gpqa", "sharegpt"])
+def test_non_random_datasets_apply_output_len_without_input_len(monkeypatch, dataset):
+    raw = [{"messages": [{"role": "user", "content": "hello"}]}]
+    monkeypatch.setattr(bench, "read_packaged_requests", lambda ds: list(raw))
+    ns = Namespace(
+        dataset=dataset,
+        input_len=None,
+        output_len=128,
+        num_requests=10,
+        num_warmup_requests=0,
+        max_concurrency=[1],
+        qps=None,
+        request_rate=float("inf"),
+        metric_path=None,
+        dump_path=None,
+        random_range_ratio=1.0,
+        cache_ratio=0.0,
+        filter_constrained_grammar_requests=False,
+    )
+    validate_args(ns)
+    loaded = load_requests(ns)
+    assert len(loaded) == 1
+    assert loaded[0]["messages"] == [{"role": "user", "content": "hello"}]
+    assert loaded[0]["max_tokens"] == 128
