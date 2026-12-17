@@ -4,6 +4,8 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
+
 from ai_infra_bench.cli import main as cli_main
 from ai_infra_bench.monitor.config import create_runtime_layout, write_runtime_config
 from ai_infra_bench.monitor.registry_server import RegistryServer, _opener_for_url
