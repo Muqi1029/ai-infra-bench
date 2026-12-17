@@ -20,7 +20,9 @@ import {
   XCircle,
 } from "lucide-react";
 import type { LiveTarget } from "../types";
+import { parseCustomHeaders, type CustomHeaderRow } from "../lib/launchForm";
 import { cn, fmtAgeSeconds, fmtNum } from "../lib/utils";
+import { BackendAuthHeadersEditor } from "../components/BackendAuthHeadersEditor";
 import { Button } from "../components/ui/button";
 import { Input, Label } from "../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
@@ -48,7 +50,13 @@ interface MonitorViewProps {
   onSelectTarget: (label: string) => void;
   onJumpToBench: (label: string) => void;
   onRequestDeregister: (label: string) => void;
-  onRegisterManual: (url: string, labels: string[], revision?: string) => Promise<void>;
+  onRegisterManual: (
+    url: string,
+    labels: string[],
+    revision?: string,
+    apiKey?: string,
+    headers?: Record<string, string>
+  ) => Promise<void>;
   onOpenCliSheet: () => void;
   grafanaBaseUrl: string | null;
 }
@@ -72,6 +80,9 @@ export function MonitorView({
   const [regUrl, setRegUrl] = React.useState("");
   const [regRevision, setRegRevision] = React.useState("");
   const [regLabels, setRegLabels] = React.useState("");
+  const [regApiKey, setRegApiKey] = React.useState("");
+  const [regHeaders, setRegHeaders] = React.useState<CustomHeaderRow[]>([]);
+  const [regHeaderError, setRegHeaderError] = React.useState<string | undefined>(undefined);
   const [regBusy, setRegBusy] = React.useState(false);
   const [regFeedback, setRegFeedback] = React.useState<{ ok: boolean; msg: string } | null>(null);
   const urlInputRef = React.useRef<HTMLInputElement>(null);
@@ -160,6 +171,13 @@ export function MonitorView({
       urlInputRef.current?.focus();
       return;
     }
+    const parsedHdrs = parseCustomHeaders(regHeaders);
+    if (!parsedHdrs.ok) {
+      setRegHeaderError(parsedHdrs.error);
+      setRegFeedback({ ok: false, msg: parsedHdrs.error });
+      return;
+    }
+    setRegHeaderError(undefined);
     setRegBusy(true);
     setRegFeedback(null);
     try {
@@ -167,9 +185,18 @@ export function MonitorView({
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
-      await onRegisterManual(trimmed, parsedLabels, regRevision.trim() || undefined);
+      const hdrs = Object.keys(parsedHdrs.headers).length ? parsedHdrs.headers : undefined;
+      await onRegisterManual(
+        trimmed,
+        parsedLabels,
+        regRevision.trim() || undefined,
+        regApiKey.trim() || undefined,
+        hdrs
+      );
       setRegUrl("");
       setRegRevision("");
+      setRegApiKey("");
+      setRegHeaders([]);
       setRegFeedback({ ok: true, msg: `已接入服务 ${trimmed}` });
     } catch (err: any) {
       setRegFeedback({ ok: false, msg: `注册失败: ${err?.message || "请求异常"}` });
@@ -272,6 +299,21 @@ export function MonitorView({
                 <Plus className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                 <span>接入服务</span>
               </Button>
+            </div>
+            <div className="mt-3">
+              <BackendAuthHeadersEditor
+                apiKey={regApiKey}
+                onApiKeyChange={setRegApiKey}
+                headers={regHeaders}
+                onHeadersChange={(rows) => {
+                  setRegHeaders(rows);
+                  if (regHeaderError) setRegHeaderError(undefined);
+                }}
+                error={regHeaderError}
+                apiKeyInputId="reg-api-key"
+                heading="首次探测鉴权 / 请求 Header (可选，不入库)"
+                hint="仅用于首次接入探测模型元数据，不持久化保存"
+              />
             </div>
             {regFeedback && (
               <div

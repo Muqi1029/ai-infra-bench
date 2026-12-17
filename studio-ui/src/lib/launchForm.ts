@@ -18,6 +18,12 @@ export interface PreservedSuiteStep {
   params: Record<string, any>;
 }
 
+export interface CustomHeaderRow {
+  id: string;
+  key: string;
+  value: string;
+}
+
 export interface LaunchFormState {
   forceNew: boolean;
   // Capability switches
@@ -75,8 +81,9 @@ export interface LaunchFormState {
   stressProbeConcurrency: string;
   stressSpecialtyGroups: string[];
   stressCasesYaml: string;
-  // Optional transient runtime credential (never stored when reusing config!)
+  // Optional transient runtime credentials (never stored when reusing config!)
   apiKey: string;
+  customHeaders: CustomHeaderRow[];
   // Optional YAML suite mode
   yamlMode: boolean;
   yamlText: string;
@@ -140,6 +147,7 @@ export function createDefaultLaunchForm(): LaunchFormState {
     stressSpecialtyGroups: ["long_context_boundary", "streaming_thinking_tools"],
     stressCasesYaml: "",
     apiKey: "",
+    customHeaders: [],
     yamlMode: false,
     yamlText: "",
     preservedSteps: null,
@@ -406,6 +414,59 @@ export function formatPreservedStepSummary(step: PreservedSuiteStep, index: numb
   return `${labelPrefix}${step.type} · ${JSON.stringify(p)}`;
 }
 
+function mergeHeadersCi(
+  base: Record<string, string> | undefined,
+  override: Record<string, string> | undefined
+): Record<string, string> | undefined {
+  if (!base && !override) return undefined;
+  const out: Record<string, string> = {};
+  const ciMap = new Map<string, string>();
+  for (const src of [base, override]) {
+    if (!src) continue;
+    for (const [k, v] of Object.entries(src)) {
+      const trimmed = k.trim();
+      if (!trimmed) continue;
+      const lk = trimmed.toLowerCase();
+      const prevKey = ciMap.get(lk);
+      if (prevKey) delete out[prevKey];
+      ciMap.set(lk, trimmed);
+      out[trimmed] = v;
+    }
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/;
+
+export function parseCustomHeaders(
+  rows: CustomHeaderRow[] | undefined
+): { ok: true; headers: Record<string, string> } | { ok: false; error: string } {
+  const headers: Record<string, string> = {};
+  const seen = new Map<string, string>();
+  for (const row of rows || []) {
+    const key = (row.key || "").trim();
+    const val = row.value ?? "";
+    if (!key && !val) continue;
+    if (!key) {
+      return { ok: false, error: "自定义 Header 名称不能为空" };
+    }
+    if (!HEADER_NAME_RE.test(key)) {
+      return { ok: false, error: `Header 名称包含非法字符: ${key}` };
+    }
+    if (/[\r\n]/.test(val)) {
+      return { ok: false, error: `Header "${key}" 的值不能包含换行符` };
+    }
+    const lk = key.toLowerCase();
+    const dup = seen.get(lk);
+    if (dup) {
+      return { ok: false, error: `Header "${key}" 重复定义（与 "${dup}" 冲突）` };
+    }
+    seen.set(lk, key);
+    headers[key] = val;
+  }
+  return { ok: true, headers };
+}
+
 export function buildJobSubmission(
   target: LaunchTargetPreset,
   form: LaunchFormState
@@ -431,6 +492,14 @@ export function buildJobSubmission(
     addError("job-base-url", "Push 目标不能直接作为推理地址，请填写可直连的 HTTP(S) URL");
   }
 
+  const parsedHdrs = parseCustomHeaders(form.customHeaders);
+  let extraHeadersObj: Record<string, string> | undefined;
+  if (!parsedHdrs.ok) {
+    addError("job-headers", parsedHdrs.error);
+  } else if (Object.keys(parsedHdrs.headers).length > 0) {
+    extraHeadersObj = parsedHdrs.headers;
+  }
+
   if (form.yamlMode) {
     if (!form.yamlText.trim()) {
       addError("job-yaml-config", "请粘贴 YAML 套件配置");
@@ -453,6 +522,7 @@ export function buildJobSubmission(
         params: {
           yaml_config: form.yamlText,
           ...(form.apiKey.trim() ? { api_key: form.apiKey.trim() } : {}),
+          ...(extraHeadersObj ? { headers: extraHeadersObj } : {}),
         },
       },
       previewLines: ["按 YAML 套件配置执行（提交前由服务端完成字段校验并展开为共享步骤）"],
@@ -473,6 +543,14 @@ export function buildJobSubmission(
       }
       if (freshApiKey) {
         cleanParams.api_key = freshApiKey;
+      }
+      const stepHeaders =
+        cleanParams.headers && typeof cleanParams.headers === "object"
+          ? (cleanParams.headers as Record<string, string>)
+          : undefined;
+      const mergedHdrs = mergeHeadersCi(stepHeaders, extraHeadersObj);
+      if (mergedHdrs) {
+        cleanParams.headers = mergedHdrs;
       }
       if (rawStep.type === "eval_hidden_states") {
         const ref = typeof cleanParams.ref_base_url === "string" ? cleanParams.ref_base_url.trim() : "";
@@ -499,7 +577,14 @@ export function buildJobSubmission(
         revision,
         force_new_session: form.forceNew,
         job_type: cleanSteps.length === 1 ? cleanSteps[0].type : "suite",
-        params: cleanSteps.length === 1 ? cleanSteps[0].params : { steps: cleanSteps },
+        params:
+          cleanSteps.length === 1
+            ? cleanSteps[0].params
+            : {
+                steps: cleanSteps,
+                ...(freshApiKey ? { api_key: freshApiKey } : {}),
+                ...(extraHeadersObj ? { headers: extraHeadersObj } : {}),
+              },
       },
       previewLines,
       warnings: [],
@@ -532,6 +617,7 @@ export function buildJobSubmission(
           top_logprobs: topk.value,
           prompt: form.elPrompt,
           ...(form.apiKey.trim() ? { api_key: form.apiKey.trim() } : {}),
+          ...(extraHeadersObj ? { headers: extraHeadersObj } : {}),
         },
       });
       previewLines.push(
@@ -565,6 +651,7 @@ export function buildJobSubmission(
           max_tokens: maxTok.value,
           prompt: form.elPrompt,
           ...(form.apiKey.trim() ? { api_key: form.apiKey.trim() } : {}),
+          ...(extraHeadersObj ? { headers: extraHeadersObj } : {}),
         },
       });
       previewLines.push(
@@ -598,6 +685,7 @@ export function buildJobSubmission(
           repeat: rep.value,
           ...(form.edDatasetPath.trim() ? { dataset_path: form.edDatasetPath.trim() } : {}),
           ...(form.apiKey.trim() ? { api_key: form.apiKey.trim() } : {}),
+          ...(extraHeadersObj ? { headers: extraHeadersObj } : {}),
         },
       });
       previewLines.push(
@@ -614,7 +702,7 @@ export function buildJobSubmission(
     if (isRandomDataset && !inLen.ok) addError("b-in-len", inLen.error);
     const outLen = parseStrictInt(form.bOutLen, { min: isRandomDataset ? 0 : 1 });
     if (!outLen.ok) addError("b-out-len", outLen.error);
-    const numReq = parseStrictInt(form.bNumReq, { min: 1 });
+    const numReq = parseStrictInt(form.bNumReq, { min: 1, allowEmpty: !isRandomDataset });
     if (!numReq.ok) addError("b-num-req", numReq.error);
     const warmup = parseStrictInt(form.bWarmup, { min: 0 });
     if (!warmup.ok) addError("b-warmup", warmup.error);
@@ -704,7 +792,7 @@ export function buildJobSubmission(
         qps,
         ...(isRandomDataset ? { input_len: inLen.value } : {}),
         output_len: outLen.value,
-        num_requests: numReq.value,
+        ...(numReq.value != null ? { num_requests: numReq.value } : {}),
         num_warmup_requests: warmup.value,
         disable_warmup: warmup.value === 0,
         repeat: repeat.value,
@@ -717,13 +805,15 @@ export function buildJobSubmission(
         disable_flush_cache: form.bNoFlush,
         ...(overrideObj ? { override_payload: overrideObj } : {}),
         ...(form.apiKey.trim() ? { api_key: form.apiKey.trim() } : {}),
+        ...(extraHeadersObj ? { headers: extraHeadersObj } : {}),
       };
       steps.push({ type: "bench", params: benchParams });
       const lenDesc = isRandomDataset
         ? `${inLen.value}/${outLen.value}`
         : `最大输出 ${outLen.value}`;
+      const reqDesc = numReq.value != null ? `每轮 ${numReq.value} 请求` : "每轮全量数据集";
       previewLines.push(
-        `性能压测 · ${form.bDataset} ${lenDesc} · ${loadSummary} · 每轮 ${numReq.value} 请求 × ${repeat.value} 轮 · 预热 ${warmup.value} · ${form.bNoFlush ? "不清缓存" : "每轮清缓存"}`
+        `性能压测 · ${form.bDataset} ${lenDesc} · ${loadSummary} · ${reqDesc} × ${repeat.value} 轮 · 预热 ${warmup.value} · ${form.bNoFlush ? "不清缓存" : "每轮清缓存"}`
       );
     }
   }
@@ -761,6 +851,7 @@ export function buildJobSubmission(
             { metric: "p99_ttft_ms", operator: "<=", value: sTtft.value },
           ],
           ...(form.apiKey.trim() ? { api_key: form.apiKey.trim() } : {}),
+          ...(extraHeadersObj ? { headers: extraHeadersObj } : {}),
         },
       });
       previewLines.push(
@@ -805,6 +896,7 @@ export function buildJobSubmission(
           ...(form.stressSpecialtyGroups.length ? { specialty_groups: form.stressSpecialtyGroups } : {}),
           ...(form.stressCasesYaml.trim() ? { badcase_yaml: form.stressCasesYaml } : {}),
           ...(form.apiKey.trim() ? { api_key: form.apiKey.trim() } : {}),
+          ...(extraHeadersObj ? { headers: extraHeadersObj } : {}),
         },
       });
       previewLines.push(
@@ -845,7 +937,14 @@ export function buildJobSubmission(
       revision,
       force_new_session: form.forceNew,
       job_type: steps.length === 1 ? steps[0].type : "suite",
-      params: steps.length === 1 ? steps[0].params : { steps },
+      params:
+        steps.length === 1
+          ? steps[0].params
+          : {
+              steps,
+              ...(form.apiKey.trim() ? { api_key: form.apiKey.trim() } : {}),
+              ...(extraHeadersObj ? { headers: extraHeadersObj } : {}),
+            },
     },
     previewLines,
     warnings: form.simpleFormLossWarnings.length ? [...form.simpleFormLossWarnings] : [],
@@ -971,8 +1070,14 @@ export function hydrateFormFromJob(
   const base = createDefaultLaunchForm();
   base.enableBench = false;
   base.apiKey = ""; // Explicitly never carry old credentials!
+  base.customHeaders = [];
 
   const cleanRoot = stripSensitiveKeys(effectiveParams || {}) as Record<string, any>;
+  if (cleanRoot.headers && typeof cleanRoot.headers === "object") {
+    base.customHeaders = Object.entries(cleanRoot.headers as Record<string, unknown>)
+      .filter(([k]) => !isSensitiveHeaderName(k))
+      .map(([k, v], idx) => ({ id: `hdr-reuse-${idx}`, key: k, value: String(v ?? "") }));
+  }
 
   // Raw YAML suite without expanded steps -> preserve verbatim in YAML mode
   if (jobType === "suite" && typeof cleanRoot.yaml_config === "string" && !Array.isArray(cleanRoot.steps)) {
@@ -988,6 +1093,15 @@ export function hydrateFormFromJob(
           params: stripSensitiveKeys(s?.params || {}) as Record<string, any>,
         }))
       : [{ type: jobType, params: cleanRoot }];
+
+  if (base.customHeaders.length === 0) {
+    const firstStepHdrs = steps[0]?.params?.headers;
+    if (firstStepHdrs && typeof firstStepHdrs === "object") {
+      base.customHeaders = Object.entries(firstStepHdrs as Record<string, unknown>)
+        .filter(([k]) => !isSensitiveHeaderName(k))
+        .map(([k, v], idx) => ({ id: `hdr-reuse-step-${idx}`, key: k, value: String(v ?? "") }));
+    }
+  }
 
   for (const step of steps) {
     const p = step.params || {};
@@ -1014,7 +1128,11 @@ export function hydrateFormFromJob(
       }
       if (p.input_len !== undefined && p.input_len !== null) base.bInLen = String(p.input_len);
       if (p.output_len !== undefined && p.output_len !== null) base.bOutLen = String(p.output_len);
-      if (p.num_requests !== undefined && p.num_requests !== null) base.bNumReq = String(p.num_requests);
+      if (p.num_requests !== undefined && p.num_requests !== null) {
+        base.bNumReq = String(p.num_requests);
+      } else if (base.bDataset !== "random") {
+        base.bNumReq = "";
+      }
       if (p.num_warmup_requests !== undefined && p.num_warmup_requests !== null) {
         base.bWarmup = String(p.num_warmup_requests);
       } else if (p.disable_warmup === true) {
@@ -1170,11 +1288,31 @@ const SENSITIVE_KEY_MARKERS = [
   "private_key",
 ];
 const EXACT_SENSITIVE_KEYS = new Set(["token", "auth", "x-api-key", "x_api_key"]);
+const HEADER_SENSITIVE_MARKERS = [
+  "api-key",
+  "api_key",
+  "apikey",
+  "auth",
+  "token",
+  "secret",
+  "key",
+  "pass",
+  "cookie",
+  "cred",
+  "sig",
+  "bearer",
+];
 
 function isSensitiveKey(key: string): boolean {
   const lowered = String(key).trim().toLowerCase();
   if (EXACT_SENSITIVE_KEYS.has(lowered)) return true;
   return SENSITIVE_KEY_MARKERS.some((marker) => lowered.includes(marker));
+}
+
+export function isSensitiveHeaderName(key: string): boolean {
+  if (isSensitiveKey(key)) return true;
+  const lowered = String(key).trim().toLowerCase();
+  return HEADER_SENSITIVE_MARKERS.some((marker) => lowered.includes(marker));
 }
 
 export function stripSensitiveKeys(val: any): any {
@@ -1184,6 +1322,17 @@ export function stripSensitiveKeys(val: any): any {
     for (const [k, v] of Object.entries(val)) {
       if (isSensitiveKey(k)) continue;
       if (v === undefined) continue;
+      if (k.toLowerCase() === "headers" && v && typeof v === "object" && !Array.isArray(v)) {
+        const safeHeaders: Record<string, any> = {};
+        for (const [hk, hv] of Object.entries(v as Record<string, unknown>)) {
+          if (isSensitiveHeaderName(hk) || hv === undefined) continue;
+          safeHeaders[hk] = stripSensitiveKeys(hv);
+        }
+        if (Object.keys(safeHeaders).length > 0) {
+          out[k] = safeHeaders;
+        }
+        continue;
+      }
       if (k === "override_payload" && typeof v === "string" && v.trim()) {
         try {
           const parsed = JSON.parse(v);

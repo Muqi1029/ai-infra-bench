@@ -119,7 +119,14 @@ class _JobProgressBar:
         avg_str = str(info.get("Avg TPS") or "")
         if avg_str:
             try:
+                prev_tps = self.live_tps
                 self.live_tps = round(float(avg_str.split()[0]), 2)
+                if (
+                    prev_tps is None
+                    or self.completed >= self.total
+                    or (time.monotonic() - self._last_emit) >= 0.35
+                ):
+                    self._emit(force=True)
             except ValueError:
                 pass
 
@@ -157,6 +164,8 @@ class _JobProgressBar:
 def _job_sse_snapshot(job: Mapping[str, Any]) -> dict[str, Any]:
     """Build a compact, redacted job payload for SSE updates (avoiding 64KB log floods)."""
     snap = redact_secrets(dict(job))
+    snap.setdefault("name", "")
+    snap.setdefault("notes", "")
     logs = snap.get("logs_text")
     if isinstance(logs, str) and len(logs) > 4000:
         snap["logs_text"] = logs[-4000:]
@@ -243,6 +252,8 @@ class PlatformRunner:
         job_type: str,
         params: Mapping[str, Any],
         *,
+        name: str | None = None,
+        notes: str | None = None,
         idempotency_key: str | None = None,
         request_fingerprint: str | None = None,
     ) -> dict[str, Any]:
@@ -250,6 +261,8 @@ class PlatformRunner:
             session_id,
             job_type,
             params,
+            name=name,
+            notes=notes,
             idempotency_key=idempotency_key,
             request_fingerprint=request_fingerprint,
         )
@@ -261,6 +274,8 @@ class PlatformRunner:
         job_type: str,
         params: Mapping[str, Any],
         *,
+        name: str | None = None,
+        notes: str | None = None,
         idempotency_key: str | None = None,
         request_fingerprint: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
@@ -279,6 +294,8 @@ class PlatformRunner:
             session_id,
             norm_type,
             safe_params,
+            name=name,
+            notes=notes,
             idempotency_key=idempotency_key,
             request_fingerprint=request_fingerprint,
         )
@@ -340,6 +357,10 @@ class PlatformRunner:
             self.events.publish("job_updated", _job_sse_snapshot(updated))
         return updated
 
+    def cleanup_deleted_job(self, job_id: str) -> None:
+        with self._secrets_lock:
+            self._job_secrets.pop(job_id, None)
+
     # ------------------------------------------------------------------
     # Background live metrics polling for active Pull targets
     # ------------------------------------------------------------------
@@ -369,7 +390,13 @@ class PlatformRunner:
                 "monitor_tick", {"target": target.label, "point": enriched}
             )
 
-    def _sample_target_now(self, session: Mapping[str, Any]) -> dict[str, Any] | None:
+    def _sample_target_now(
+        self,
+        session: Mapping[str, Any],
+        *,
+        api_key: str | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> dict[str, Any] | None:
         target_label = session.get("target_label")
         if self.registry is not None and target_label and session.get("mode") == "push":
             pushed = self.registry.get_pushed_metrics(str(target_label))
@@ -382,16 +409,26 @@ class PlatformRunner:
         )
         if str(metrics_url).startswith("push://"):
             return None
-        return scrape_metrics_point(str(metrics_url), timeout=1.5)
+        return scrape_metrics_point(
+            str(metrics_url), timeout=1.5, api_key=api_key, headers=headers
+        )
 
     async def _window_sampler(
         self,
         session: Mapping[str, Any],
         stop_evt: asyncio.Event,
         samples: list[dict[str, Any]],
+        *,
+        api_key: str | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
         while not stop_evt.is_set():
-            pt = await asyncio.to_thread(self._sample_target_now, session)
+            pt = await asyncio.to_thread(
+                self._sample_target_now,
+                session,
+                api_key=api_key,
+                headers=headers,
+            )
             if pt is not None:
                 samples.append(pt)
                 if lbl := session.get("target_label"):
@@ -465,10 +502,14 @@ class PlatformRunner:
 
                 # Refresh server fingerprint if not yet populated.
                 if not (session.get("server_info") or {}).get("reachable"):
+                    probe_kwargs: dict[str, Any] = {}
+                    if hdrs := runtime_params.get("headers"):
+                        probe_kwargs["headers"] = hdrs
                     probed = await asyncio.to_thread(
                         probe_service_info,
                         session["base_url"],
                         runtime_params.get("api_key"),
+                        **probe_kwargs,
                     )
                     if probed.get("reachable"):
                         session = (
@@ -663,6 +704,7 @@ class PlatformRunner:
         )
         from ai_infra_bench.performance.bench_utils import (
             BENCH_AIOHTTP_TIMEOUT_SECONDS,
+            format_benchmark_tables,
             parse_goodput,
             set_seed,
             validate_args,
@@ -712,7 +754,11 @@ class PlatformRunner:
         num_requests = (
             int(params["num_requests"])
             if params.get("num_requests") is not None
-            else 64
+            else (
+                64
+                if (dataset == "random" or params.get("prompt") is not None)
+                else None
+            )
         )
         num_warmup = (
             int(params["num_warmup_requests"])
@@ -752,6 +798,7 @@ class PlatformRunner:
         ns = argparse.Namespace(
             base_url=sanitize_url(session["base_url"]),
             api_key=str(params.get("api_key") or "EMPTY"),
+            headers=params.get("headers"),
             model=model,
             seed=seed,
             override_payload=params.get("override_payload"),
@@ -854,10 +901,22 @@ class PlatformRunner:
             current_stage["base_pct"] = base_pct
             current_stage["total_rounds"] = total_rounds
             current_stage["name"] = stage_name
+            self._emit_job_progress(
+                job_id,
+                {"pct": base_pct, "stage": stage_name},
+                f"Starting {stage_name}...",
+                extra_secrets=secret_strings,
+            )
             samples: list[dict[str, Any]] = []
             stop_sample = asyncio.Event()
             sampler_task = asyncio.create_task(
-                self._window_sampler(session, stop_sample, samples)
+                self._window_sampler(
+                    session,
+                    stop_sample,
+                    samples,
+                    api_key=params.get("api_key"),
+                    headers=params.get("headers"),
+                )
             )
             return {
                 "step_tag": step_tag,
@@ -871,7 +930,12 @@ class PlatformRunner:
             ctx["stop_sample"].set()
             await asyncio.gather(ctx["sampler_task"], return_exceptions=True)
 
-            final_pt = await asyncio.to_thread(self._sample_target_now, session)
+            final_pt = await asyncio.to_thread(
+                self._sample_target_now,
+                session,
+                api_key=params.get("api_key"),
+                headers=params.get("headers"),
+            )
             if final_pt is not None:
                 ctx["samples"].append(final_pt)
 
@@ -879,7 +943,7 @@ class PlatformRunner:
             ts_str = time.strftime(
                 "%Y-%m-%d %H:%M:%S", time.localtime(round_res.t_end_unix)
             )
-            yaml_record = _OutputStats(
+            stats = _OutputStats(
                 round_res.outputs,
                 round_res.duration_s,
                 round_res.max_concurrency,
@@ -888,7 +952,9 @@ class PlatformRunner:
                 ts=ts_str,
                 goodput_thresholds=goodput_thresholds,
                 peak_concurrency=round_res.peak_concurrency,
-            ).build_yaml_record()
+            )
+            yaml_record = stats.build_yaml_record()
+            rendered_tables = format_benchmark_tables(stats)
             yaml_record["warmup"] = dict(round_res.warmup_info)
             yaml_record["flush_cache"] = dict(round_res.flush_cache_info)
 
@@ -1007,26 +1073,36 @@ class PlatformRunner:
             )
             tpot_p95 = (yaml_record.get("metrics") or {}).get("tpot_ms", {}).get("p95")
             kv_peak = (telemetry_slice.get("summary") or {}).get("kv_cache_peak_pct")
+            summary_line = f"Finished {ctx['step_tag']} (rep {round_res.round_index}, status={round_res.status}): " f"output_tps={out_tps} tok/s, tpot_p95={tpot_p95} ms" + (
+                f", kv_peak={kv_peak}%" if kv_peak is not None else ""
+            ) + (
+                f", {inc_reason}" if inc_reason else ""
+            )
+            full_log_block = (
+                f"{summary_line}\n{rendered_tables}"
+                if rendered_tables
+                else summary_line
+            )
+            round_prog: dict[str, Any] = {
+                "pct": min(
+                    98,
+                    int(
+                        10
+                        + 85
+                        * (
+                            round_res.global_round_index
+                            / max(round_res.total_rounds, 1)
+                        )
+                    ),
+                ),
+                "stage": ctx["stage_name"],
+            }
+            if isinstance(out_tps, (int, float)):
+                round_prog["live_tps"] = round(float(out_tps), 2)
             self._emit_job_progress(
                 job_id,
-                {
-                    "pct": min(
-                        98,
-                        int(
-                            10
-                            + 85
-                            * (
-                                round_res.global_round_index
-                                / max(round_res.total_rounds, 1)
-                            )
-                        ),
-                    ),
-                    "stage": ctx["stage_name"],
-                },
-                f"Finished {ctx['step_tag']} (rep {round_res.round_index}, status={round_res.status}): "
-                f"output_tps={out_tps} tok/s, tpot_p95={tpot_p95} ms"
-                + (f", kv_peak={kv_peak}%" if kv_peak is not None else "")
-                + (f", {inc_reason}" if inc_reason else ""),
+                round_prog,
+                full_log_block,
                 extra_secrets=secret_strings,
             )
             self.events.publish("bench_run_added", saved_run)
@@ -1085,6 +1161,11 @@ class PlatformRunner:
                 "base_url": sanitize_url(session["base_url"]),
                 "api_key": str(params.get("api_key") or "EMPTY"),
                 "model": model,
+                **(
+                    {"headers": params["headers"]}
+                    if isinstance(params.get("headers"), Mapping) and params["headers"]
+                    else {}
+                ),
             },
             "request": {
                 "input_len": (
@@ -1214,6 +1295,7 @@ class PlatformRunner:
         ns = argparse.Namespace(
             base_url=sanitize_url(session["base_url"]),
             api_key=str(params.get("api_key") or "EMPTY"),
+            headers=params.get("headers"),
             model=model,
             override_payload=params.get("override_payload"),
             max_concurrency=(
@@ -1258,8 +1340,13 @@ class PlatformRunner:
             "eval-dataset",
         )
         runtime.sem = asyncio.Semaphore(runtime.max_concurrency)
+        eval_sess_kwargs: dict[str, Any] = {}
+        if hdrs := params.get("headers"):
+            eval_sess_kwargs["extra_headers"] = hdrs
         runtime.session = eval_base._create_bench_client_session(
-            runtime.max_concurrency, runtime.api_key
+            runtime.max_concurrency,
+            runtime.api_key,
+            **eval_sess_kwargs,
         )
         recorded_runs: list[dict[str, Any]] = []
         try:
@@ -1666,7 +1753,15 @@ class PlatformRunner:
                 f"Capturing target logprobs (no ref_base_url): target={tgt_url}",
                 extra_secrets=secret_strings,
             )
-            responses = await fetch_chat_completions([tgt_url], payload, ns.api_key)
+            fetch_kwargs: dict[str, Any] = {}
+            if hdrs := params.get("headers"):
+                fetch_kwargs["extra_headers"] = hdrs
+            responses = await fetch_chat_completions(
+                [tgt_url],
+                payload,
+                ns.api_key,
+                **fetch_kwargs,
+            )
             tgt_res = logits.extract_logprobs(tgt_url, responses[0])
             t_end = time.time()
 
@@ -1763,8 +1858,14 @@ class PlatformRunner:
             f"Comparing logprobs: ref={ref_url} vs target={tgt_url} (atol={atol:g}, rtol={rtol:g})",
             extra_secrets=secret_strings,
         )
+        fetch_kwargs: dict[str, Any] = {}
+        if hdrs := params.get("headers"):
+            fetch_kwargs["extra_headers"] = hdrs
         responses = await fetch_chat_completions(
-            [ref_url, tgt_url], payload, ns.api_key
+            [ref_url, tgt_url],
+            payload,
+            ns.api_key,
+            **fetch_kwargs,
         )
         ref_res = logits.extract_logprobs(ref_url, responses[0])
         tgt_res = logits.extract_logprobs(tgt_url, responses[1])
@@ -1889,8 +1990,14 @@ class PlatformRunner:
             f"Comparing hidden states: ref={ref_url} vs target={tgt_url} (atol={atol:g}, rtol={rtol:g})",
             extra_secrets=secret_strings,
         )
+        fetch_kwargs: dict[str, Any] = {}
+        if hdrs := params.get("headers"):
+            fetch_kwargs["extra_headers"] = hdrs
         responses = await fetch_chat_completions(
-            [ref_url, tgt_url], payload, ns.api_key
+            [ref_url, tgt_url],
+            payload,
+            ns.api_key,
+            **fetch_kwargs,
         )
         ref_res = hidden_states.extract_hidden_states(ref_url, responses[0])
         tgt_res = hidden_states.extract_hidden_states(tgt_url, responses[1])
@@ -2070,6 +2177,9 @@ class PlatformRunner:
             extra_secrets=secret_strings,
         )
 
+        badcase_extra_kwargs: dict[str, Any] = {}
+        if hdrs := params.get("headers"):
+            badcase_extra_kwargs["extra_headers"] = hdrs
         round_outcomes: list[dict[str, Any]] = []
         for round_idx in range(1, repeat + 1):
             out = await execute_badcases(
@@ -2086,6 +2196,7 @@ class PlatformRunner:
                 request_timeout_s=req_timeout,
                 attempts_override=attempts_override,
                 override_payload=override_payload,
+                **badcase_extra_kwargs,
             )
             round_outcomes.append(out)
             pct = 10 + int(80 * round_idx / repeat)
@@ -2298,6 +2409,7 @@ class PlatformRunner:
         cfg = StressRunConfig(
             base_url=session["base_url"],
             api_key=api_key,
+            headers=params.get("headers"),
             model=model,
             label=suite_name,
             workload_path=params.get("workload_path"),

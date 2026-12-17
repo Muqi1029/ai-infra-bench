@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Mapping, Sequence
 
+from ai_infra_bench.utils.client import build_request_headers
 from ai_infra_bench.utils.req import api_url, sanitize_url
 
 logger = logging.getLogger(__name__)
@@ -145,12 +146,26 @@ def parse_prometheus_text(metrics_text: str) -> dict[str, Any]:
 
 
 def scrape_metrics_point(
-    metrics_url: str, timeout: float = 2.0
+    metrics_url: str,
+    timeout: float = 2.0,
+    *,
+    api_key: str | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Fetch and parse a single Prometheus `/metrics` endpoint."""
-    req = urllib.request.Request(
-        metrics_url, headers={"User-Agent": "ai-infra-bench-monitoring"}
-    )
+    merged_headers: dict[str, str] = {"User-Agent": "ai-infra-bench-monitoring"}
+    if headers or (api_key and api_key != "EMPTY"):
+        extra = build_request_headers(
+            api_key if api_key and api_key != "EMPTY" else None,
+            headers,
+        )
+        ci_existing = {k.lower(): k for k in merged_headers}
+        for hk, hv in extra.items():
+            if hk.lower() in ci_existing:
+                merged_headers.pop(ci_existing[hk.lower()], None)
+            ci_existing[hk.lower()] = hk
+            merged_headers[hk] = hv
+    req = urllib.request.Request(metrics_url, headers=merged_headers)
     try:
         with opener_for_url(metrics_url).open(req, timeout=timeout) as resp:
             if not 200 <= resp.status < 300:
@@ -168,12 +183,22 @@ def scrape_metrics_point(
 
 
 def _http_get_json(
-    url: str, api_key: str | None = None, timeout: float = 2.0
+    url: str,
+    api_key: str | None = None,
+    timeout: float = 2.0,
+    headers: Mapping[str, str] | None = None,
 ) -> Any | None:
-    headers = {"User-Agent": "ai-infra-bench-platform"}
-    if api_key and api_key != "EMPTY":
-        headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, headers=headers)
+    req_headers: dict[str, str] = {"User-Agent": "ai-infra-bench-platform"}
+    eff_key = api_key if api_key and api_key != "EMPTY" else None
+    if headers or eff_key:
+        extra = build_request_headers(eff_key, headers)
+        ci_existing = {k.lower(): k for k in req_headers}
+        for hk, hv in extra.items():
+            if hk.lower() in ci_existing:
+                req_headers.pop(ci_existing[hk.lower()], None)
+            ci_existing[hk.lower()] = hk
+            req_headers[hk] = hv
+    req = urllib.request.Request(url, headers=req_headers)
     try:
         with opener_for_url(url).open(req, timeout=timeout) as resp:
             if not 200 <= resp.status < 300:
@@ -184,7 +209,10 @@ def _http_get_json(
 
 
 def probe_service_info(
-    base_url: str, api_key: str | None = None, timeout: float = 2.5
+    base_url: str,
+    api_key: str | None = None,
+    timeout: float = 2.5,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Probe an OpenAI-compatible / SGLang / vLLM endpoint for server metadata."""
     normalized = sanitize_url(base_url)
@@ -206,7 +234,10 @@ def probe_service_info(
 
     # 1. SGLang /get_server_info exposes rich server arguments.
     sgl_info = _http_get_json(
-        api_url(normalized, "/get_server_info"), api_key=api_key, timeout=timeout
+        api_url(normalized, "/get_server_info"),
+        api_key=api_key,
+        timeout=timeout,
+        headers=headers,
     )
     if isinstance(sgl_info, Mapping):
         info["reachable"] = True
@@ -265,7 +296,10 @@ def probe_service_info(
 
     # 2. OpenAI /v1/models (works for SGLang, vLLM, TRT-LLM, etc.)
     models_resp = _http_get_json(
-        api_url(normalized, "/v1/models"), api_key=api_key, timeout=timeout
+        api_url(normalized, "/v1/models"),
+        api_key=api_key,
+        timeout=timeout,
+        headers=headers,
     )
     if isinstance(models_resp, Mapping) and isinstance(models_resp.get("data"), list):
         info["reachable"] = True
@@ -285,7 +319,10 @@ def probe_service_info(
     # 3. vLLM /version
     if info["version"] is None:
         ver_resp = _http_get_json(
-            api_url(normalized, "/version"), api_key=api_key, timeout=timeout
+            api_url(normalized, "/version"),
+            api_key=api_key,
+            timeout=timeout,
+            headers=headers,
         )
         if isinstance(ver_resp, Mapping) and ver_resp.get("version"):
             info["reachable"] = True

@@ -25,7 +25,11 @@ from ai_infra_bench.badcase.schema import (
     BadcaseTurnSpec,
     build_expected_manifest,
 )
-from ai_infra_bench.monitor.sanitize import redact_log_text, redact_secrets
+from ai_infra_bench.monitor.sanitize import (
+    collect_secret_strings,
+    redact_log_text,
+    redact_secrets,
+)
 from ai_infra_bench.result import compute_file_digest, sanitize_json_value
 from ai_infra_bench.utils.client import _create_bench_client_session
 from ai_infra_bench.utils.req import api_url, extract_error_message, prepare_payload
@@ -77,6 +81,7 @@ async def _send_single_request(
     override_payload: str | Mapping[str, Any] | None,
     api_key: str,
     request_id: str,
+    extra_secrets: Sequence[str] = (),
 ) -> NormalizedResponse:
     req_payload = prepare_payload(
         payload,
@@ -86,6 +91,7 @@ async def _send_single_request(
     )
     url = api_url(base_url, endpoint)
     headers = {"X-Request-ID": request_id}
+    redaction_secrets = list(dict.fromkeys([api_key, *extra_secrets]))
     start = time.perf_counter()
     import aiohttp
 
@@ -103,7 +109,7 @@ async def _send_single_request(
                         http_status=status_code,
                         error_message=redact_log_text(
                             f"Invalid JSON response (HTTP {status_code}): {exc}",
-                            (api_key,),
+                            redaction_secrets,
                         ),
                         latency_ms=latency_ms,
                         request_id=request_id,
@@ -113,7 +119,7 @@ async def _send_single_request(
                     return normalize_chat_or_completion_response(
                         None,
                         http_status=status_code,
-                        error_message=redact_log_text(err, (api_key,)),
+                        error_message=redact_log_text(err, redaction_secrets),
                         latency_ms=latency_ms,
                         request_id=request_id,
                     )
@@ -138,7 +144,7 @@ async def _send_single_request(
                 return normalize_chat_or_completion_response(
                     None,
                     http_status=status_code,
-                    error_message=redact_log_text(err_msg, (api_key,)),
+                    error_message=redact_log_text(err_msg, redaction_secrets),
                     latency_ms=latency_ms,
                     request_id=request_id,
                 )
@@ -178,7 +184,7 @@ async def _send_single_request(
                 return normalize_chat_or_completion_response(
                     None,
                     http_status=status_code,
-                    error_message=redact_log_text(stream_error, (api_key,)),
+                    error_message=redact_log_text(stream_error, redaction_secrets),
                     latency_ms=latency_ms,
                     request_id=request_id,
                 )
@@ -216,7 +222,7 @@ async def _send_single_request(
             None,
             http_status=None,
             error_message=redact_log_text(
-                f"{type(exc).__name__}: {err_detail}", (api_key,)
+                f"{type(exc).__name__}: {err_detail}", redaction_secrets
             ),
             latency_ms=latency_ms,
             request_id=request_id,
@@ -276,8 +282,10 @@ async def _execute_single_attempt(
     model: str | None,
     override_payload: str | Mapping[str, Any] | None,
     allow_custom_checker: bool,
+    extra_secrets: Sequence[str] = (),
 ) -> dict[str, Any]:
     request_id = f"{run_id}-r{round_index}-{case.case_id}-a{attempt}"
+    redaction_secrets = list(dict.fromkeys([api_key, *extra_secrets]))
     context = {
         "case_id": case.case_id,
         "priority": case.priority,
@@ -299,6 +307,7 @@ async def _execute_single_attempt(
                 override_payload=override_payload,
                 api_key=api_key,
                 request_id=request_id,
+                extra_secrets=redaction_secrets,
             )
         assertions = evaluate_assertions(
             norm_resp,
@@ -335,7 +344,7 @@ async def _execute_single_attempt(
                 ),
                 "http_status": norm_resp.http_status,
                 "error_message": (
-                    redact_log_text(norm_resp.error_message, (api_key,))
+                    redact_log_text(norm_resp.error_message, redaction_secrets)
                     if norm_resp.error_message
                     else None
                 ),
@@ -385,6 +394,7 @@ async def _execute_single_attempt(
                 override_payload=override_payload,
                 api_key=api_key,
                 request_id=turn_req_id,
+                extra_secrets=redaction_secrets,
             )
 
         if norm_resp.latency_ms is not None:
@@ -461,7 +471,7 @@ async def _execute_single_attempt(
             "latency_ms": round(total_latency_ms, 3),
             "http_status": last_http_status,
             "error_message": (
-                redact_log_text(first_error_message, (api_key,))
+                redact_log_text(first_error_message, redaction_secrets)
                 if first_error_message
                 else None
             ),
@@ -486,6 +496,7 @@ async def execute_badcases(
     request_timeout_s: float = 60.0,
     attempts_override: int | None = None,
     override_payload: str | Mapping[str, Any] | None = None,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute a pre-validated badcase suite and write manifest + JSONL details."""
     details_path_obj = Path(details_dir)
@@ -507,10 +518,17 @@ async def execute_badcases(
     eff_attempts_map = manifest["expected_attempts"]
 
     sem = asyncio.Semaphore(max(1, max_concurrency))
+    secret_strings = collect_secret_strings(
+        {"api_key": api_key, "headers": extra_headers}
+    )
+    session_kwargs: dict[str, Any] = {}
+    if extra_headers:
+        session_kwargs["extra_headers"] = extra_headers
     session = _create_bench_client_session(
         max_concurrency=max(1, max_concurrency),
         api_key=api_key,
         request_timeout=request_timeout_s,
+        **session_kwargs,
     )
 
     work_items: list[tuple[int, BadcaseSpec, int]] = []
@@ -536,6 +554,7 @@ async def execute_badcases(
                     model=model,
                     override_payload=override_payload,
                     allow_custom_checker=allow_custom_checker,
+                    extra_secrets=secret_strings,
                 )
             )
             for _, case, attempt in work_items

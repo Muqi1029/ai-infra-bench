@@ -13,6 +13,7 @@ import {
   SlidersHorizontal,
   Terminal,
   XCircle,
+  Zap,
 } from "lucide-react";
 import type { JobRecord, LiveTarget, PlatformInfo, ServiceSession } from "../types";
 import { probeBackend, submitJobPayload, validateJobPayload } from "../lib/api";
@@ -24,12 +25,14 @@ import {
   detectActivePreset,
   formatPreservedStepSummary,
   MANUAL_TARGET_VALUE,
+  parseCustomHeaders,
   type LaunchFormState,
   type LaunchTargetPreset,
   type PreservedSuiteStep,
   type QuickPresetId,
 } from "../lib/launchForm";
-import { ApiError, cn } from "../lib/utils";
+import { BackendAuthHeadersEditor } from "../components/BackendAuthHeadersEditor";
+import { ApiError, cn, fmtNum } from "../lib/utils";
 import { Button } from "../components/ui/button";
 import { Input, Label } from "../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
@@ -43,6 +46,7 @@ export type { LaunchTargetPreset };
 interface LaunchViewProps {
   targets: LiveTarget[];
   sessions: ServiceSession[];
+  jobs?: JobRecord[];
   platformInfo: PlatformInfo;
   preset: LaunchTargetPreset;
   onPresetChange: (next: LaunchTargetPreset) => void;
@@ -60,6 +64,7 @@ interface LaunchViewProps {
 export function LaunchView({
   targets,
   sessions,
+  jobs,
   platformInfo,
   preset,
   onPresetChange,
@@ -105,6 +110,10 @@ export function LaunchView({
   const [validateMsg, setValidateMsg] = React.useState<{ ok: boolean; msg: string } | null>(null);
   const [submitError, setSubmitError] = React.useState<string | null>(null);
   const [submittedJob, setSubmittedJob] = React.useState<JobRecord | null>(null);
+  const liveSubmittedJob = React.useMemo(() => {
+    if (!submittedJob) return null;
+    return jobs?.find((j) => j.job_id === submittedJob.job_id) || submittedJob;
+  }, [submittedJob, jobs]);
   const [refreshWarning, setRefreshWarning] = React.useState<string | null>(null);
   const [retryingRefresh, setRetryingRefresh] = React.useState(false);
   const [copiedKind, setCopiedKind] = React.useState<"cli" | "curl" | null>(null);
@@ -150,7 +159,6 @@ export function LaunchView({
     if (form.bGoodput.trim()) n++;
     if (form.bNoFlush) n++;
     if (form.bOverridePayload.trim()) n++;
-    if (form.apiKey.trim()) n++;
     if (form.yamlMode) n++;
     return n;
   }, [form]);
@@ -159,6 +167,19 @@ export function LaunchView({
 
   const setField = <K extends keyof LaunchFormState>(key: K, val: LaunchFormState[K]) => {
     onFormChange((prev) => ({ ...prev, [key]: val }));
+    setValidateMsg(null);
+  };
+
+  const handleBenchDatasetChange = (nextDataset: string) => {
+    onFormChange((prev) => {
+      const next = { ...prev, bDataset: nextDataset };
+      if (prev.bDataset === "random" && nextDataset !== "random" && prev.bNumReq.trim() === "64") {
+        next.bNumReq = "";
+      } else if (prev.bDataset !== "random" && nextDataset === "random" && !prev.bNumReq.trim()) {
+        next.bNumReq = "64";
+      }
+      return next;
+    });
     setValidateMsg(null);
   };
 
@@ -189,11 +210,18 @@ export function LaunchView({
   const handleProbe = async () => {
     const url = preset.baseUrl.trim();
     if (!url) return;
+    const parsedHdrs = parseCustomHeaders(form.customHeaders);
+    if (!parsedHdrs.ok) {
+      setFieldErrors((prev) => ({ ...prev, "job-headers": parsedHdrs.error }));
+      setProbeError(parsedHdrs.error);
+      return;
+    }
     setProbeBusy(true);
     setProbeError(null);
     setProbeInfo(null);
     try {
-      const res = await probeBackend(url, form.apiKey.trim() || undefined);
+      const hdrs = Object.keys(parsedHdrs.headers).length ? parsedHdrs.headers : undefined;
+      const res = await probeBackend(url, form.apiKey.trim() || undefined, hdrs);
       setProbeInfo(res);
       if (res.server_info?.model && !preset.model) {
         onPresetChange({ ...preset, model: res.server_info.model });
@@ -356,23 +384,30 @@ export function LaunchView({
       )}
 
       {/* Post-Submit Success & Isolated Refresh Warning Banner (S06) */}
-      {submittedJob && (
+      {liveSubmittedJob && (
         <div
           role="status"
           className="rounded-[12px] border border-[var(--emerald)] bg-[var(--emerald-soft)] px-4 py-3.5 flex flex-col gap-2.5"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-sm font-bold text-[var(--emerald)]">
+            <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-[var(--emerald)]">
               <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
               <span>
-                任务已提交：<code className="tabular-mono">{submittedJob.job_id}</code>
+                任务已提交：<code className="tabular-mono">{liveSubmittedJob.job_id}</code>
               </span>
               <Badge tone="neutral" className="tabular-mono">
-                {submittedJob.job_type} · {submittedJob.status}
+                {liveSubmittedJob.job_type} · {liveSubmittedJob.status} ·{" "}
+                {liveSubmittedJob.status === "succeeded" ? 100 : liveSubmittedJob.progress?.pct ?? 0}%
               </Badge>
+              {liveSubmittedJob.progress?.live_tps != null && (
+                <Badge tone="brand" className="tabular-mono text-xs font-extrabold px-2 py-0.5">
+                  <Zap className="w-3.5 h-3.5" strokeWidth={2} aria-hidden="true" />
+                  <span>实时吞吐 {fmtNum(liveSubmittedJob.progress.live_tps, 1)} tok/s</span>
+                </Badge>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <Button variant="primary" size="sm" onClick={() => onOpenJobConsole(submittedJob.job_id)}>
+              <Button variant="primary" size="sm" onClick={() => onOpenJobConsole(liveSubmittedJob.job_id)}>
                 <Terminal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                 <span>打开任务日志</span>
               </Button>
@@ -385,11 +420,11 @@ export function LaunchView({
                 size="sm"
                 onClick={() =>
                   onOpenSessionInCompare(
-                    submittedJob.session_id,
-                    submittedJob.job_id,
-                    submittedJob.job_type === "eval_dataset" ||
-                      submittedJob.job_type === "eval_logits" ||
-                      submittedJob.job_type === "eval_hidden_states"
+                    liveSubmittedJob.session_id,
+                    liveSubmittedJob.job_id,
+                    liveSubmittedJob.job_type === "eval_dataset" ||
+                      liveSubmittedJob.job_type === "eval_logits" ||
+                      liveSubmittedJob.job_type === "eval_hidden_states"
                       ? "correctness"
                       : "perf"
                   )
@@ -568,6 +603,23 @@ export function LaunchView({
               </div>
             </div>
           </div>
+
+          <BackendAuthHeadersEditor
+            apiKey={form.apiKey}
+            onApiKeyChange={(val) => setField("apiKey", val)}
+            headers={form.customHeaders}
+            onHeadersChange={(rows) => {
+              setField("customHeaders", rows);
+              if (fieldErrors["job-headers"]) {
+                setFieldErrors((prev) => {
+                  const next = { ...prev };
+                  delete next["job-headers"];
+                  return next;
+                });
+              }
+            }}
+            error={fieldErrors["job-headers"]}
+          />
 
           {versionMismatchHint && (
             <div className="rounded-[8px] border border-[var(--amber)] bg-[var(--amber-soft)] px-3 py-2 text-xs text-[var(--amber)] flex items-center gap-2">
@@ -935,7 +987,7 @@ export function LaunchView({
             <div className="pb-4 border-b border-[var(--border)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
               <div className="flex flex-col gap-1.5 sm:w-72">
                 <Label htmlFor="b-dataset-trigger">负载数据集</Label>
-                <Select value={form.bDataset} onValueChange={(v) => setField("bDataset", v)}>
+                <Select value={form.bDataset} onValueChange={handleBenchDatasetChange}>
                   <SelectTrigger id="b-dataset-trigger">
                     <SelectValue />
                   </SelectTrigger>
@@ -1023,17 +1075,25 @@ export function LaunchView({
               )}
 
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="b-num-req">每轮请求数 (--num-requests)</Label>
+                <Label htmlFor="b-num-req">
+                  {form.bDataset === "random" ? "每轮请求数 (--num-requests)" : "每轮请求数 (留空全量)"}
+                </Label>
                 <Input
                   id="b-num-req"
                   type="number"
                   min={1}
                   value={form.bNumReq}
                   onChange={(e) => setField("bNumReq", e.target.value)}
+                  placeholder={form.bDataset === "random" ? "64" : "留空表示全部数据集"}
                   aria-invalid={fieldErrors["b-num-req"] ? "true" : "false"}
                   aria-describedby={fieldErrors["b-num-req"] ? errId("b-num-req") : undefined}
                   className={cn("tabular-mono", fieldErrors["b-num-req"] && "border-[var(--crimson)]")}
                 />
+                {form.bDataset !== "random" && !fieldErrors["b-num-req"] && (
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    不设置（留空）表示使用 {form.bDataset} 全部数据集
+                  </span>
+                )}
                 {fieldErrors["b-num-req"] && (
                   <span id={errId("b-num-req")} className="text-xs text-[var(--crimson)]">
                     {fieldErrors["b-num-req"]}
@@ -1717,19 +1777,6 @@ export function LaunchView({
                 value={form.edDatasetPath}
                 onChange={(e) => setField("edDatasetPath", e.target.value)}
                 placeholder="/path/to/local-eval.jsonl"
-                className="tabular-mono"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1.5 border-t border-[var(--border)] pt-4">
-              <Label htmlFor="job-api-key">模型调用 API Key (可选，不入库、不记日志)</Label>
-              <Input
-                id="job-api-key"
-                type="password"
-                autoComplete="off"
-                value={form.apiKey}
-                onChange={(e) => setField("apiKey", e.target.value)}
-                placeholder="仅执行期间在内存中透传"
                 className="tabular-mono"
               />
             </div>

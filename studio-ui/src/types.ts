@@ -484,6 +484,8 @@ export interface JobStepReport {
 export interface JobRecord {
   job_id: string;
   session_id: string;
+  name?: string;
+  notes?: string;
   session_name?: string | null;
   model?: string | null;
   revision?: string | null;
@@ -495,6 +497,8 @@ export interface JobRecord {
   progress?: {
     stage?: string;
     pct?: number;
+    completed?: number;
+    total?: number;
     live_tps?: number | null;
     step_index?: number;
     total_steps?: number;

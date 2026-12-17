@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import json
+import shutil
 import sqlite3
 import threading
 import time
@@ -64,6 +65,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     job_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     job_type TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'queued',
     result_status TEXT,
     result_passed INTEGER,
@@ -423,7 +426,7 @@ class PlatformStore:
                     (m, rev, r["session_id"]),
                 )
 
-        # 2. jobs: add result_status, result_passed, idempotency_key
+        # 2. jobs: add result_status, result_passed, idempotency_key, name, notes
         job_cols = self._table_columns_locked("jobs")
         if "result_status" not in job_cols:
             self._conn.execute("ALTER TABLE jobs ADD COLUMN result_status TEXT")
@@ -431,6 +434,14 @@ class PlatformStore:
             self._conn.execute("ALTER TABLE jobs ADD COLUMN result_passed INTEGER")
         if "idempotency_key" not in job_cols:
             self._conn.execute("ALTER TABLE jobs ADD COLUMN idempotency_key TEXT")
+        if "name" not in job_cols:
+            self._conn.execute(
+                "ALTER TABLE jobs ADD COLUMN name TEXT NOT NULL DEFAULT ''"
+            )
+        if "notes" not in job_cols:
+            self._conn.execute(
+                "ALTER TABLE jobs ADD COLUMN notes TEXT NOT NULL DEFAULT ''"
+            )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_jobs_status_type "
             "ON jobs(status, job_type, created_at DESC)"
@@ -1221,17 +1232,39 @@ class PlatformStore:
 
     def delete_session(self, session_id: str) -> bool:
         with self._lock:
+            run_rows = self._conn.execute(
+                "SELECT run_id FROM bench_runs WHERE session_id=?",
+                (session_id,),
+            ).fetchall()
+            job_rows = self._conn.execute(
+                "SELECT job_id FROM jobs WHERE session_id=?",
+                (session_id,),
+            ).fetchall()
             eval_rows = self._conn.execute(
                 "SELECT cases_file FROM correctness_runs WHERE session_id=?",
                 (session_id,),
             ).fetchall()
+            job_ids = [r["job_id"] for r in job_rows]
+            if job_ids:
+                placeholders = ",".join("?" for _ in job_ids)
+                self._conn.execute(
+                    f"DELETE FROM job_idempotency WHERE job_id IN ({placeholders})",
+                    job_ids,
+                )
             cur = self._conn.execute(
                 "DELETE FROM service_sessions WHERE session_id=?", (session_id,)
             )
             self._conn.commit()
+            for r in run_rows:
+                self._bench_run_requests_path(r["run_id"]).unlink(missing_ok=True)
             for r in eval_rows:
                 if r["cases_file"]:
                     (self.artifacts_dir / r["cases_file"]).unlink(missing_ok=True)
+            for jid in job_ids:
+                for p in self.artifacts_dir.glob(f"badcase_{jid}_*"):
+                    shutil.rmtree(p, ignore_errors=True)
+                for p in self.artifacts_dir.glob(f"stress_{jid}_*"):
+                    shutil.rmtree(p, ignore_errors=True)
             return cur.rowcount > 0
 
     # ------------------------------------------------------------------
@@ -1271,10 +1304,14 @@ class PlatformStore:
         job_type: str,
         params: Mapping[str, Any],
         *,
+        name: str | None = None,
+        notes: str | None = None,
         idempotency_key: str | None = None,
         request_fingerprint: str | None = None,
     ) -> dict[str, Any]:
         safe_params = redact_secrets(dict(params))
+        clean_name = str(name).strip() if name is not None else ""
+        clean_notes = str(notes) if notes is not None else ""
         job_id = _new_id("job")
         now = time.time()
         with self._lock:
@@ -1284,14 +1321,16 @@ class PlatformStore:
                     return existing
             self._conn.execute(
                 "INSERT INTO jobs ("
-                "job_id, session_id, job_type, status, result_status, result_passed, "
+                "job_id, session_id, job_type, name, notes, status, result_status, result_passed, "
                 "idempotency_key, params_json, progress_json, logs_text, error_message, "
                 "created_at, started_at, finished_at"
-                ") VALUES (?, ?, ?, 'queued', NULL, NULL, ?, ?, ?, '', NULL, ?, NULL, NULL)",
+                ") VALUES (?, ?, ?, ?, ?, 'queued', NULL, NULL, ?, ?, ?, '', NULL, ?, NULL, NULL)",
                 (
                     job_id,
                     session_id,
                     job_type,
+                    clean_name,
+                    clean_notes,
                     idempotency_key,
                     _json_dumps(safe_params),
                     _json_dumps({"pct": 0, "stage": "queued"}),
@@ -1306,6 +1345,73 @@ class PlatformStore:
                 )
             self._conn.commit()
             return self.get_job(job_id)  # type: ignore[return-value]
+
+    def update_job_meta(
+        self,
+        job_id: str,
+        *,
+        name: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Update mutable user-facing metadata (``name`` and ``notes``) for a job."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT name, notes FROM jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            new_name = str(name).strip() if name is not None else (row["name"] or "")
+            new_notes = str(notes) if notes is not None else (row["notes"] or "")
+            self._conn.execute(
+                "UPDATE jobs SET name=?, notes=? WHERE job_id=?",
+                (new_name, new_notes, job_id),
+            )
+            self._conn.commit()
+            return self.get_job(job_id)
+
+    def delete_job(self, job_id: str) -> dict[str, Any] | None:
+        """Delete a terminal/inactive job along with its runs, evals, and local artifact files."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT job_id, session_id, status FROM jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["status"] in {"queued", "running"}:
+                raise StoreConflictError(
+                    f"任务 {job_id} 正在执行或排队中，请先取消后再删除",
+                    code="job_active",
+                    field="job_id",
+                )
+            run_rows = self._conn.execute(
+                "SELECT run_id FROM bench_runs WHERE job_id=?", (job_id,)
+            ).fetchall()
+            eval_rows = self._conn.execute(
+                "SELECT cases_file FROM correctness_runs WHERE job_id=?", (job_id,)
+            ).fetchall()
+
+            self._conn.execute("DELETE FROM bench_runs WHERE job_id=?", (job_id,))
+            self._conn.execute("DELETE FROM correctness_runs WHERE job_id=?", (job_id,))
+            self._conn.execute("DELETE FROM job_idempotency WHERE job_id=?", (job_id,))
+            self._conn.execute("DELETE FROM jobs WHERE job_id=?", (job_id,))
+            self._conn.commit()
+
+            for r in run_rows:
+                self._bench_run_requests_path(r["run_id"]).unlink(missing_ok=True)
+            for r in eval_rows:
+                if r["cases_file"]:
+                    (self.artifacts_dir / r["cases_file"]).unlink(missing_ok=True)
+            for p in self.artifacts_dir.glob(f"badcase_{job_id}_*"):
+                shutil.rmtree(p, ignore_errors=True)
+            for p in self.artifacts_dir.glob(f"stress_{job_id}_*"):
+                shutil.rmtree(p, ignore_errors=True)
+            return {
+                "job_id": job_id,
+                "session_id": row["session_id"],
+                "deleted_bench_runs": len(run_rows),
+                "deleted_eval_runs": len(eval_rows),
+            }
 
     def update_job(
         self,
@@ -1358,7 +1464,7 @@ class PlatformStore:
                 safe_line = redact_log_text(append_log.rstrip(), extra_secrets)
                 stamp = time.strftime("%H:%M:%S", time.localtime(now))
                 line = f"[{stamp}] {safe_line}\n"
-                logs = (logs + line)[-64000:]
+                logs = (logs + line)[-262144:]
             err = (
                 redact_log_text(error_message, extra_secrets)
                 if error_message is not None
@@ -1420,10 +1526,13 @@ class PlatformStore:
         res_passed = (
             None if row["result_passed"] is None else bool(row["result_passed"])
         )
+        row_keys = row.keys()
         out: dict[str, Any] = {
             "job_id": row["job_id"],
             "session_id": row["session_id"],
             "job_type": row["job_type"],
+            "name": (row["name"] if "name" in row_keys else "") or "",
+            "notes": (row["notes"] if "notes" in row_keys else "") or "",
             "status": row["status"],
             "result_status": row["result_status"],
             "result_passed": res_passed,
@@ -1515,10 +1624,11 @@ class PlatformStore:
             like_q = f"%{q.strip().lower()}%"
             where.append(
                 "(LOWER(j.job_id) LIKE ? OR LOWER(j.session_id) LIKE ? "
-                "OR LOWER(j.job_type) LIKE ? OR LOWER(COALESCE(s.name, '')) LIKE ? "
+                "OR LOWER(j.job_type) LIKE ? OR LOWER(COALESCE(j.name, '')) LIKE ? "
+                "OR LOWER(COALESCE(j.notes, '')) LIKE ? OR LOWER(COALESCE(s.name, '')) LIKE ? "
                 "OR LOWER(COALESCE(s.model, '')) LIKE ? OR LOWER(COALESCE(s.revision, '')) LIKE ?)"
             )
-            args.extend([like_q, like_q, like_q, like_q, like_q, like_q])
+            args.extend([like_q] * 8)
         if since is not None:
             where.append("j.created_at >= ?")
             args.append(float(since))
@@ -1540,7 +1650,7 @@ class PlatformStore:
         where_sql = f"WHERE {' AND '.join(where)}" if where else ""
         log_col = "j.logs_text" if include_logs else "LENGTH(j.logs_text) AS logs_len"
         sql = (
-            f"SELECT j.job_id, j.session_id, j.job_type, j.status, "
+            f"SELECT j.job_id, j.session_id, j.job_type, j.name, j.notes, j.status, "
             f"j.result_status, j.result_passed, j.idempotency_key, "
             f"j.params_json, j.progress_json, {log_col}, j.error_message, "
             f"j.created_at, j.started_at, j.finished_at, "

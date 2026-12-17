@@ -567,6 +567,9 @@ async def execute_benchmark_rounds(
         else max(0, int(getattr(args, "num_warmup_requests", 0) or 0))
     )
     flush_enabled = not getattr(args, "disable_flush_cache", False)
+    session_kwargs: Dict[str, Any] = {}
+    if extra_headers := getattr(args, "headers", None):
+        session_kwargs["extra_headers"] = extra_headers
 
     # Ordinary warmup runs once ahead of measured rounds regardless of
     # --disable-flush-cache so generic OpenAI-compatible servers without
@@ -579,7 +582,10 @@ async def execute_benchmark_rounds(
         if on_warmup_start is not None:
             on_warmup_start(len(warmup_requests), warmup_mode)
         async with _create_bench_client_session(
-            args.max_concurrency[0], args.api_key, args.request_timeout
+            args.max_concurrency[0],
+            args.api_key,
+            args.request_timeout,
+            **session_kwargs,
         ) as session:
             warmup_outputs = await _run_warmup(
                 session,
@@ -620,7 +626,10 @@ async def execute_benchmark_rounds(
                     extra_kwargs["on_request_event"] = on_request_event
 
                 async with _create_bench_client_session(
-                    max_concurrency, args.api_key, args.request_timeout
+                    max_concurrency,
+                    args.api_key,
+                    args.request_timeout,
+                    **session_kwargs,
                 ) as session:
                     if flush_enabled:
                         raw_flush = await flush_cache(session, flush_cache_endpoint)

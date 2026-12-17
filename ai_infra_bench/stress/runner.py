@@ -40,7 +40,11 @@ from ai_infra_bench.badcase.schema import (
     load_badcase_file,
     validate_badcase_spec,
 )
-from ai_infra_bench.monitor.sanitize import redact_log_text, redact_secrets
+from ai_infra_bench.monitor.sanitize import (
+    collect_secret_strings,
+    redact_log_text,
+    redact_secrets,
+)
 from ai_infra_bench.performance import bench as perf_bench
 from ai_infra_bench.performance.bench_utils import (
     summarize_warmup_outputs,
@@ -144,6 +148,7 @@ class StressRunConfig:
     base_url: str = "http://127.0.0.1:30000"
     api_key: str = "EMPTY"
     model: str | None = None
+    headers: Mapping[str, str] | None = None
     override_payload: str | Mapping[str, Any] | None = None
     seed: int = 42
     label: str = "default"
@@ -681,6 +686,7 @@ def _build_redacted_payload_snapshot(
     model: str | None,
     override_payload: str | Mapping[str, Any] | None,
     api_key: str,
+    extra_secrets: Sequence[str] = (),
 ) -> dict[str, Any]:
     if case.turns:
         first = case.turns[0]
@@ -711,13 +717,15 @@ def _build_redacted_payload_snapshot(
             "payload": prepared,
         }
     )
-    return sanitize_json_value(_redact_strings(redacted, (api_key,)))
+    sec_list = list(dict.fromkeys([api_key, *extra_secrets]))
+    return sanitize_json_value(_redact_strings(redacted, sec_list))
 
 
 def _build_probe_response_summary(
     norm_resp: NormalizedResponse | None,
     *,
     api_key: str,
+    extra_secrets: Sequence[str] = (),
 ) -> dict[str, Any] | None:
     if norm_resp is None:
         return None
@@ -728,7 +736,8 @@ def _build_probe_response_summary(
             if isinstance(fn, Mapping) and fn.get("name"):
                 tool_names.append(str(fn["name"]))
     preview_raw = (norm_resp.content or "")[:160]
-    preview = redact_log_text(preview_raw, (api_key,)) if preview_raw else ""
+    sec_list = list(dict.fromkeys([api_key, *extra_secrets]))
+    preview = redact_log_text(preview_raw, sec_list) if preview_raw else ""
     return sanitize_json_value(
         {
             "http_status": norm_resp.http_status,
@@ -1263,11 +1272,13 @@ async def _execute_probe_attempt(
     model: str | None,
     override_payload: str | Mapping[str, Any] | None,
     allow_custom_checker: bool,
+    extra_secrets: Sequence[str] = (),
 ) -> dict[str, Any] | None:
     """Execute one badcase probe attempt with exact dispatch-time load instrumentation."""
     probe_key = f"t{tier.tier_index}-p{probe_seq}-{case.case_id}"
     request_id = f"{run_id}-t{tier.tier_index}-p{probe_seq}-{case.case_id}"
     attempt_id = request_id
+    redaction_secrets = list(dict.fromkeys([api_key, *extra_secrets]))
 
     async with AsyncExitStack() as stack:
         await stack.enter_async_context(probe_sem)
@@ -1307,6 +1318,7 @@ async def _execute_probe_attempt(
                     override_payload=override_payload,
                     api_key=api_key,
                     request_id=request_id,
+                    extra_secrets=redaction_secrets,
                 )
                 probe_latency_ms = (time.perf_counter() - probe_start_perf) * 1000.0
                 assertions = evaluate_assertions(
@@ -1365,6 +1377,7 @@ async def _execute_probe_attempt(
                         override_payload=override_payload,
                         api_key=api_key,
                         request_id=turn_req_id,
+                        extra_secrets=redaction_secrets,
                     )
                     last_norm_resp = norm_resp
                     last_http_status = norm_resp.http_status
@@ -1461,10 +1474,12 @@ async def _execute_probe_attempt(
         "failure_type": failure_type,
         "http_status": last_http_status,
         "error_message": (
-            redact_log_text(first_error_msg, (api_key,)) if first_error_msg else None
+            redact_log_text(first_error_msg, redaction_secrets)
+            if first_error_msg
+            else None
         ),
         "response_summary": _build_probe_response_summary(
-            last_norm_resp, api_key=api_key
+            last_norm_resp, api_key=api_key, extra_secrets=redaction_secrets
         ),
         "assertions": [_serialize_assertion(a) for a in assertions],
     }
@@ -1476,6 +1491,7 @@ async def _execute_probe_attempt(
             model=model,
             override_payload=override_payload,
             api_key=api_key,
+            extra_secrets=redaction_secrets,
         )
     return sanitize_json_value(row)
 
@@ -1531,10 +1547,14 @@ async def _run_warmup_phase(
         queue.put_nowait(None)
 
     outputs: list[OutputMetric] = []
+    session_kwargs: dict[str, Any] = {}
+    if config.headers:
+        session_kwargs["extra_headers"] = config.headers
     session = _create_bench_client_session(
         max_concurrency=worker_count,
         api_key=config.api_key,
         request_timeout=req_timeout,
+        **session_kwargs,
     )
 
     async def warmup_worker() -> None:
@@ -1991,15 +2011,20 @@ async def execute_stress_run(
                 maxsize=int(config.probe_queue_maxsize)
             )
 
+            session_kwargs: dict[str, Any] = {}
+            if config.headers:
+                session_kwargs["extra_headers"] = config.headers
             bg_session = _create_bench_client_session(
                 max_concurrency=tier.max_concurrency,
                 api_key=config.api_key,
                 request_timeout=req_timeout_s,
+                **session_kwargs,
             )
             probe_session = _create_bench_client_session(
                 max_concurrency=None,
                 api_key=config.api_key,
                 request_timeout=probe_timeout_s,
+                **session_kwargs,
             )
 
             bg_seq_counter = 0
@@ -2069,7 +2094,12 @@ async def execute_stress_run(
                     "completion_tokens": int(out.completion_tokens),
                     "finish_reason": out.finish_reason,
                     "error_message": (
-                        redact_log_text(out.error_message, (config.api_key,))
+                        redact_log_text(
+                            out.error_message,
+                            collect_secret_strings(
+                                {"api_key": config.api_key, "headers": config.headers}
+                            ),
+                        )
                         if out.error_message
                         else None
                     ),
@@ -2206,6 +2236,12 @@ async def execute_stress_run(
                                 model=config.model,
                                 override_payload=config.override_payload,
                                 allow_custom_checker=bool(config.allow_custom_checker),
+                                extra_secrets=collect_secret_strings(
+                                    {
+                                        "api_key": config.api_key,
+                                        "headers": config.headers,
+                                    }
+                                ),
                             )
                         )
                         active_probe_tasks.add(probe_task)

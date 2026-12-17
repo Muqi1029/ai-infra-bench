@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -168,6 +169,81 @@ def _as_bool(raw: Any, *, field: str, default: bool = False) -> bool:
     )
 
 
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$")
+
+
+def validate_headers_opt(raw: Any, field: str = "headers") -> dict[str, str] | None:
+    """Validate optional custom HTTP headers mapping without CR/LF or invalid names."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise JobValidationError(
+            f"{field} 必须是对象 (Header 名称到字符串值的映射)",
+            code="invalid_param",
+            field=field,
+        )
+    if not raw:
+        return None
+    cleaned: dict[str, str] = {}
+    seen_ci: dict[str, str] = {}
+    for raw_k, raw_v in raw.items():
+        if not isinstance(raw_k, str):
+            raise JobValidationError(
+                f"{field}: Header 名称必须是字符串",
+                code="invalid_param",
+                field=field,
+            )
+        key = raw_k.strip()
+        if not key or not _HEADER_NAME_RE.fullmatch(key):
+            raise JobValidationError(
+                f"{field}: 非法 Header 名称 {raw_k!r}",
+                code="invalid_param",
+                field=f"{field}.{raw_k}",
+            )
+        lower_k = key.lower()
+        if lower_k in seen_ci:
+            raise JobValidationError(
+                f"{field}: Header 名称大小写重复 ({seen_ci[lower_k]!r} 与 {key!r})",
+                code="invalid_param",
+                field=f"{field}.{key}",
+            )
+        if raw_v is None or not isinstance(raw_v, str):
+            raise JobValidationError(
+                f"{field}.{key}: Header 值必须是字符串",
+                code="invalid_param",
+                field=f"{field}.{key}",
+            )
+        if "\r" in raw_v or "\n" in raw_v:
+            raise JobValidationError(
+                f"{field}.{key}: Header 值不能包含换行符",
+                code="invalid_param",
+                field=f"{field}.{key}",
+            )
+        seen_ci[lower_k] = key
+        cleaned[key] = raw_v
+    return cleaned or None
+
+
+def _merge_validated_headers(
+    base: Mapping[str, str] | None,
+    override: Mapping[str, str] | None,
+) -> dict[str, str] | None:
+    if not base and not override:
+        return None
+    merged: dict[str, str] = {}
+    ci_map: dict[str, str] = {}
+    for src in (base, override):
+        if not src:
+            continue
+        for k, v in src.items():
+            lk = k.lower()
+            if lk in ci_map:
+                merged.pop(ci_map[lk], None)
+            ci_map[lk] = k
+            merged[k] = v
+    return merged or None
+
+
 def _normalize_override_payload(raw: Any, field: str) -> str | None:
     if raw is None or raw == "":
         return None
@@ -306,12 +382,24 @@ def validate_bench_params(
         default=256,
         min_value=0,
     )
-    num_requests = _as_int(
-        params.get("num_requests"),
-        field=f"{prefix}.num_requests",
-        default=64,
-        min_value=1,
-    )
+    raw_num_req = params.get("num_requests")
+    if dataset == "random" or prompt is not None:
+        num_requests = _as_int(
+            raw_num_req,
+            field=f"{prefix}.num_requests",
+            default=64,
+            min_value=1,
+        )
+    else:
+        num_requests = (
+            _as_int(
+                raw_num_req,
+                field=f"{prefix}.num_requests",
+                min_value=1,
+            )
+            if raw_num_req is not None
+            else None
+        )
     disable_warmup = _as_bool(
         params.get("disable_warmup"),
         field=f"{prefix}.disable_warmup",
@@ -418,6 +506,7 @@ def validate_bench_params(
     override_payload = _normalize_override_payload(
         params.get("override_payload"), f"{prefix}.override_payload"
     )
+    headers = validate_headers_opt(params.get("headers"), f"{prefix}.headers")
 
     normalized: dict[str, Any] = {
         "dataset": dataset,
@@ -451,6 +540,8 @@ def validate_bench_params(
             normalized[opt_key] = params[opt_key]
     if override_payload is not None:
         normalized["override_payload"] = override_payload
+    if headers is not None:
+        normalized["headers"] = headers
     return normalized
 
 
@@ -510,6 +601,7 @@ def validate_slo_params(
             field=f"{prefix}.conditions",
         )
 
+    headers = validate_headers_opt(params.get("headers"), f"{prefix}.headers")
     out: dict[str, Any] = {
         "parameter": parameter,
         "min": min_v,
@@ -524,6 +616,8 @@ def validate_slo_params(
     for opt_key in ("model", "label", "api_key"):
         if params.get(opt_key) not in (None, ""):
             out[opt_key] = params[opt_key]
+    if headers is not None:
+        out["headers"] = headers
     return out
 
 
@@ -582,6 +676,7 @@ def validate_eval_dataset_params(
     override_payload = _normalize_override_payload(
         params.get("override_payload"), f"{prefix}.override_payload"
     )
+    headers = validate_headers_opt(params.get("headers"), f"{prefix}.headers")
     out: dict[str, Any] = {
         "evals": evals,
         "max_concurrency": max_conc,
@@ -603,6 +698,8 @@ def validate_eval_dataset_params(
             out[opt_key] = params[opt_key]
     if override_payload is not None:
         out["override_payload"] = override_payload
+    if headers is not None:
+        out["headers"] = headers
     return out
 
 
@@ -671,6 +768,9 @@ def validate_eval_logits_params(
             out[opt_key] = params[opt_key]
     if override_payload is not None:
         out["override_payload"] = override_payload
+    headers = validate_headers_opt(params.get("headers"), f"{prefix}.headers")
+    if headers is not None:
+        out["headers"] = headers
     return out
 
 
@@ -722,6 +822,9 @@ def validate_eval_hidden_states_params(
             out[opt_key] = params[opt_key]
     if override_payload is not None:
         out["override_payload"] = override_payload
+    headers = validate_headers_opt(params.get("headers"), f"{prefix}.headers")
+    if headers is not None:
+        out["headers"] = headers
     return out
 
 
@@ -962,6 +1065,9 @@ def validate_badcase_params(
     for opt_key in ("model", "api_key"):
         if params.get(opt_key) not in (None, ""):
             out[opt_key] = params[opt_key]
+    headers = validate_headers_opt(params.get("headers"), f"{prefix}.headers")
+    if headers is not None:
+        out["headers"] = headers
     return out
 
 
@@ -1183,6 +1289,9 @@ def validate_stress_params(
     for opt_key in ("model", "api_key"):
         if params.get(opt_key) not in (None, ""):
             out[opt_key] = params[opt_key]
+    headers = validate_headers_opt(params.get("headers"), f"{prefix}.headers")
+    if headers is not None:
+        out["headers"] = headers
     return out
 
 
@@ -1214,6 +1323,7 @@ _STUDIO_ALLOWED_PERF_KEYS = frozenset(
         "override_payload",
         "request_timeout",
         "api_key",
+        "headers",
     }
 )
 _STUDIO_ALLOWED_DATASET_KEYS = frozenset(
@@ -1232,6 +1342,7 @@ _STUDIO_ALLOWED_DATASET_KEYS = frozenset(
         "seed",
         "override_payload",
         "api_key",
+        "headers",
     }
 )
 _STUDIO_UNSUPPORTED_LOGITS_KEYS = frozenset(
@@ -1270,6 +1381,7 @@ _STUDIO_ALLOWED_LOGITS_KEYS = frozenset(
         "ref_file_digest",
         "override_payload",
         "api_key",
+        "headers",
     }
 )
 _STUDIO_ALLOWED_HIDDEN_KEYS = frozenset(
@@ -1287,6 +1399,7 @@ _STUDIO_ALLOWED_HIDDEN_KEYS = frozenset(
         "ref_file_digest",
         "override_payload",
         "api_key",
+        "headers",
     }
 )
 
@@ -1371,6 +1484,7 @@ def yaml_suite_to_steps(
         "num_warmup_requests",
         "ref_base_url",
         "override_payload",
+        "headers",
         "performance",
         "correctness",
         "slo",
@@ -1399,6 +1513,7 @@ def yaml_suite_to_steps(
     default_warmup = root_defaults["num_warmup_requests"]
     default_override = root_defaults["override_payload"]
     default_ref_url = doc.get("ref_base_url")
+    default_headers = validate_headers_opt(doc.get("headers"), "headers")
 
     steps: list[dict[str, Any]] = []
 
@@ -1484,6 +1599,9 @@ def yaml_suite_to_steps(
                 "override_payload" not in p or p["override_payload"] is None
             ):
                 p["override_payload"] = default_override
+            if default_headers is not None:
+                step_hdrs = validate_headers_opt(p.get("headers"), f"{fp}.headers")
+                p["headers"] = _merge_validated_headers(default_headers, step_hdrs)
             validated = validate_bench_params(p, prefix=fp)
             steps.append({"type": "bench", "params": validated})
 
@@ -1553,6 +1671,9 @@ def yaml_suite_to_steps(
                     "override_payload" not in p or p["override_payload"] is None
                 ):
                     p["override_payload"] = default_override
+                if default_headers is not None:
+                    step_hdrs = validate_headers_opt(p.get("headers"), f"{fp}.headers")
+                    p["headers"] = _merge_validated_headers(default_headers, step_hdrs)
                 validated = validate_eval_dataset_params(p, prefix=fp)
                 steps.append({"type": "eval_dataset", "params": validated})
             elif "logits" in item:
@@ -1608,6 +1729,11 @@ def yaml_suite_to_steps(
                     "override_payload" not in p or p["override_payload"] is None
                 ):
                     p["override_payload"] = default_override
+                if default_headers is not None:
+                    step_hdrs = validate_headers_opt(
+                        p.get("headers"), f"{sub_fp}.headers"
+                    )
+                    p["headers"] = _merge_validated_headers(default_headers, step_hdrs)
                 validated = validate_eval_logits_params(p, prefix=sub_fp)
                 steps.append({"type": "eval_logits", "params": validated})
             elif "hidden_states" in item:
@@ -1635,6 +1761,11 @@ def yaml_suite_to_steps(
                     "override_payload" not in p or p["override_payload"] is None
                 ):
                     p["override_payload"] = default_override
+                if default_headers is not None:
+                    step_hdrs = validate_headers_opt(
+                        p.get("headers"), f"{sub_fp}.headers"
+                    )
+                    p["headers"] = _merge_validated_headers(default_headers, step_hdrs)
                 validated = validate_eval_hidden_states_params(p, prefix=sub_fp)
                 steps.append({"type": "eval_hidden_states", "params": validated})
             elif "badcases" in item:
@@ -1675,6 +1806,11 @@ def yaml_suite_to_steps(
                     "override_payload" not in p or p["override_payload"] is None
                 ):
                     p["override_payload"] = default_override
+                if default_headers is not None:
+                    step_hdrs = validate_headers_opt(
+                        p.get("headers"), f"{sub_fp}.headers"
+                    )
+                    p["headers"] = _merge_validated_headers(default_headers, step_hdrs)
                 validated = validate_badcase_params(p, prefix=sub_fp)
                 steps.append({"type": "badcase", "params": validated})
             else:
@@ -1696,6 +1832,11 @@ def yaml_suite_to_steps(
             p = dict(item) if isinstance(item, Mapping) else {}
             p["model"] = inherit_suite_value(p, "model", default_model)
             p["seed"] = inherit_suite_value(p, "seed", default_seed)
+            if default_headers is not None:
+                step_hdrs = validate_headers_opt(
+                    p.get("headers"), f"slo[{idx}].headers"
+                )
+                p["headers"] = _merge_validated_headers(default_headers, step_hdrs)
             validated = validate_slo_params(p, prefix=f"slo[{idx}]")
             steps.append({"type": "slo", "params": validated})
 
@@ -1738,6 +1879,8 @@ def validate_and_normalize_job(
     if job_type == "stress":
         return "stress", validate_stress_params(params)
 
+    top_headers = validate_headers_opt(params.get("headers"), "params.headers")
+
     # Suite job: either explicit steps or yaml_config / suite_config
     if params.get("yaml_config") is not None:
         steps = yaml_suite_to_steps(
@@ -1748,6 +1891,8 @@ def validate_and_normalize_job(
         out: dict[str, Any] = {"steps": steps}
         if params.get("api_key"):
             out["api_key"] = params["api_key"]
+        if top_headers is not None:
+            out["headers"] = top_headers
         return "suite", out
     if params.get("suite_config") is not None:
         steps = yaml_suite_to_steps(
@@ -1758,6 +1903,8 @@ def validate_and_normalize_job(
         out = {"steps": steps}
         if params.get("api_key"):
             out["api_key"] = params["api_key"]
+        if top_headers is not None:
+            out["headers"] = top_headers
         return "suite", out
 
     raw_steps = params.get("steps")
@@ -1797,6 +1944,8 @@ def validate_and_normalize_job(
     suite_out: dict[str, Any] = {"steps": normalized_steps}
     if params.get("api_key"):
         suite_out["api_key"] = params["api_key"]
+    if top_headers is not None:
+        suite_out["headers"] = top_headers
     return "suite", suite_out
 
 

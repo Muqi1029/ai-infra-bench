@@ -129,6 +129,26 @@ export function cancelJobById(jobId: string): Promise<JobRecord> {
   });
 }
 
+export function patchJob(
+  jobId: string,
+  body: { name?: string; notes?: string }
+): Promise<JobRecord> {
+  return api<JobRecord>(`/api/jobs/${encodeURIComponent(jobId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+}
+
+export function deleteJobById(jobId: string): Promise<{
+  status: string;
+  deleted: string;
+  session_id?: string;
+  deleted_bench_runs?: number;
+  deleted_eval_runs?: number;
+}> {
+  return api(`/api/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+}
+
 export interface CompareRequestParams {
   baseId: string;
   candId: string;
@@ -235,7 +255,9 @@ export function deleteSessionById(sessionId: string): Promise<{ status: string; 
 export function registerTarget(
   url: string,
   labels: string[],
-  revision?: string
+  revision?: string,
+  apiKey?: string,
+  headers?: Record<string, string>
 ): Promise<any> {
   return api("/api/register", {
     method: "POST",
@@ -243,6 +265,8 @@ export function registerTarget(
       url,
       labels,
       ...(revision ? { revision } : {}),
+      ...(apiKey ? { api_key: apiKey } : {}),
+      ...(headers && Object.keys(headers).length ? { headers } : {}),
     }),
   });
 }
@@ -254,12 +278,17 @@ export function deregisterTarget(target: string): Promise<any> {
   });
 }
 
-export function probeBackend(baseUrl: string, apiKey?: string): Promise<any> {
+export function probeBackend(
+  baseUrl: string,
+  apiKey?: string,
+  headers?: Record<string, string>
+): Promise<any> {
   return api("/api/probe", {
     method: "POST",
     body: JSON.stringify({
       base_url: baseUrl,
       ...(apiKey ? { api_key: apiKey } : {}),
+      ...(headers && Object.keys(headers).length ? { headers } : {}),
     }),
   });
 }

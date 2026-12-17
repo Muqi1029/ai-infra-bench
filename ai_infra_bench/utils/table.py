@@ -5,10 +5,10 @@ import math
 from typing import Any, List, Sequence
 
 
-def print_table(title: str, rows: List[List[str]]) -> None:
-    print()
+def format_table(title: str, rows: Sequence[Sequence[Any]]) -> str:
+    """Render an ASCII box table matching terminal ``print_table`` output."""
     if not rows:
-        return
+        return ""
 
     normalized_rows = [
         [" ".join(str(cell).splitlines()) for cell in row] for row in rows
@@ -20,18 +20,24 @@ def print_table(title: str, rows: List[List[str]]) -> None:
     border = "+-" + "-+-".join("-" * width for width in widths) + "-+"
     title_line = f"| {title.center(len(border) - 4)} |"
 
-    print(border)
-    print(title_line)
-    print(border)
+    lines = [border, title_line, border]
     for idx, row in enumerate(normalized_rows):
-        print(
+        lines.append(
             "| "
             + " | ".join(value.ljust(widths[i]) for i, value in enumerate(row))
             + " |"
         )
         if idx == 0:
-            print(border)
-    print(border)
+            lines.append(border)
+    lines.append(border)
+    return "\n".join(lines)
+
+
+def print_table(title: str, rows: List[List[str]]) -> None:
+    print()
+    if not rows:
+        return
+    print(format_table(title, rows))
     print()
 
 

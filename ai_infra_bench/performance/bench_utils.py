@@ -11,7 +11,12 @@ from typing import Any, Dict, List, Mapping, Sequence
 
 from ai_infra_bench.performance.struct import MetricTable, OutputMetric, _OutputStats
 from ai_infra_bench.utils.req import add_common_args, parse_override_payload
-from ai_infra_bench.utils.table import format_mean, mean_value, print_table
+from ai_infra_bench.utils.table import (
+    format_mean,
+    format_table,
+    mean_value,
+    print_table,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +55,10 @@ def prepare_warmup_requests(requests: List[Dict], args: Namespace) -> List[Dict]
     num_warmup = getattr(args, "num_warmup_requests", 0)
     if getattr(args, "disable_warmup", False) or num_warmup <= 0:
         return []
-    cache_ratio = getattr(args, "cache_ratio", 0.0)
-    prefix_len = compute_shared_prefix_len(getattr(args, "input_len", 0), cache_ratio)
+    cache_ratio = getattr(args, "cache_ratio", 0.0) or 0.0
+    prefix_len = compute_shared_prefix_len(
+        getattr(args, "input_len", None) or 0, cache_ratio
+    )
     if prefix_len and requests:
         # special case for cache-ratio warmup
         return [
@@ -134,13 +141,15 @@ def compute_random_lens(full_len: int, range_ratio: float, num: int) -> List[int
     return [random.randint(low, full_len) for _ in range(num)]
 
 
-def compute_shared_prefix_len(input_len: int, cache_ratio: float) -> int:
+def compute_shared_prefix_len(input_len: int | None, cache_ratio: float) -> int:
     """Return the shared prefix length for ``--cache-ratio``.
 
     Prefix cache can cover at most ``prompt_len - 1`` tokens, matching
     ``Global cache ratio``. The ratio is applied to that cacheable length:
     ``int((input_len - 1) * cache_ratio)``. A zero ratio disables sharing.
     """
+    if not input_len or input_len <= 1 or cache_ratio <= 0:
+        return 0
     return int((input_len - 1) * cache_ratio)
 
 
@@ -487,7 +496,7 @@ def validate_args(args: Namespace) -> None:
         args.dataset = "random"
 
     dataset = getattr(args, "dataset", None)
-    if dataset in ["random", "sharegpt"] or getattr(args, "prompt", None) is not None:
+    if dataset == "random" or getattr(args, "prompt", None) is not None:
         if args.num_requests is None:
             args.num_requests = 100
             logger.warning(
@@ -673,6 +682,18 @@ def _build_benchmark_tables(stats: _OutputStats) -> List[MetricTable]:
         tables.append(spec_table)
     tables.append(stats.build_finish_reason_table())
     return tables
+
+
+def format_benchmark_tables(stats: _OutputStats) -> str:
+    """Format all final ``aib bench`` summary tables into a single text block."""
+    rendered = [
+        tbl
+        for tbl in (
+            format_table(title, rows) for title, rows in _build_benchmark_tables(stats)
+        )
+        if tbl
+    ]
+    return "\n\n".join(rendered)
 
 
 def handle_outputs(

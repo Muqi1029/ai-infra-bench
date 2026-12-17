@@ -78,6 +78,7 @@ class EndpointConfig:
     api_key: str = "EMPTY"
     model: str | None = None
     path: str | None = None
+    headers: Dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -158,11 +159,18 @@ def parse_slo_config(data: Mapping[str, Any]) -> SLOConfig:
         value = endpoint_data.get(name)
         if value is not None and not isinstance(value, str):
             raise ValueError(f"endpoint.{name} must be a string")
+    raw_headers = endpoint_data.get("headers")
+    clean_headers: Dict[str, str] | None = None
+    if raw_headers is not None:
+        if not isinstance(raw_headers, Mapping):
+            raise ValueError("endpoint.headers must be a mapping")
+        clean_headers = {str(k).strip(): str(v) for k, v in raw_headers.items()}
     endpoint = EndpointConfig(
         base_url=sanitize_url(base_url),
         api_key=endpoint_data.get("api_key") or "EMPTY",
         model=endpoint_data.get("model"),
         path=endpoint_data.get("path"),
+        headers=clean_headers or None,
     )
 
     request_data = _section(data, "request")
@@ -392,8 +400,13 @@ async def _run_probe(config: SLOConfig, candidate: int) -> Dict[str, int | float
         max_concurrency = config.benchmark.max_concurrency
         request_rate = float(candidate)
 
+    session_kwargs: Dict[str, Any] = {}
+    if config.endpoint.headers:
+        session_kwargs["extra_headers"] = config.endpoint.headers
     async with _create_bench_client_session(
-        max_concurrency, config.endpoint.api_key
+        max_concurrency,
+        config.endpoint.api_key,
+        **session_kwargs,
     ) as session:
         if config.benchmark.warmup_requests:
             await _send_requests(

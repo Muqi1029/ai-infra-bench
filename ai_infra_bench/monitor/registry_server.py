@@ -33,6 +33,7 @@ from ai_infra_bench.monitor.report_html import (
     render_offline_compare_html,
     sanitize_export_payload,
 )
+from ai_infra_bench.monitor.runner import _job_sse_snapshot
 from ai_infra_bench.monitor.sanitize import redact_secrets, sanitize_json_value
 from ai_infra_bench.monitor.shell import ReloadError, TargetRegistry
 from ai_infra_bench.monitor.storage import StoreConflictError, StoreNotFoundError
@@ -42,6 +43,7 @@ from ai_infra_bench.monitor.suite_config import (
     build_job_preview,
     compute_request_fingerprint,
     validate_and_normalize_job,
+    validate_headers_opt,
 )
 from ai_infra_bench.monitor.telemetry import (
     parse_prometheus_text,
@@ -358,11 +360,22 @@ class RegistryServer:
         if stale:
             self.store.mark_targets_offline(stale)
 
-    def _probe_and_enrich_async(self, session_id: str, base_url: str) -> None:
+    def _probe_and_enrich_async(
+        self,
+        session_id: str,
+        base_url: str,
+        *,
+        api_key: str | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        hdr_copy = dict(headers) if headers else None
+
         def _bg() -> None:
             if base_url.startswith("push://"):
                 return
-            info = probe_service_info(base_url, timeout=2.0)
+            info = probe_service_info(
+                base_url, api_key=api_key, timeout=2.0, headers=hdr_copy
+            )
             if info.get("reachable"):
                 updated = self.store.update_session(session_id, server_info=info)
                 if updated:
@@ -1278,10 +1291,22 @@ class RegistryServer:
                         self._handle_update_session(
                             urllib.parse.unquote(match.group(1))
                         )
+                    elif match := _JOB_DETAIL_ROUTE.fullmatch(route):
+                        if not self._require_scope("execute"):
+                            return
+                        self._handle_update_job(urllib.parse.unquote(match.group(1)))
                     else:
                         self._send_error_json(
                             404, f"unknown endpoint: {route}", code="not_found"
                         )
+                except StoreConflictError as error:
+                    self._send_error_json(
+                        409,
+                        str(error),
+                        code=error.code,
+                        field=error.field,
+                        extra=error.extra,
+                    )
                 except JobValidationError as error:
                     self._send_error_json(
                         400, str(error), code=error.code, field=error.field
@@ -1308,6 +1333,11 @@ class RegistryServer:
                             )
                         else:
                             self._send_json(200, {"status": "ok", "deleted": sid})
+                        return
+                    if match := _JOB_DETAIL_ROUTE.fullmatch(route):
+                        if not self._require_scope("execute"):
+                            return
+                        self._handle_delete_job(urllib.parse.unquote(match.group(1)))
                         return
                     if not self._require_scope("admin"):
                         return
@@ -1350,6 +1380,18 @@ class RegistryServer:
                         self._send_error_json(
                             404, f"unknown endpoint: {route}", code="not_found"
                         )
+                except StoreConflictError as error:
+                    self._send_error_json(
+                        409,
+                        str(error),
+                        code=error.code,
+                        field=error.field,
+                        extra=error.extra,
+                    )
+                except JobValidationError as error:
+                    self._send_error_json(
+                        400, str(error), code=error.code, field=error.field
+                    )
                 except (ConfigurationError, ValueError, json.JSONDecodeError) as error:
                     self._send_error_json(400, str(error), code="invalid_param")
                 except ReloadError as error:
@@ -1661,6 +1703,19 @@ class RegistryServer:
                     if isinstance(body.get("hardware_info"), Mapping)
                     else None
                 )
+                raw_api_key = body.get("api_key")
+                if raw_api_key is not None and not isinstance(raw_api_key, str):
+                    raise JobValidationError(
+                        "'api_key' must be a string",
+                        code="invalid_param",
+                        field="api_key",
+                    )
+                probe_api_key = (
+                    raw_api_key.strip()
+                    if isinstance(raw_api_key, str) and raw_api_key.strip()
+                    else None
+                )
+                probe_headers = validate_headers_opt(body.get("headers"), "headers")
 
                 if verify_pull:
                     from ai_infra_bench.monitor.config import parse_targets
@@ -1705,7 +1760,12 @@ class RegistryServer:
                     )
                     created_sessions.append(sess)
                     if not srv_info:
-                        outer._probe_and_enrich_async(sess["session_id"], item.base_url)
+                        outer._probe_and_enrich_async(
+                            sess["session_id"],
+                            item.base_url,
+                            api_key=probe_api_key,
+                            headers=probe_headers,
+                        )
 
                 outer.runner.events.publish(
                     "target_changed",
@@ -1876,12 +1936,25 @@ class RegistryServer:
                         code="missing_field",
                         field="base_url",
                     )
-                api_key = body.get("api_key")
-                info = probe_service_info(
-                    raw_url, api_key=str(api_key) if api_key else None
+                raw_api_key = body.get("api_key")
+                if raw_api_key is not None and not isinstance(raw_api_key, str):
+                    raise JobValidationError(
+                        "'api_key' must be a string",
+                        code="invalid_param",
+                        field="api_key",
+                    )
+                api_key = (
+                    raw_api_key.strip()
+                    if isinstance(raw_api_key, str) and raw_api_key.strip()
+                    else None
                 )
+                headers = validate_headers_opt(body.get("headers"), "headers")
+                info = probe_service_info(raw_url, api_key=api_key, headers=headers)
                 metrics_pt = scrape_metrics_point(
-                    f"{sanitize_url(raw_url)}/metrics", timeout=1.5
+                    f"{sanitize_url(raw_url)}/metrics",
+                    timeout=1.5,
+                    api_key=api_key,
+                    headers=headers,
                 )
                 self._send_json(
                     200,
@@ -1954,6 +2027,79 @@ class RegistryServer:
                     outer.runner.events.publish("session_updated", updated)
                     self._send_json(200, updated)
 
+            def _handle_update_job(self, job_id: str) -> None:
+                body = self._read_json_object()
+                raw_name = body.get("name")
+                raw_notes = body.get("notes")
+                if (
+                    "name" in body
+                    and raw_name is not None
+                    and not isinstance(raw_name, str)
+                ):
+                    raise JobValidationError(
+                        "'name' 必须是字符串",
+                        code="invalid_param",
+                        field="name",
+                    )
+                if (
+                    "notes" in body
+                    and raw_notes is not None
+                    and not isinstance(raw_notes, str)
+                ):
+                    raise JobValidationError(
+                        "'notes' 必须是字符串",
+                        code="invalid_param",
+                        field="notes",
+                    )
+                updated = outer.store.update_job_meta(
+                    job_id,
+                    name=raw_name if "name" in body else None,
+                    notes=raw_notes if "notes" in body else None,
+                )
+                if updated is None:
+                    self._send_error_json(
+                        404,
+                        f"任务不存在: {job_id}",
+                        code="job_not_found",
+                        field="job_id",
+                    )
+                else:
+                    outer.runner.events.publish(
+                        "job_updated", _job_sse_snapshot(updated)
+                    )
+                    self._send_json(200, updated)
+
+            def _handle_delete_job(self, job_id: str) -> None:
+                res = outer.store.delete_job(job_id)
+                if res is None:
+                    self._send_error_json(
+                        404,
+                        f"任务不存在: {job_id}",
+                        code="job_not_found",
+                        field="job_id",
+                    )
+                    return
+                outer.runner.cleanup_deleted_job(job_id)
+                outer.runner.events.publish(
+                    "job_deleted",
+                    {"job_id": job_id, "session_id": res["session_id"]},
+                )
+                sess_summary = outer.store.get_session_detail(
+                    res["session_id"], view="summary"
+                )
+                if sess_summary is not None:
+                    outer.runner.events.publish("session_updated", sess_summary)
+                self._send_json(
+                    200,
+                    {
+                        "status": "deleted",
+                        "deleted": job_id,
+                        "session_id": res["session_id"],
+                        "deleted_bench_runs": res["deleted_bench_runs"],
+                        "deleted_eval_runs": res["deleted_eval_runs"],
+                    },
+                )
+
             def _handle_validate_job(self) -> None:
                 body = self._read_json_object()
                 job_type = body.get("job_type")
@@ -2017,6 +2163,20 @@ class RegistryServer:
                     )
                     return
 
+                job_name_raw = body.get("name")
+                if job_name_raw is not None and not isinstance(job_name_raw, str):
+                    raise JobValidationError(
+                        "'name' 必须是字符串",
+                        code="invalid_param",
+                        field="name",
+                    )
+                job_notes_raw = body.get("notes")
+                if job_notes_raw is not None and not isinstance(job_notes_raw, str):
+                    raise JobValidationError(
+                        "'notes' 必须是字符串",
+                        code="invalid_param",
+                        field="notes",
+                    )
                 session_id = body.get("session_id")
                 target_label = body.get("target") or body.get("target_label")
                 raw_url = body.get("base_url")
@@ -2153,6 +2313,7 @@ class RegistryServer:
                             raw_url,
                             api_key=norm_params.get("api_key"),
                             timeout=2.0,
+                            headers=norm_params.get("headers"),
                         )
                         created = outer.store.upsert_online_session(
                             base_url=raw_url,
@@ -2179,6 +2340,10 @@ class RegistryServer:
                     str(session_id),
                     norm_type,
                     norm_params,
+                    name=(
+                        job_name_raw.strip() if isinstance(job_name_raw, str) else None
+                    ),
+                    notes=job_notes_raw if isinstance(job_notes_raw, str) else None,
                     idempotency_key=idem_key,
                     request_fingerprint=req_fingerprint,
                 )

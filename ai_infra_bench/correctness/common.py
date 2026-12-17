@@ -55,19 +55,29 @@ def read_prompt_arg(prompt: Optional[str], default: str = DEFAULT_PROMPT) -> str
     return sys.stdin.read() if prompt == "-" else prompt
 
 
-def _auth_headers(api_key: Optional[str]) -> Optional[dict[str, str]]:
-    return {"Authorization": f"Bearer {api_key}"} if api_key else None
+def _auth_headers(
+    api_key: Optional[str],
+    extra_headers: Optional[Mapping[str, str]] = None,
+) -> Optional[dict[str, str]]:
+    if not api_key and not extra_headers:
+        return None
+    from ai_infra_bench.utils.client import build_request_headers
+
+    return build_request_headers(api_key, extra_headers)
 
 
 async def discover_model(
     session: Any,
     base_url: str,
     api_key: Optional[str] = None,
+    extra_headers: Optional[Mapping[str, str]] = None,
 ) -> Optional[str]:
     """Best-effort probe of ``GET /v1/models`` returning the first served model ID."""
     url = f"{base_url.rstrip('/')}/v1/models"
     try:
-        async with session.get(url, headers=_auth_headers(api_key)) as response:
+        hdrs = _auth_headers(api_key, extra_headers)
+        req_kwargs: dict[str, Any] = {"headers": hdrs} if hdrs else {}
+        async with session.get(url, **req_kwargs) as response:
             if response.status != 200:
                 return None
             body = json.loads(await response.text())
@@ -85,19 +95,20 @@ async def discover_model(
 async def try_flush_cache(
     base_url: str,
     api_key: Optional[str] = "EMPTY",
+    extra_headers: Optional[Mapping[str, str]] = None,
 ) -> tuple[bool, str]:
     """Best-effort KV/prefix cache flush supporting SGLang and vLLM endpoints."""
     from ai_infra_bench.utils.client import _create_bench_client_session
 
-    session = _create_bench_client_session(max_concurrency=1, api_key=api_key)
+    session = _create_bench_client_session(
+        max_concurrency=1, api_key=api_key, extra_headers=extra_headers
+    )
     last_reason = "no flush endpoint responded"
     async with session:
         for path in ("/flush_cache", "/reset_prefix_cache"):
             url = f"{base_url.rstrip('/')}{path}"
             try:
-                async with session.post(
-                    url, headers=_auth_headers(api_key)
-                ) as response:
+                async with session.post(url) as response:
                     if response.status == 200:
                         return True, path
                     last_reason = f"{path} returned HTTP {response.status}"
@@ -112,11 +123,14 @@ async def _request_completion(
     payload: Mapping[str, Any],
     endpoint: str = "/v1/chat/completions",
     api_key: Optional[str] = None,
+    extra_headers: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
     url = f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
     kwargs: dict[str, Any] = {"json": dict(payload)}
     if api_key is not None:
-        kwargs["headers"] = _auth_headers(api_key)
+        hdrs = _auth_headers(api_key, extra_headers)
+        if hdrs:
+            kwargs["headers"] = hdrs
     async with session.post(url, **kwargs) as response:
         raw_body = await response.text()
         try:
@@ -142,6 +156,7 @@ async def fetch_completions(
     endpoint: str = "/v1/chat/completions",
     *,
     auto_discover_model: bool = False,
+    extra_headers: Optional[Mapping[str, str]] = None,
 ) -> list[dict[str, Any]]:
     from ai_infra_bench.utils.client import _create_bench_client_session
 
@@ -169,7 +184,9 @@ async def fetch_completions(
         per_request_keys = list(api_keys)
 
     session = _create_bench_client_session(
-        max_concurrency=max(1, count), api_key=session_key
+        max_concurrency=max(1, count),
+        api_key=session_key,
+        extra_headers=extra_headers,
     )
     async with session:
         if auto_discover_model:
@@ -180,7 +197,10 @@ async def fetch_completions(
             }
             if missing_targets:
                 discovered_list = await asyncio.gather(
-                    *(discover_model(session, url, key) for url, key in missing_targets)
+                    *(
+                        discover_model(session, url, key, extra_headers=extra_headers)
+                        for url, key in missing_targets
+                    )
                 )
                 discovered = dict(zip(missing_targets, discovered_list))
                 for base_url, item, key in zip(base_urls, payloads, api_keys):
@@ -196,6 +216,7 @@ async def fetch_completions(
                 item,
                 endpoint=endpoint,
                 api_key=req_key,
+                extra_headers=extra_headers,
             )
             for base_url, item, req_key in zip(base_urls, payloads, per_request_keys)
         ]
@@ -208,6 +229,7 @@ async def fetch_chat_completions(
     api_key: Union[str, Sequence[str]] = "EMPTY",
     *,
     auto_discover_model: bool = False,
+    extra_headers: Optional[Mapping[str, str]] = None,
 ) -> list[dict[str, Any]]:
     return await fetch_completions(
         base_urls,
@@ -215,4 +237,5 @@ async def fetch_chat_completions(
         api_key=api_key,
         endpoint="/v1/chat/completions",
         auto_discover_model=auto_discover_model,
+        extra_headers=extra_headers,
     )

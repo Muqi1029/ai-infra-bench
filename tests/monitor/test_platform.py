@@ -6349,11 +6349,13 @@ def test_bench_dataset_input_output_len_contract():
     rand_params = validate_bench_params({"dataset": "random", "output_len": 256})
     assert rand_params["input_len"] == 1024
     assert rand_params["output_len"] == 256
+    assert rand_params["num_requests"] == 64
 
     for ds in ("gsm8k", "gpqa", "sharegpt"):
         ds_params = validate_bench_params({"dataset": ds, "output_len": 512})
         assert ds_params["input_len"] is None
         assert ds_params["output_len"] == 512
+        assert ds_params["num_requests"] is None
 
     import shutil
     import subprocess
@@ -6388,16 +6390,18 @@ const formGsm = {
   enableBench: true,
   bDataset: "gsm8k",
   bInLen: "", // should be ignored for non-random datasets!
+  bNumReq: "", // empty => full dataset
   bOutLen: "512",
   bCacheRatio: "0.5", // should be ignored for non-random datasets!
 };
 const resGsm = lf.buildJobSubmission(target, formGsm);
 if (!resGsm.ok) throw new Error("Expected non-random bench form to pass: " + JSON.stringify(resGsm.fieldErrors));
 if ("input_len" in resGsm.payload.params) throw new Error("Expected input_len omitted for gsm8k");
+if ("num_requests" in resGsm.payload.params) throw new Error("Expected num_requests omitted when blank for gsm8k");
 if (resGsm.payload.params.output_len !== 512) throw new Error("Expected output_len=512");
 if ("cache_ratio" in resGsm.payload.params) throw new Error("Expected cache_ratio omitted for gsm8k");
 const cliGsm = lf.buildRedactedCliSnippet(resGsm.payload, "http://127.0.0.1:9091");
-if (cliGsm.includes("--input-len") || !cliGsm.includes("--output-len 512")) {
+if (cliGsm.includes("--input-len") || cliGsm.includes("--num-requests") || !cliGsm.includes("--output-len 512")) {
   throw new Error("Unexpected CLI snippet for gsm8k: " + cliGsm);
 }
 
@@ -6423,3 +6427,691 @@ console.log("LAUNCH_DATASET_OK");
             check=True,
         )
         assert "LAUNCH_DATASET_OK" in proc.stdout
+
+
+def test_job_edit_delete_lifecycle_and_scopes(tmp_path):
+    """Verify PATCH/DELETE /api/jobs/{id}: metadata edits, active-job 409 guard, artifact cleanup, and auth scopes."""
+    from pathlib import Path
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    auth_tokens = {"read": "r-tok", "execute": "e-tok", "admin": "a-tok"}
+    h_read = {"Authorization": "Bearer r-tok"}
+    h_exec = {"Authorization": "Bearer e-tok"}
+
+    server, base = _make_server(tmp_path, auth_tokens=auth_tokens)
+    backend = _ConfigurableMockBackend(delay_s=0.01)
+    slow_backend = _ConfigurableMockBackend(delay_s=0.35)
+    backend.start()
+    slow_backend.start()
+
+    try:
+        # 1. Submit a fast suite job (bench + eval_logits) with custom name, notes, and Idempotency-Key
+        st, job = _http_json(
+            opener,
+            f"{base}/api/jobs",
+            "POST",
+            {
+                "base_url": backend.base_url,
+                "model": "demo-model",
+                "revision": "rev-edit-1",
+                "name": "initial-job-name",
+                "notes": "initial note",
+                "job_type": "suite",
+                "params": {
+                    "steps": [
+                        {
+                            "type": "bench",
+                            "params": {
+                                "dataset": "random",
+                                "input_len": 16,
+                                "output_len": 4,
+                                "num_requests": 2,
+                                "num_warmup_requests": 0,
+                                "disable_flush_cache": True,
+                                "max_concurrency": [1],
+                            },
+                        },
+                        {
+                            "type": "eval_logits",
+                            "params": {
+                                "ref_base_url": backend.base_url,
+                                "max_tokens": 1,
+                                "top_logprobs": 2,
+                                "atol": 0.01,
+                            },
+                        },
+                    ]
+                },
+            },
+            headers={**h_exec, "Idempotency-Key": "edit-del-idem-001"},
+        )
+        assert st == 200
+        assert job["name"] == "initial-job-name"
+        assert job["notes"] == "initial note"
+
+        done = _wait_terminal(opener, base, job["job_id"], headers=h_read)
+        assert done["status"] == "succeeded", done.get("logs_text")
+        assert len(done["run_ids"]) == 1
+        assert len(done["eval_ids"]) == 1
+        run_id = done["run_ids"][0]
+        eval_id = done["eval_ids"][0]
+        sid = done["session_id"]
+
+        # Create a badcase artifact dir to confirm delete_job removes job-scoped dirs as well
+        bc_dir = server.store.artifacts_dir / f"badcase_{job['job_id']}_single"
+        bc_dir.mkdir(parents=True, exist_ok=True)
+        (bc_dir / "cases.jsonl").write_text("{}\n", encoding="utf-8")
+
+        req_path = server.store._bench_run_requests_path(run_id)
+        assert req_path.is_file()
+        eval_row = server.store._conn.execute(
+            "SELECT cases_file FROM correctness_runs WHERE eval_id=?", (eval_id,)
+        ).fetchone()
+        assert eval_row is not None and eval_row["cases_file"]
+        eval_cases_path = server.store.artifacts_dir / eval_row["cases_file"]
+        assert eval_cases_path.is_file()
+
+        # 2. Scope enforcement: read token rejected (401) on PATCH/DELETE; execute token succeeds
+        st, _ = _http_json(
+            opener,
+            f"{base}/api/jobs/{job['job_id']}",
+            "PATCH",
+            {"name": "should-fail"},
+            headers=h_read,
+        )
+        assert st == 401
+        st, _ = _http_json(
+            opener,
+            f"{base}/api/jobs/{job['job_id']}",
+            "DELETE",
+            headers=h_read,
+        )
+        assert st == 401
+
+        # Validation & 404 checks on PATCH
+        st, err = _http_json(
+            opener,
+            f"{base}/api/jobs/{job['job_id']}",
+            "PATCH",
+            {"name": 123},
+            headers=h_exec,
+        )
+        assert st == 400 and err["code"] == "invalid_param"
+        st, err = _http_json(
+            opener,
+            f"{base}/api/jobs/job_missing_404",
+            "PATCH",
+            {"name": "x"},
+            headers=h_exec,
+        )
+        assert st == 404 and err["code"] == "job_not_found"
+
+        # 3. PATCH /api/jobs/{id} updates name & notes and is searchable via q=
+        st, patched = _http_json(
+            opener,
+            f"{base}/api/jobs/{job['job_id']}",
+            "PATCH",
+            {"name": "edited-release-check", "notes": "verified after kernel bump"},
+            headers=h_exec,
+        )
+        assert st == 200
+        assert patched["name"] == "edited-release-check"
+        assert patched["notes"] == "verified after kernel bump"
+
+        st, got = _http_json(opener, f"{base}/api/jobs/{job['job_id']}", headers=h_read)
+        assert st == 200 and got["name"] == "edited-release-check"
+
+        st, page_name = _http_json(
+            opener, f"{base}/api/jobs?q=edited-release-check", headers=h_read
+        )
+        assert st == 200 and [j["job_id"] for j in page_name["jobs"]] == [job["job_id"]]
+        st, page_note = _http_json(
+            opener, f"{base}/api/jobs?q=kernel%20bump", headers=h_read
+        )
+        assert st == 200 and [j["job_id"] for j in page_note["jobs"]] == [job["job_id"]]
+
+        # 4. Active queued/running job MUST be rejected with 409 job_active on DELETE
+        st, slow_job = _http_json(
+            opener,
+            f"{base}/api/jobs",
+            "POST",
+            {
+                "base_url": slow_backend.base_url,
+                "model": "demo-model",
+                "revision": "rev-slow",
+                "job_type": "bench",
+                "params": {
+                    "dataset": "random",
+                    "input_len": 16,
+                    "output_len": 4,
+                    "num_requests": 8,
+                    "num_warmup_requests": 0,
+                    "disable_flush_cache": True,
+                    "max_concurrency": [1],
+                },
+            },
+            headers=h_exec,
+        )
+        assert st == 200
+        st, conflict = _http_json(
+            opener,
+            f"{base}/api/jobs/{slow_job['job_id']}",
+            "DELETE",
+            headers=h_exec,
+        )
+        assert st == 409 and conflict["code"] == "job_active"
+
+        # Cancel slow job and wait for terminal state, then DELETE succeeds
+        st, _ = _http_json(
+            opener,
+            f"{base}/api/jobs/{slow_job['job_id']}/cancel",
+            "POST",
+            {},
+            headers=h_exec,
+        )
+        assert st == 200
+        _wait_terminal(opener, base, slow_job["job_id"], headers=h_read)
+        st, del_slow = _http_json(
+            opener,
+            f"{base}/api/jobs/{slow_job['job_id']}",
+            "DELETE",
+            headers=h_exec,
+        )
+        assert st == 200 and del_slow["status"] == "deleted"
+
+        # 5. Delete completed job -> cleans bench_runs, correctness_runs, job_idempotency, and files
+        st, del_res = _http_json(
+            opener,
+            f"{base}/api/jobs/{job['job_id']}",
+            "DELETE",
+            headers=h_exec,
+        )
+        assert st == 200
+        assert del_res["status"] == "deleted"
+        assert del_res["deleted"] == job["job_id"]
+        assert del_res["deleted_bench_runs"] == 1
+        assert del_res["deleted_eval_runs"] == 1
+
+        st, _ = _http_json(opener, f"{base}/api/jobs/{job['job_id']}", headers=h_read)
+        assert st == 404
+        st, _ = _http_json(opener, f"{base}/api/runs/{run_id}", headers=h_read)
+        assert st == 404
+        st, _ = _http_json(opener, f"{base}/api/evals/{eval_id}", headers=h_read)
+        assert st == 404
+        assert not req_path.exists()
+        assert not eval_cases_path.exists()
+        assert not bc_dir.exists()
+        assert (
+            server.store._conn.execute(
+                "SELECT 1 FROM job_idempotency WHERE job_id=?", (job["job_id"],)
+            ).fetchone()
+            is None
+        )
+
+        st, sess_after = _http_json(
+            opener, f"{base}/api/sessions/{sid}", headers=h_read
+        )
+        assert st == 200
+        assert sess_after["bench_count"] == 0
+        assert sess_after["eval_count"] == 0
+
+        # Repeat DELETE returns 404
+        st, err_repeat = _http_json(
+            opener,
+            f"{base}/api/jobs/{job['job_id']}",
+            "DELETE",
+            headers=h_exec,
+        )
+        assert st == 404 and err_repeat["code"] == "job_not_found"
+    finally:
+        server.stop()
+        backend.stop()
+        slow_backend.stop()
+
+
+def test_backend_custom_headers_and_zero_secret_leakage(tmp_path):
+    """Verify optional custom HTTP headers end-to-end (probe, register, bench, eval_logits) with zero DB/API/log secret leakage."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    class _AuthMockBackend:
+        def __init__(self, required_auth: str, required_gw: str):
+            self.required_auth = required_auth
+            self.required_gw = required_gw
+            self.seen_requests: list[tuple[str, dict[str, str]]] = []
+            self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
+            self.port = self.server.server_port
+            self.base_url = f"http://127.0.0.1:{self.port}"
+            self._thread = threading.Thread(
+                target=self.server.serve_forever, daemon=True
+            )
+
+        def start(self):
+            self._thread.start()
+
+        def stop(self):
+            self.server.shutdown()
+            self.server.server_close()
+            self._thread.join(timeout=5)
+
+        def _make_handler(self):
+            outer = self
+
+            class Handler(BaseHTTPRequestHandler):
+                def _check_auth(self) -> bool:
+                    hdrs = {k.lower(): v for k, v in self.headers.items()}
+                    outer.seen_requests.append((self.path, hdrs))
+                    if (
+                        hdrs.get("authorization") != outer.required_auth
+                        or hdrs.get("x-gateway-key") != outer.required_gw
+                    ):
+                        raw = json.dumps(
+                            {"error": "missing custom gateway headers"}
+                        ).encode("utf-8")
+                        self.send_response(401)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return False
+                    return True
+
+                def _send_json(self, payload):
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self):
+                    if not self._check_auth():
+                        return
+                    if self.path == "/get_server_info":
+                        self._send_json(
+                            {
+                                "version": "0.4.6",
+                                "server_args": {"served_model_name": "secure-model"},
+                            }
+                        )
+                        return
+                    if self.path == "/v1/models":
+                        self._send_json(
+                            {"data": [{"id": "secure-model", "owned_by": "sglang"}]}
+                        )
+                        return
+                    if self.path == "/metrics":
+                        body = b"sglang:token_usage 0.25\n"
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/plain")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_POST(self):
+                    if not self._check_auth():
+                        return
+                    length = int(self.headers.get("Content-Length") or 0)
+                    body = (
+                        json.loads(self.rfile.read(length).decode("utf-8"))
+                        if length
+                        else {}
+                    )
+                    if self.path == "/flush_cache":
+                        self._send_json({"status": "flushed"})
+                        return
+                    if body.get("stream"):
+                        chunks = [
+                            {
+                                "choices": [
+                                    {
+                                        "delta": {"content": "ok"},
+                                        "finish_reason": "stop",
+                                    }
+                                ],
+                                "usage": {"prompt_tokens": 8, "completion_tokens": 2},
+                            }
+                        ]
+                        sse_bytes = (
+                            "".join(
+                                f"data: {json.dumps(c)}\n\n" for c in chunks
+                            ).encode("utf-8")
+                            + b"data: [DONE]\n\n"
+                        )
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Content-Length", str(len(sse_bytes)))
+                        self.end_headers()
+                        self.wfile.write(sse_bytes)
+                        return
+                    self._send_json(
+                        {
+                            "choices": [
+                                {
+                                    "finish_reason": "stop",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "Paris",
+                                    },
+                                    "logprobs": {
+                                        "content": [
+                                            {
+                                                "token": "Paris",
+                                                "logprob": -0.05,
+                                                "top_logprobs": [
+                                                    {"token": "Paris", "logprob": -0.05}
+                                                ],
+                                            }
+                                        ]
+                                    },
+                                }
+                            ],
+                            "usage": {"prompt_tokens": 8, "completion_tokens": 1},
+                        }
+                    )
+
+                def log_message(self, *_args):
+                    return None
+
+            return Handler
+
+    secret_auth = "CustomScheme tok-secret-654321"
+    secret_gw = "gw-secret-987654"
+    fallback_key = "api-key-should-be-overridden-333"
+    custom_headers = {
+        "Authorization": secret_auth,
+        "X-Gateway-Key": secret_gw,
+        "X-Tenant": "team-alpha",
+    }
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    server, base = _make_server(tmp_path)
+    backend = _AuthMockBackend(secret_auth, secret_gw)
+    backend.start()
+
+    try:
+        # 1. Invalid / CR-LF injection headers rejected cleanly on probe, register, validate, create
+        for bad_hdr in ({"X-Bad": "val\r\nevil"}, {"Bad Header": "v"}):
+            for ep, payload in (
+                ("/api/probe", {"base_url": backend.base_url, "headers": bad_hdr}),
+                ("/api/register", {"url": backend.base_url, "headers": bad_hdr}),
+                (
+                    "/api/jobs/validate",
+                    {"job_type": "bench", "params": {"headers": bad_hdr}},
+                ),
+                (
+                    "/api/jobs",
+                    {
+                        "base_url": backend.base_url,
+                        "job_type": "bench",
+                        "params": {"headers": bad_hdr},
+                    },
+                ),
+            ):
+                st, err = _http_json(opener, f"{base}{ep}", "POST", payload)
+                assert st == 400 and err["code"] == "invalid_param", (
+                    ep,
+                    bad_hdr,
+                    st,
+                    err,
+                )
+
+        # 2. /api/probe fails without headers and succeeds with headers
+        st, probe_unauth = _http_json(
+            opener, f"{base}/api/probe", "POST", {"base_url": backend.base_url}
+        )
+        assert st == 200 and probe_unauth["server_info"]["reachable"] is False
+
+        st, probe_ok = _http_json(
+            opener,
+            f"{base}/api/probe",
+            "POST",
+            {
+                "base_url": backend.base_url,
+                "api_key": fallback_key,
+                "headers": custom_headers,
+            },
+        )
+        assert st == 200
+        assert probe_ok["server_info"]["reachable"] is True
+        assert probe_ok["server_info"]["model"] == "secure-model"
+        assert probe_ok["metrics_available"] is True
+
+        # 3. /api/register with optional probe headers enriches model while storing ZERO secrets
+        st, reg_res = _http_json(
+            opener,
+            f"{base}/api/register",
+            "POST",
+            {
+                "url": backend.base_url,
+                "labels": ["env=secure"],
+                "api_key": fallback_key,
+                "headers": custom_headers,
+            },
+        )
+        assert st == 200 and len(reg_res["sessions"]) == 1
+        time.sleep(0.2)
+
+        # 4. Run suite job (bench + eval_logits) verifying custom headers override api_key and reach backend
+        backend.seen_requests.clear()
+        st, job = _http_json(
+            opener,
+            f"{base}/api/jobs",
+            "POST",
+            {
+                "base_url": backend.base_url,
+                "model": "secure-model",
+                "revision": "rev-hdr",
+                "job_type": "suite",
+                "params": {
+                    "api_key": fallback_key,
+                    "headers": custom_headers,
+                    "steps": [
+                        {
+                            "type": "bench",
+                            "params": {
+                                "dataset": "random",
+                                "input_len": 16,
+                                "output_len": 4,
+                                "num_requests": 2,
+                                "num_warmup_requests": 1,
+                                "disable_flush_cache": False,
+                                "max_concurrency": [1],
+                                "api_key": fallback_key,
+                                "headers": custom_headers,
+                            },
+                        },
+                        {
+                            "type": "eval_logits",
+                            "params": {
+                                "max_tokens": 1,
+                                "top_logprobs": 1,
+                                "api_key": fallback_key,
+                                "headers": custom_headers,
+                            },
+                        },
+                    ],
+                },
+            },
+        )
+        assert st == 200
+        done = _wait_terminal(opener, base, job["job_id"])
+        assert done["status"] == "succeeded", done.get("logs_text")
+        assert len(done["run_ids"]) == 1
+        assert len(done["eval_ids"]) == 1
+
+        # Confirm every backend request carried custom Authorization, X-Gateway-Key, and X-Tenant
+        assert len(backend.seen_requests) >= 4
+        post_paths = [p for p, _ in backend.seen_requests]
+        assert any("/v1/completions" in p for p in post_paths)
+        assert any("/v1/chat/completions" in p for p in post_paths)
+        for _p, hdrs in backend.seen_requests:
+            assert hdrs.get("authorization") == secret_auth
+            assert hdrs.get("x-gateway-key") == secret_gw
+            assert hdrs.get("x-tenant") == "team-alpha"
+
+        # 5. Zero secret leakage in API responses, logs, and raw SQLite (+ WAL) bytes; non-sensitive X-Tenant kept
+        st, got_job = _http_json(
+            opener, f"{base}/api/jobs/{job['job_id']}?include_logs=true"
+        )
+        assert st == 200
+        st, got_run = _http_json(opener, f"{base}/api/runs/{done['run_ids'][0]}")
+        assert st == 200
+        assert got_job["effective_params"]["headers"] == {"X-Tenant": "team-alpha"}
+
+        server.store._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        raw_db_blobs = b""
+        for candidate in (
+            server.store.db_path,
+            server.store.db_path.with_name(server.store.db_path.name + "-wal"),
+        ):
+            if candidate.exists():
+                raw_db_blobs += candidate.read_bytes()
+        serialized_api = (json.dumps(got_job) + json.dumps(got_run)).encode("utf-8")
+
+        for leaked_needle in (
+            b"tok-secret-654321",
+            b"gw-secret-987654",
+            b"api-key-should-be-overridden-333",
+        ):
+            assert leaked_needle not in raw_db_blobs
+            assert leaked_needle not in serialized_api
+
+        # 6. Verify frontend launchForm header parsing, payload attachment, redaction, and reuse safety
+        node_bin = shutil.which("node")
+        studio_ui_dir = Path(__file__).resolve().parents[2] / "studio-ui"
+        if node_bin and (studio_ui_dir / "node_modules" / "esbuild").exists():
+            node_test = r"""
+const esbuild = require("esbuild");
+const out = esbuild.buildSync({
+  entryPoints: ["src/lib/launchForm.ts"],
+  bundle: true,
+  write: false,
+  format: "cjs",
+  platform: "node",
+});
+const mod = { exports: {} };
+new Function("exports", "module", "require", out.outputFiles[0].text)(mod.exports, mod, require);
+const lf = mod.exports;
+
+const badHdrs = lf.parseCustomHeaders([{ id: "1", key: "X-A", value: "bad\nline" }]);
+if (badHdrs.ok) throw new Error("Expected newline header to fail");
+
+const form = {
+  ...lf.createDefaultLaunchForm(),
+  apiKey: "sk-secret-abc123",
+  customHeaders: [
+    { id: "1", key: "X-Gateway-Key", value: "gw-secret-xyz" },
+    { id: "2", key: "X-Tenant", value: "team-alpha" },
+  ],
+};
+const target = {
+  onlineTarget: lf.MANUAL_TARGET_VALUE,
+  baseUrl: "http://127.0.0.1:30000",
+  sessionName: "",
+  model: "demo-model",
+  revision: "r1",
+};
+const sub = lf.buildJobSubmission(target, form);
+if (!sub.ok) throw new Error("Expected valid custom headers submission: " + JSON.stringify(sub.errors));
+if (sub.payload.params.headers["X-Gateway-Key"] !== "gw-secret-xyz" || sub.payload.params.headers["X-Tenant"] !== "team-alpha") {
+  throw new Error("Expected headers attached to job payload");
+}
+
+const curl = lf.buildRedactedCurlSnippet(sub.payload, "http://127.0.0.1:9091");
+if (curl.includes("sk-secret-abc123") || curl.includes("gw-secret-xyz") || !curl.includes("team-alpha")) {
+  throw new Error("Redacted curl leaked secret or dropped safe header: " + curl);
+}
+
+const reused = lf.hydrateFormFromJob("bench", {
+  model: "demo-model",
+  headers: { "X-Gateway-Key": "stale-secret", "X-Tenant": "team-alpha" },
+});
+if (reused.apiKey !== "") throw new Error("Reuse must never carry apiKey");
+if (reused.customHeaders.length !== 1 || reused.customHeaders[0].key !== "X-Tenant") {
+  throw new Error("Reuse must strip secret headers while keeping safe headers: " + JSON.stringify(reused.customHeaders));
+}
+console.log("LAUNCH_HEADERS_OK");
+"""
+            proc = subprocess.run(
+                [node_bin, "-e", node_test],
+                cwd=str(studio_ui_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert "LAUNCH_HEADERS_OK" in proc.stdout
+    finally:
+        server.stop()
+        backend.stop()
+
+
+def test_bench_job_logs_contain_full_tables_and_live_tps(tmp_path):
+    """Verify completed bench job logs persist all ASCII summary tables and emit live_tps promptly."""
+    from ai_infra_bench.monitor.runner import _JobProgressBar
+
+    emitted: list[dict] = []
+    bar = _JobProgressBar(4, emitted.append, "bench")
+    bar.update(1)  # throttles subsequent non-forced emits
+    emitted.clear()
+    bar.set_postfix({"Avg TPS": "42.50 tokens/s"})
+    assert emitted and emitted[-1]["live_tps"] == 42.5
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    server, base = _make_server(tmp_path)
+    backend = _ConfigurableMockBackend(delay_s=0.01)
+    backend.start()
+
+    try:
+        st, job = _http_json(
+            opener,
+            f"{base}/api/jobs",
+            "POST",
+            {
+                "base_url": backend.base_url,
+                "model": "demo-model",
+                "revision": "rev-tbl",
+                "job_type": "bench",
+                "params": {
+                    "dataset": "random",
+                    "input_len": 16,
+                    "output_len": 4,
+                    "num_requests": 4,
+                    "num_warmup_requests": 0,
+                    "disable_flush_cache": True,
+                    "max_concurrency": [1, 2],
+                },
+            },
+        )
+        assert st == 200
+        done = _wait_terminal(opener, base, job["job_id"])
+        assert done["status"] == "succeeded", done.get("logs_text")
+        assert isinstance(done["progress"].get("live_tps"), (int, float))
+        assert done["progress"]["live_tps"] > 0
+
+        st, full_job = _http_json(
+            opener, f"{base}/api/jobs/{job['job_id']}?include_logs=true"
+        )
+        assert st == 200
+        logs = full_job["logs_text"]
+        for expected_fragment in (
+            "Benchmark Summary",
+            "Latency & Token Metrics",
+            "Finish Reason Statistics",
+            "Output throughput",
+            "Total token throughput",
+            "TTFT",
+            "TPOT(ecl the ttft)",
+            "ITL",
+            "Latency",
+            "Global cache ratio",
+            "+---",
+        ):
+            assert expected_fragment in logs, f"Missing {expected_fragment!r} in logs"
+    finally:
+        server.stop()
+        backend.stop()

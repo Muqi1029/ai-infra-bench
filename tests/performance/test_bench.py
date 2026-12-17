@@ -338,7 +338,7 @@ def _patch_benchmark_run(monkeypatch, requests):
     events = []
 
     @asynccontextmanager
-    async def fake_session(*_args):
+    async def fake_session(*_args, **_kwargs):
         yield object()
 
     async def fake_flush_cache(_session, _url):
@@ -1706,25 +1706,79 @@ def test_r09_execute_benchmark_rounds_releases_outputs_after_callback(monkeypatc
 
 @pytest.mark.parametrize("dataset", ["gsm8k", "gpqa", "sharegpt"])
 def test_non_random_datasets_apply_output_len_without_input_len(monkeypatch, dataset):
-    raw = [{"messages": [{"role": "user", "content": "hello"}]}]
+    raw = [
+        {"messages": [{"role": "user", "content": "hello-1"}]},
+        {"messages": [{"role": "user", "content": "hello-2"}]},
+        {"messages": [{"role": "user", "content": "hello-3"}]},
+    ]
     monkeypatch.setattr(bench, "read_packaged_requests", lambda ds: list(raw))
     ns = Namespace(
+        base_url="http://127.0.0.1:30000",
+        api_key="EMPTY",
+        model="demo",
+        override_payload=None,
         dataset=dataset,
         input_len=None,
         output_len=128,
-        num_requests=10,
-        num_warmup_requests=0,
-        max_concurrency=[1],
+        num_requests=None,
+        num_warmup_requests=2,
+        disable_warmup=False,
+        disable_flush_cache=True,
+        max_concurrency=[2],
         qps=None,
         request_rate=float("inf"),
+        burstiness=1.0,
+        repeat=1,
+        request_timeout=30.0,
         metric_path=None,
         dump_path=None,
         random_range_ratio=1.0,
         cache_ratio=0.0,
+        debug=False,
         filter_constrained_grammar_requests=False,
     )
     validate_args(ns)
+    assert ns.num_requests is None
     loaded = load_requests(ns)
-    assert len(loaded) == 1
-    assert loaded[0]["messages"] == [{"role": "user", "content": "hello"}]
-    assert loaded[0]["max_tokens"] == 128
+    assert len(loaded) == 3
+    assert loaded[0]["messages"] == [{"role": "user", "content": "hello-1"}]
+    assert all(item["max_tokens"] == 128 for item in loaded)
+
+    # Also verify full warmup + measured round execution does not fail with None input_len.
+    class _DummyCtx:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    seen_calls = []
+
+    async def fake_run_requests(session, request_url, reqs, *args, **kwargs):
+        batch = list(reqs)
+        seen_calls.append(len(batch))
+        return [
+            OutputMetric(success=True, ttft_ms=5.0, latency_ms=20.0, itl_ms=[5.0])
+            for _ in batch
+        ]
+
+    monkeypatch.setattr(bench, "run_requests", fake_run_requests)
+    monkeypatch.setattr(
+        bench, "_create_bench_client_session", lambda *_a, **_k: _DummyCtx()
+    )
+    results = asyncio.run(
+        bench.execute_benchmark_rounds(
+            ns,
+            requests=loaded,
+            progress_factory=lambda *_a, **_k: _DummyCtx(),
+        )
+    )
+    assert seen_calls == [2, 3]
+    assert len(results) == 1
+    assert results[0].total_requests == 3

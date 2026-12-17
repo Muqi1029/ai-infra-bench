@@ -146,7 +146,8 @@ HTTP `200`（以及示例脚本 `--json` 输出中的 `"ok": true` 和退出码 
 | `GET /api/targets` | 已注册在线目标列表 | `model`, `revision`, `cluster`, `q` |
 | `GET /api/monitor/live` | 实时遥测快照（含 `last_sample_at`, `telemetry_age_s`, `telemetry_freshness`, `inference_reachable`） | `model`, `revision`, `cluster`, `q` |
 | `GET /api/monitor/timeseries` | 单目标遥测时序及覆盖窗口（`sample_count`, `window_start_ts`, `window_end_ts`） | `target`（必填）, `minutes` (1–180) |
-| `POST /api/probe` | 探测推理服务连通性与模型信息 | `{"base_url": "...", "api_key": "..."}` |
+| `POST /api/probe` | 探测推理服务连通性与模型信息 | `{"base_url": "...", "api_key": "...", "headers": {"X-API-Key": "..."}}`（凭据与敏感 Header 仅用于实时探测，不入库） |
+| `POST /api/register` | 注册监控目标（Pull）并异步探测元信息 | 可选传入 `api_key`、`headers` 仅用于首次探测模型元数据，不持久化 |
 
 ### 会话、任务与明细记录
 
@@ -157,7 +158,9 @@ HTTP `200`（以及示例脚本 `--json` 输出中的 `"ok": true` 和退出码 
 | `PATCH /api/sessions/{session_id}` | 修改名称、版本标签、备注或共享固定基线 (`is_baseline`) | `name`, `revision`, `model`, `notes`, `labels`, `is_baseline` |
 | `DELETE /api/sessions/{session_id}` | 删除指定会话及其关联记录 | 无 |
 | `GET /api/jobs` | 分页查询任务列表（默认不带原始日志） | `session_id`, `status`, `job_type`, `model`, `revision`, `q`, `since`, `until`, `limit` (1–500, 默认 50), `cursor`, `include_logs`, `include_params` |
-| `GET /api/jobs/{job_id}` | 任务详情，含 `run_ids`, `eval_ids`, `progress.steps`, `effective_params`（已脱敏）, `result_status`, `result_passed` | `include_logs` (默认 `true`) |
+| `GET /api/jobs/{job_id}` | 任务详情，含 `name`, `notes`, `run_ids`, `eval_ids`, `progress.steps`, `effective_params`（已脱敏）, `result_status`, `result_passed` | `include_logs` (默认 `true`) |
+| `PATCH /api/jobs/{job_id}` | 编辑任务显示名称或备注（需 `execute` 权限） | `name`, `notes` |
+| `DELETE /api/jobs/{job_id}` | 永久删除已结束或已取消的任务及其关联压测/评测与明细文件（需 `execute` 权限） | 对 `queued` / `running` 任务返回 `409 job_active`（需先取消再删除） |
 | `GET /api/runs/{run_id}` | 单条性能压测记录摘要与配置快照 | 无 |
 | `GET /api/runs/{run_id}/requests` | A08 分页查询单次运行的慢请求明细与缓存/成功分组汇总（历史无明细返回 `historical_no_details: true`） | `sort_by` (`e2e_ms` \| `ttft_ms` \| `max_chunk_gap_ms`), `order` (`desc` \| `asc`), `offset`, `limit` (1–500), `cache_status` (`hit` \| `miss` \| `unknown`), `success` (`true` \| `false`), `min_input_tokens`, `max_input_tokens`, `role`, `load_point` |
 | `GET /api/runs/{run_id}/requests/{request_id}` | 单请求分阶段耗时拆分（客户端排队、发出后 TTFT、后续流式解码 / chunk 间隔）与同时段服务遥测窗口对齐 | 无 |
@@ -182,8 +185,8 @@ HTTP `200`（以及示例脚本 `--json` 输出中的 `"ok": true` 和退出码 
 
 | 方法与路径 | 说明 | 关键行为 |
 |---|---|---|
-| `POST /api/jobs/validate` | 仅校验参数并返回生效配置与预计负载点预览，不入队 | 等价于 `POST /api/jobs` 且 `validate_only: true` |
-| `POST /api/jobs` | 校验并提交异步任务（支持 `bench`, `slo`, `eval_dataset`, `eval_logits`, `eval_hidden_states`, `badcase`, `stress`, `suite` 及 `yaml_config`） | 支持请求头 `Idempotency-Key`（或请求体 `idempotency_key`）：相同键+相同请求体返回原任务（`idempotent_replay: true`）；相同键+不同请求体返回 `409 idempotency_conflict` |
+| `POST /api/jobs/validate` | 仅校验参数并返回生效配置与预计负载点预览，不入队 | 等价于 `POST /api/jobs` 且 `validate_only: true`；支持 `params.headers` 与 CR/LF 合法性检查 |
+| `POST /api/jobs` | 校验并提交异步任务（支持 `bench`, `slo`, `eval_dataset`, `eval_logits`, `eval_hidden_states`, `badcase`, `stress`, `suite` 及 `yaml_config`） | 支持请求头 `Idempotency-Key`（或请求体 `idempotency_key`）：相同键+相同请求体返回原任务（`idempotent_replay: true`）；相同键+不同请求体返回 `409 idempotency_conflict`。支持可选 `name`、`notes` 及 `params.headers`（大小写不敏感的 `Authorization` 优先于 `api_key`，敏感 Header 仅在内存中透传，不落盘、不记日志、不在 SSE/API 回显） |
 | `POST /api/jobs/{job_id}/cancel` | 取消 `queued` 或 `running` 状态的任务 | 对已 `cancelled` 任务幂等返回 `200`；对 `succeeded` / `failed` 任务返回 `409 job_already_terminal` 且不覆盖终态 |
 | `POST /api/ingest` | 写入离线 CLI 结果（`bench` / `slo` / `eval_dataset` / `eval_logits` / `eval_hidden_states`） | 支持显式 `session_id`、`revision`、`model`、`force_new_session` |
 
@@ -191,7 +194,8 @@ HTTP `200`（以及示例脚本 `--json` 输出中的 `"ok": true` 和退出码 
 
 `GET /api/events` 推送增量通知事件，仅用于唤醒刷新，**最终状态应始终通过对应 `GET` 接口读取**。断线后直接重连并重新 `GET` 当前资源即可恢复：
 
-- `job_updated`：任务排队、进度、步进或终态变更
+- `job_updated`：任务排队、进度、步进、名称/备注或终态变更
+- `job_deleted`：任务被删除（随后可结合 `session_updated` 更新统计）
 - `job_log`：任务日志增量（已自动脱敏）
 - `session_updated`：会话新增、更新、固定或删除
 - `target_changed`：监控目标注册或注销

@@ -494,7 +494,7 @@ def test_warmup_and_flush_cache_four_combinations_and_zero_equiv(
     trace: list[str] = []
 
     @asynccontextmanager
-    async def fake_session(*_args):
+    async def fake_session(*_args, **_kwargs):
         yield object()
 
     async def fake_flush(_session, _url):

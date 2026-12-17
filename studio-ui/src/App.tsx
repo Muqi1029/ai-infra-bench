@@ -14,6 +14,7 @@ import {
   StopCircle,
   Sun,
   Terminal,
+  Zap,
 } from "lucide-react";
 import type {
   JobRecord,
@@ -23,6 +24,7 @@ import type {
 } from "./types";
 import {
   cancelJobById,
+  deleteJobById,
   deleteSessionById,
   deregisterTarget,
   fetchJobDetail,
@@ -31,6 +33,7 @@ import {
   fetchPlatformInfo,
   fetchSessionDetail,
   fetchSessions,
+  patchJob,
   patchSession,
   registerTarget,
   type JobQueryFilters,
@@ -55,7 +58,7 @@ import {
   type PagedLoadMode,
 } from "./lib/pagedQuery";
 import { useCompareState } from "./lib/useCompareState";
-import { cn } from "./lib/utils";
+import { cn, fmtNum } from "./lib/utils";
 import { Button } from "./components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select";
 import {
@@ -143,6 +146,7 @@ export function App() {
   // Drawers & Dialogs
   const [cliSheetOpen, setCliSheetOpen] = React.useState(false);
   const [copiedCmd, setCopiedCmd] = React.useState(false);
+  const [copiedLogs, setCopiedLogs] = React.useState(false);
   const [jobConsoleOpen, setJobConsoleOpen] = React.useState(Boolean(initialUrl.job));
   const [selectedJobId, setSelectedJobId] = React.useState<string | null>(initialUrl.job);
   const [inspectedJobDetail, setInspectedJobDetail] = React.useState<JobRecord | null>(null);
@@ -649,6 +653,17 @@ export function App() {
 
     es.addEventListener("bench_run_added", scheduleCoalescedSessionRefresh);
     es.addEventListener("correctness_run_added", scheduleCoalescedSessionRefresh);
+    es.addEventListener("job_deleted", (e: MessageEvent) => {
+      try {
+        const d = JSON.parse(e.data).data || {};
+        if (!d.job_id) return;
+        jobsCtrlRef.current?.updateItems((prev) => prev.filter((j) => j.job_id !== d.job_id));
+        setSelectedJobId((prev) => (prev === d.job_id ? null : prev));
+        setBaselineJobId((prev) => (prev === d.job_id ? null : prev));
+        setCandidateJobId((prev) => (prev === d.job_id ? null : prev));
+        scheduleCoalescedSessionRefresh();
+      } catch (_) {}
+    });
 
     return () => {
       if (sessionRefreshTimerRef.current !== null) {
@@ -736,8 +751,41 @@ export function App() {
           delete next[s.session_id];
           return next;
         });
-        await loadSessions("replace");
+        jobsCtrlRef.current?.updateItems((prev) =>
+          prev.filter((j) => j.session_id !== s.session_id)
+        );
+        await Promise.all([loadSessions("replace"), loadJobs("refresh_head")]);
         if (s.session_id === baseSessionId || s.session_id === candSessionId) {
+          refreshCompare();
+        }
+      },
+    });
+  };
+
+  const handleRequestDeleteJob = (j: JobRecord) => {
+    const runCnt = j.run_ids?.length ?? 0;
+    const evalCnt = j.eval_ids?.length ?? 0;
+    const displayLabel = j.name ? `「${j.name}」(${j.job_id})` : j.job_id;
+    setConfirmState({
+      open: true,
+      title: `永久删除任务记录 ${j.name || j.job_id}？`,
+      description: `此操作将永久删除任务 ${displayLabel}${
+        runCnt > 0 || evalCnt > 0 ? ` 及其关联的 ${runCnt} 条性能记录与 ${evalCnt} 条正确性记录` : ""
+      }，且不可撤销。`,
+      confirmLabel: "永久删除任务",
+      action: async () => {
+        await deleteJobById(j.job_id);
+        jobsCtrlRef.current?.updateItems((prev) => prev.filter((item) => item.job_id !== j.job_id));
+        if (selectedJobId === j.job_id) {
+          setSelectedJobId(null);
+          setInspectedJobDetail(null);
+          setJobConsoleOpen(false);
+        }
+        const matchedCompareJob = j.job_id === baselineJobId || j.job_id === candidateJobId;
+        if (j.job_id === baselineJobId) setBaselineJobId(null);
+        if (j.job_id === candidateJobId) setCandidateJobId(null);
+        await Promise.all([loadJobs("refresh_head"), loadSessions("refresh_head")]);
+        if (matchedCompareJob || j.session_id === baseSessionId || j.session_id === candSessionId) {
           refreshCompare();
         }
       },
@@ -895,6 +943,18 @@ export function App() {
               </span>
               <span className="tabular-mono">{activeJob.progress?.pct ?? 0}%</span>
             </div>
+            {activeJob.progress?.live_tps != null && (
+              <div className="mt-1.5 flex items-center justify-between rounded-[6px] bg-[#0ea5e9]/15 px-2 py-1 text-[#7dd3fc]">
+                <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wide">
+                  <Zap className="w-3 h-3 text-[#38bdf8]" strokeWidth={2} aria-hidden="true" />
+                  <span>实时 TPS</span>
+                </span>
+                <span className="text-sm font-extrabold tabular-mono text-[#e0f2fe]">
+                  {fmtNum(activeJob.progress.live_tps, 1)}{" "}
+                  <span className="text-[10.5px] font-medium text-[#7dd3fc]">tok/s</span>
+                </span>
+              </div>
+            )}
             <div className="mt-1.5 h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
               <div
                 className="h-full bg-[#38bdf8] transition-all duration-200"
@@ -1061,8 +1121,8 @@ export function App() {
             onSelectTarget={setFocusedTarget}
             onJumpToBench={handleJumpToBench}
             onRequestDeregister={handleRequestDeregister}
-            onRegisterManual={async (url, labels, revision) => {
-              await registerTarget(url, labels, revision);
+            onRegisterManual={async (url, labels, revision, apiKey, headers) => {
+              await registerTarget(url, labels, revision, apiKey, headers);
               await loadLiveTargets();
               await loadSessions("refresh_head");
             }}
@@ -1075,6 +1135,7 @@ export function App() {
           <LaunchView
             targets={targets}
             sessions={sessions}
+            jobs={jobs}
             platformInfo={info}
             preset={launchPreset}
             onPresetChange={setLaunchPreset}
@@ -1164,6 +1225,17 @@ export function App() {
               setView("compare");
             }}
             onReuseJobConfig={handleReuseJobConfig}
+            onUpdateJobMeta={async (jobId, patch) => {
+              const updated = await patchJob(jobId, patch);
+              jobsCtrlRef.current?.updateItems((prev) =>
+                prev.map((item) => (item.job_id === jobId ? { ...item, ...updated } : item))
+              );
+              if (selectedJobId === jobId) {
+                setInspectedJobDetail((prev) => (prev ? { ...prev, ...updated } : updated));
+              }
+              await loadJobs("refresh_head");
+            }}
+            onDeleteJob={handleRequestDeleteJob}
             onSelectAsBase={(sid, sessObj) => {
               rememberSession(sessObj);
               setBaseSessionId(sid);
@@ -1355,7 +1427,7 @@ export function App() {
 
       {/* Right Slide-Over Sheet: Live Job Console Drawer */}
       <Sheet open={jobConsoleOpen} onOpenChange={setJobConsoleOpen}>
-        <SheetContent side="right" className="max-w-xl">
+        <SheetContent side="right" className="max-w-3xl">
           <SheetHeader>
             <SheetTitle>任务实时控制台</SheetTitle>
             <SheetDescription>
@@ -1401,7 +1473,19 @@ export function App() {
               <>
                 <div className="rounded-[8px] bg-[var(--surface-subtle)] p-3 flex flex-col gap-2 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-bold tabular-mono">{inspectedJob.job_id}</span>
+                    <div className="flex flex-col min-w-0">
+                      {inspectedJob.name && (
+                        <span className="font-bold text-[var(--text)] truncate" title={inspectedJob.name}>
+                          {inspectedJob.name}
+                        </span>
+                      )}
+                      <span className="font-bold tabular-mono">{inspectedJob.job_id}</span>
+                      {inspectedJob.notes && (
+                        <span className="text-[11px] text-[var(--text-muted)] break-all">
+                          {inspectedJob.notes}
+                        </span>
+                      )}
+                    </div>
                     <div className="inline-flex items-center gap-1.5">
                       <Badge
                         tone={
@@ -1427,12 +1511,60 @@ export function App() {
                       </span>
                     </div>
                   </div>
-                  <div className="text-[var(--text-sec)] tabular-mono">
-                    阶段：{inspectedJob.progress?.stage || "—"}
-                    {inspectedJob.progress?.live_tps != null
-                      ? ` · 实时 ${inspectedJob.progress.live_tps} tok/s`
-                      : ""}
-                  </div>
+                  {(inspectedJob.progress?.live_tps != null || inspectedJob.status === "running") && (
+                    <div className="rounded-[8px] border border-[var(--brand)]/35 bg-[var(--brand-soft)]/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className={cn(
+                            "inline-flex h-8 w-8 items-center justify-center rounded-[8px] bg-[var(--brand)]/15 text-[var(--brand)]",
+                            inspectedJob.status === "running" && "ring-2 ring-[var(--brand)]/25"
+                          )}
+                        >
+                          <Zap className="w-4 h-4" strokeWidth={2} aria-hidden="true" />
+                        </span>
+                        <div className="flex flex-col">
+                          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-sec)]">
+                            {inspectedJob.status === "running" && (
+                              <span
+                                className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--emerald)] sse-live-dot"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span>
+                              {inspectedJob.status === "running"
+                                ? "实时生成速度 (Live TPS)"
+                                : "实测输出吞吐 (Output TPS)"}
+                            </span>
+                          </span>
+                          <div className="text-xl font-extrabold tabular-mono leading-tight text-[var(--brand)]">
+                            {inspectedJob.progress?.live_tps != null ? (
+                              <>
+                                {fmtNum(inspectedJob.progress.live_tps, 2)}{" "}
+                                <span className="text-xs font-semibold text-[var(--text-sec)]">tok/s</span>
+                              </>
+                            ) : (
+                              <span className="text-sm font-semibold text-[var(--text-muted)]">测算中...</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex flex-col items-end gap-1 min-w-[140px]">
+                        <span className="text-[11px] text-[var(--text-sec)] tabular-mono">
+                          {inspectedJob.progress?.stage || "—"}
+                        </span>
+                        {inspectedJob.progress?.completed != null && inspectedJob.progress?.total != null && (
+                          <span className="text-[11px] font-semibold text-[var(--text-muted)] tabular-mono">
+                            {inspectedJob.progress.completed} / {inspectedJob.progress.total} reqs
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  {inspectedJob.progress?.live_tps == null && inspectedJob.status !== "running" && (
+                    <div className="text-[var(--text-sec)] tabular-mono">
+                      阶段：{inspectedJob.progress?.stage || "—"}
+                    </div>
+                  )}
                   {inspectedJob.error_message && (
                     <div className="text-[var(--crimson)] font-medium">
                       错误：{inspectedJob.error_message}
@@ -1523,12 +1655,42 @@ export function App() {
                   )}
                 </div>
 
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-[var(--text-sec)]">
+                    完整执行日志（含 aib bench 汇总表格）
+                  </span>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={!inspectedJob.logs_text}
+                    onClick={() => {
+                      if (!inspectedJob.logs_text) return;
+                      navigator.clipboard?.writeText(inspectedJob.logs_text);
+                      setCopiedLogs(true);
+                      window.setTimeout(() => setCopiedLogs(false), 1500);
+                    }}
+                  >
+                    {copiedLogs ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-[var(--emerald)]" strokeWidth={2} aria-hidden="true" />
+                        <span>已复制日志</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        <span>复制完整日志</span>
+                      </>
+                    )}
+                  </Button>
+                </div>
+
                 <pre
                   ref={logPreRef}
                   tabIndex={0}
                   role="region"
                   aria-label="任务执行日志输出"
-                  className="m-0 flex-1 min-h-[260px] max-h-[55vh] rounded-[10px] border border-[#1e293b] bg-[#0b1120] p-3.5 text-xs text-[#e2e8f0] overflow-auto whitespace-pre-wrap break-all tabular-mono"
+                  className="m-0 flex-1 min-h-[260px] max-h-[55vh] rounded-[10px] border border-[#1e293b] bg-[#0b1120] p-3.5 text-xs text-[#e2e8f0] overflow-auto whitespace-pre tabular-mono leading-relaxed"
                 >
                   {inspectedJob.logs_text || "等待任务输出日志..."}
                 </pre>

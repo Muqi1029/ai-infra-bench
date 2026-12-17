@@ -15,6 +15,7 @@ import {
   TrendingUp,
   X,
   XCircle,
+  Zap,
 } from "lucide-react";
 import {
   CartesianGrid,
@@ -74,12 +75,17 @@ interface HistoryViewProps {
   onSelectJobAsBase: (job: JobRecord) => void;
   onSelectJobAsCand: (job: JobRecord) => void;
   onReuseJobConfig: (jobId: string) => Promise<void>;
+  onUpdateJobMeta: (
+    jobId: string,
+    patch: { name?: string; notes?: string }
+  ) => Promise<void>;
+  onDeleteJob: (job: JobRecord) => void;
   onSelectAsBase: (sessionId: string, session?: ServiceSession) => void;
   onSelectAsCand: (sessionId: string, session?: ServiceSession) => void;
   onPinBaseline: (sessionId: string) => Promise<void>;
   onUpdateSessionMeta: (
     sessionId: string,
-    patch: { name?: string; revision?: string | null }
+    patch: { name?: string; notes?: string; revision?: string | null }
   ) => Promise<void>;
   onDeleteSession: (session: ServiceSession) => void;
   onJumpToComparePair: (
@@ -135,6 +141,8 @@ export function HistoryView({
   onSelectJobAsBase,
   onSelectJobAsCand,
   onReuseJobConfig,
+  onUpdateJobMeta,
+  onDeleteJob,
   onSelectAsBase,
   onSelectAsCand,
   onPinBaseline,
@@ -243,10 +251,17 @@ export function HistoryView({
     }
   };
 
+  // Inline job edit state
+  const [editingJobId, setEditingJobId] = React.useState<string | null>(null);
+  const [editJobName, setEditJobName] = React.useState("");
+  const [editJobNotes, setEditJobNotes] = React.useState("");
+  const [editJobBusy, setEditJobBusy] = React.useState(false);
+
   // Inline session edit state
   const [editingSid, setEditingSid] = React.useState<string | null>(null);
   const [editName, setEditName] = React.useState("");
   const [editRev, setEditRev] = React.useState("");
+  const [editNotes, setEditNotes] = React.useState("");
   const [editBusy, setEditBusy] = React.useState(false);
 
   // A09 Multi-session trend state
@@ -351,12 +366,29 @@ export function HistoryView({
     }
   };
 
+  const saveJobEdit = async (jobId: string) => {
+    setEditJobBusy(true);
+    setActionError(null);
+    try {
+      await onUpdateJobMeta(jobId, {
+        name: editJobName.trim(),
+        notes: editJobNotes,
+      });
+      setEditingJobId(null);
+    } catch (err: any) {
+      setActionError(`更新任务失败: ${err?.message || "请求异常"}`);
+    } finally {
+      setEditJobBusy(false);
+    }
+  };
+
   const saveEdit = async (sid: string) => {
     setEditBusy(true);
     setActionError(null);
     try {
       await onUpdateSessionMeta(sid, {
         name: editName.trim() || undefined,
+        notes: editNotes,
         revision: editRev.trim() ? editRev.trim() : null,
       });
       setEditingSid(null);
@@ -625,7 +657,7 @@ export function HistoryView({
                 <table className="w-full border-collapse text-[12.5px] tabular-nums whitespace-nowrap">
                   <thead className="bg-[var(--surface-subtle)] text-[var(--text-muted)] text-[11px] uppercase tracking-wider border-b border-[var(--border)]">
                     <tr>
-                      <th scope="col" className="py-2.5 pl-4 pr-3 text-left font-semibold">任务 ID / 时间</th>
+                      <th scope="col" className="py-2.5 pl-4 pr-3 text-left font-semibold">任务名称 / ID / 时间</th>
                       <th scope="col" className="py-2.5 px-2.5 text-left font-semibold">目标会话 / 版本</th>
                       <th scope="col" className="py-2.5 px-2.5 text-left font-semibold">类型</th>
                       <th scope="col" className="py-2.5 px-2.5 text-left font-semibold">状态与结论</th>
@@ -637,6 +669,7 @@ export function HistoryView({
                     {filteredJobs.map((j) => {
                       const pct = j.status === "succeeded" ? 100 : j.progress?.pct ?? 0;
                       const isActive = j.status === "queued" || j.status === "running";
+                      const isEditingJob = editingJobId === j.job_id;
                       const runCount = j.run_ids?.length ?? 0;
                       const evalCount = j.eval_ids?.length ?? 0;
                       const stepInfo =
@@ -647,12 +680,65 @@ export function HistoryView({
                       return (
                         <tr key={j.job_id} className="hover:bg-[var(--surface-subtle)]">
                           <td className="py-2.5 pl-4 pr-3">
-                            <div className="font-semibold tabular-mono text-[var(--text)]" title={j.job_id}>
-                              {shortId(j.job_id, 22)}
-                            </div>
-                            <div className="text-[11px] text-[var(--text-muted)] tabular-mono">
-                              {fmtTimestamp(j.created_at)}
-                            </div>
+                            {isEditingJob ? (
+                              <div className="flex flex-col gap-1.5 min-w-[200px]">
+                                <Input
+                                  aria-label="编辑任务名称"
+                                  placeholder="任务名称 (可选)"
+                                  value={editJobName}
+                                  onChange={(e) => setEditJobName(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      void saveJobEdit(j.job_id);
+                                    } else if (e.key === "Escape") {
+                                      setEditingJobId(null);
+                                    }
+                                  }}
+                                  className="min-h-[30px] text-xs w-52"
+                                />
+                                <Input
+                                  aria-label="编辑任务备注"
+                                  placeholder="备注 (可选)"
+                                  value={editJobNotes}
+                                  onChange={(e) => setEditJobNotes(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      void saveJobEdit(j.job_id);
+                                    } else if (e.key === "Escape") {
+                                      setEditingJobId(null);
+                                    }
+                                  }}
+                                  className="min-h-[28px] text-xs w-52"
+                                />
+                              </div>
+                            ) : (
+                              <>
+                                {j.name && (
+                                  <div
+                                    className="font-bold text-[var(--text)] max-w-[220px] truncate"
+                                    title={j.name}
+                                  >
+                                    {j.name}
+                                  </div>
+                                )}
+                                <div className="font-semibold tabular-mono text-[var(--text)]" title={j.job_id}>
+                                  {shortId(j.job_id, 22)}
+                                </div>
+                                <div className="text-[11px] text-[var(--text-muted)] tabular-mono">
+                                  {fmtTimestamp(j.created_at)}
+                                </div>
+                                {j.notes && (
+                                  <div
+                                    className="text-[11px] text-[var(--text-sec)] max-w-[220px] truncate mt-0.5"
+                                    title={j.notes}
+                                  >
+                                    {j.notes}
+                                  </div>
+                                )}
+                              </>
+                            )}
                           </td>
                           <td className="py-2.5 px-2.5">
                             <div className="font-medium text-[var(--text)] max-w-[200px] truncate" title={j.session_name || j.session_id}>
@@ -681,7 +767,7 @@ export function HistoryView({
                             )}
                           </td>
                           <td className="py-2.5 px-2.5">
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
                               <div className="w-16 h-1.5 rounded-full bg-[var(--surface-subtle)] overflow-hidden">
                                 <div
                                   className={cn(
@@ -696,6 +782,12 @@ export function HistoryView({
                                 />
                               </div>
                               <span className="text-xs tabular-mono">{pct}%</span>
+                              {j.progress?.live_tps != null && (
+                                <Badge tone="brand" className="tabular-mono font-bold text-[11px] px-1.5 py-0.5">
+                                  <Zap className="w-3 h-3" strokeWidth={2} aria-hidden="true" />
+                                  <span>{fmtNum(j.progress.live_tps, 1)} tok/s</span>
+                                </Badge>
+                              )}
                             </div>
                             <div className="text-[11px] text-[var(--text-muted)] tabular-mono mt-0.5">
                               {stepInfo ? `${stepInfo} · ` : ""}
@@ -706,54 +798,106 @@ export function HistoryView({
                           </td>
                           <td className="py-2.5 pl-2.5 pr-4 text-right">
                             <div className="inline-flex items-center gap-1.5">
-                              <Button variant="secondary" size="sm" onClick={() => onOpenJobConsole(j.job_id)}>
-                                <Terminal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                <span>日志</span>
-                              </Button>
-                              {(runCount > 0 || evalCount > 0 || j.status === "succeeded") && (
+                              {isEditingJob ? (
                                 <>
                                   <Button
                                     type="button"
-                                    variant={baselineJobId === j.job_id ? "primary" : "secondary"}
+                                    variant="primary"
                                     size="sm"
-                                    aria-pressed={baselineJobId === j.job_id}
-                                    aria-label={`设为基线 A (${j.job_id})`}
-                                    onClick={() => onSelectJobAsBase(j)}
+                                    loading={editJobBusy}
+                                    onClick={() => void saveJobEdit(j.job_id)}
                                   >
-                                    <span>{baselineJobId === j.job_id ? "已选基线 A" : "设为基线 A"}</span>
+                                    <Check className="w-3.5 h-3.5" strokeWidth={2} aria-hidden="true" />
+                                    <span>保存</span>
                                   </Button>
                                   <Button
                                     type="button"
-                                    variant={candidateJobId === j.job_id ? "primary" : "secondary"}
+                                    variant="ghost"
                                     size="sm"
-                                    aria-pressed={candidateJobId === j.job_id}
-                                    aria-label={`设为候选 B (${j.job_id})`}
-                                    onClick={() => onSelectJobAsCand(j)}
+                                    onClick={() => setEditingJobId(null)}
                                   >
-                                    <GitCompareArrows className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                    <span>{candidateJobId === j.job_id ? "已选候选 B" : "设为候选 B"}</span>
+                                    <X className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                    <span>取消</span>
                                   </Button>
                                 </>
-                              )}
-                              <Button
-                                variant="secondary"
-                                size="sm"
-                                loading={reusingJobId === j.job_id}
-                                onClick={() => handleReuse(j.job_id)}
-                              >
-                                <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                <span>复用配置</span>
-                              </Button>
-                              {isActive && (
-                                <Button
-                                  variant="danger"
-                                  size="sm"
-                                  loading={cancellingJobId === j.job_id}
-                                  onClick={() => handleCancel(j.job_id)}
-                                >
-                                  <StopCircle className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                  <span>取消</span>
-                                </Button>
+                              ) : (
+                                <>
+                                  <Button variant="secondary" size="sm" onClick={() => onOpenJobConsole(j.job_id)}>
+                                    <Terminal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                    <span>日志</span>
+                                  </Button>
+                                  {(runCount > 0 || evalCount > 0 || j.status === "succeeded") && (
+                                    <>
+                                      <Button
+                                        type="button"
+                                        variant={baselineJobId === j.job_id ? "primary" : "secondary"}
+                                        size="sm"
+                                        aria-pressed={baselineJobId === j.job_id}
+                                        aria-label={`设为基线 A (${j.job_id})`}
+                                        onClick={() => onSelectJobAsBase(j)}
+                                      >
+                                        <span>{baselineJobId === j.job_id ? "已选基线 A" : "设为基线 A"}</span>
+                                      </Button>
+                                      <Button
+                                        type="button"
+                                        variant={candidateJobId === j.job_id ? "primary" : "secondary"}
+                                        size="sm"
+                                        aria-pressed={candidateJobId === j.job_id}
+                                        aria-label={`设为候选 B (${j.job_id})`}
+                                        onClick={() => onSelectJobAsCand(j)}
+                                      >
+                                        <GitCompareArrows className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                        <span>{candidateJobId === j.job_id ? "已选候选 B" : "设为候选 B"}</span>
+                                      </Button>
+                                    </>
+                                  )}
+                                  <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    loading={reusingJobId === j.job_id}
+                                    onClick={() => handleReuse(j.job_id)}
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                    <span>复用配置</span>
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="secondary"
+                                    size="sm"
+                                    aria-label={`编辑任务 ${j.name || j.job_id}`}
+                                    onClick={() => {
+                                      setEditingJobId(j.job_id);
+                                      setEditJobName(j.name || "");
+                                      setEditJobNotes(j.notes || "");
+                                    }}
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                    <span>编辑</span>
+                                  </Button>
+                                  {isActive && (
+                                    <Button
+                                      variant="danger"
+                                      size="sm"
+                                      loading={cancellingJobId === j.job_id}
+                                      onClick={() => handleCancel(j.job_id)}
+                                    >
+                                      <StopCircle className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                      <span>取消</span>
+                                    </Button>
+                                  )}
+                                  <Button
+                                    type="button"
+                                    variant="danger"
+                                    size="sm"
+                                    disabled={isActive}
+                                    aria-label={`删除任务 ${j.name || j.job_id}`}
+                                    title={isActive ? "运行中或排队中的任务需先取消后再删除" : "永久删除任务及其产出记录"}
+                                    onClick={() => onDeleteJob(j)}
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                    <span>删除</span>
+                                  </Button>
+                                </>
                               )}
                             </div>
                           </td>
@@ -919,12 +1063,36 @@ export function HistoryView({
                           </td>
                           <td className="py-2.5 px-2.5">
                             {isEditing ? (
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-col gap-1.5">
                                 <Input
                                   aria-label="编辑会话名称"
+                                  placeholder="会话名称"
                                   value={editName}
                                   onChange={(e) => setEditName(e.target.value)}
-                                  className="min-h-[30px] text-xs w-44"
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      void saveEdit(s.session_id);
+                                    } else if (e.key === "Escape") {
+                                      setEditingSid(null);
+                                    }
+                                  }}
+                                  className="min-h-[30px] text-xs w-48"
+                                />
+                                <Input
+                                  aria-label="编辑会话备注"
+                                  placeholder="备注 (可选)"
+                                  value={editNotes}
+                                  onChange={(e) => setEditNotes(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      void saveEdit(s.session_id);
+                                    } else if (e.key === "Escape") {
+                                      setEditingSid(null);
+                                    }
+                                  }}
+                                  className="min-h-[28px] text-xs w-48"
                                 />
                               </div>
                             ) : (
@@ -945,6 +1113,14 @@ export function HistoryView({
                                 <div className="text-[11px] text-[var(--text-muted)] tabular-mono mt-0.5">
                                   {shortId(s.session_id, 22)} · {s.base_url}
                                 </div>
+                                {s.notes && (
+                                  <div
+                                    className="text-[11px] text-[var(--text-sec)] max-w-[220px] truncate mt-0.5"
+                                    title={s.notes}
+                                  >
+                                    {s.notes}
+                                  </div>
+                                )}
                               </>
                             )}
                           </td>
@@ -1021,16 +1197,19 @@ export function HistoryView({
                                     设为候选 B
                                   </Button>
                                   <Button
+                                    type="button"
                                     variant="secondary"
-                                    size="icon"
+                                    size="sm"
                                     aria-label={`编辑会话 ${s.name}`}
                                     onClick={() => {
                                       setEditingSid(s.session_id);
                                       setEditName(s.name);
                                       setEditRev(s.revision || "");
+                                      setEditNotes(s.notes || "");
                                     }}
                                   >
                                     <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                    <span>编辑</span>
                                   </Button>
                                   {!s.is_baseline && (
                                     <Button
@@ -1044,13 +1223,15 @@ export function HistoryView({
                                     </Button>
                                   )}
                                   <Button
+                                    type="button"
                                     variant="danger"
-                                    size="icon"
+                                    size="sm"
                                     aria-label={`删除历史会话 ${s.name}`}
                                     title="永久删除历史会话"
                                     onClick={() => onDeleteSession(s)}
                                   >
                                     <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                    <span>删除</span>
                                   </Button>
                                 </>
                               )}

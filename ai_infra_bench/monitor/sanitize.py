@@ -36,11 +36,56 @@ _CLI_SECRET_FLAG_PATTERN = re.compile(
 )
 
 
+_HEADER_SENSITIVE_MARKERS = (
+    "api-key",
+    "api_key",
+    "apikey",
+    "auth",
+    "token",
+    "secret",
+    "key",
+    "pass",
+    "cookie",
+    "cred",
+    "sig",
+    "bearer",
+)
+
+
 def is_sensitive_key(key: str) -> bool:
     lowered = str(key).strip().lower()
     if lowered in _EXACT_SENSITIVE_KEYS:
         return True
     return any(marker in lowered for marker in _SENSITIVE_KEY_MARKERS)
+
+
+def is_sensitive_header_name(name: str) -> bool:
+    """Return True if an HTTP header name may carry credentials or signing material."""
+    if is_sensitive_key(name):
+        return True
+    lowered = str(name).strip().lower()
+    return any(marker in lowered for marker in _HEADER_SENSITIVE_MARKERS)
+
+
+def _merge_headers_ci(
+    base: Mapping[str, Any] | None,
+    override: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    ci_map: dict[str, str] = {}
+    for src in (base, override):
+        if not isinstance(src, Mapping):
+            continue
+        for raw_k, raw_v in src.items():
+            k = str(raw_k).strip()
+            if not k:
+                continue
+            lk = k.lower()
+            if lk in ci_map:
+                merged.pop(ci_map[lk], None)
+            ci_map[lk] = k
+            merged[k] = str(raw_v)
+    return merged
 
 
 def sanitize_json_value(value: Any) -> Any:
@@ -81,7 +126,9 @@ def redact_secrets(value: Any) -> Any:
                 continue
             if key_str.lower() == "headers" and isinstance(v, Mapping):
                 safe_headers = {
-                    str(hk): hv for hk, hv in v.items() if not is_sensitive_key(str(hk))
+                    str(hk): hv
+                    for hk, hv in v.items()
+                    if not is_sensitive_header_name(str(hk))
                 }
                 if safe_headers:
                     cleaned[key_str] = redact_secrets(safe_headers)
@@ -108,9 +155,9 @@ def extract_job_secrets(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Split a job's params into ``(safe_params_for_storage, in_memory_secrets)``.
 
-    Credentials needed for model invocation (top-level ``api_key`` and per-step
-    ``steps[i].params.api_key``) are kept solely in the returned secret bundle and
-    never written to SQLite, logs, or SSE frames.
+    Credentials needed for model invocation (top-level ``api_key``, custom ``headers``,
+    and per-step ``steps[i].params.{api_key,headers}``) are kept solely in the returned
+    secret bundle and never written to SQLite, logs, or SSE frames.
     """
     secrets: dict[str, Any] = {}
     if isinstance(params.get("api_key"), str) and params["api_key"] not in (
@@ -119,8 +166,13 @@ def extract_job_secrets(
     ):
         secrets["api_key"] = params["api_key"]
 
+    top_headers = params.get("headers")
+    if isinstance(top_headers, Mapping) and top_headers:
+        secrets["headers"] = {str(k): str(v) for k, v in top_headers.items()}
+
     if job_type == "suite" and isinstance(params.get("steps"), list):
         step_secrets: dict[int, str] = {}
+        step_headers: dict[int, dict[str, str]] = {}
         for idx, step in enumerate(params["steps"]):
             if not isinstance(step, Mapping):
                 continue
@@ -129,8 +181,13 @@ def extract_job_secrets(
                 sk = sp.get("api_key")
                 if isinstance(sk, str) and sk not in ("", "EMPTY"):
                     step_secrets[idx] = sk
+                sh = sp.get("headers")
+                if isinstance(sh, Mapping) and sh:
+                    step_headers[idx] = {str(k): str(v) for k, v in sh.items()}
         if step_secrets:
             secrets["step_api_keys"] = step_secrets
+        if step_headers:
+            secrets["step_headers"] = step_headers
 
     safe_params = redact_secrets(dict(params))
     return safe_params, secrets
@@ -150,8 +207,15 @@ def inject_job_secrets(
     if isinstance(top_key, str) and top_key:
         runtime_params["api_key"] = top_key
 
+    top_headers = secrets.get("headers")
+    if isinstance(top_headers, Mapping) and top_headers:
+        merged_top = _merge_headers_ci(runtime_params.get("headers"), top_headers)
+        if merged_top:
+            runtime_params["headers"] = merged_top
+
     if job_type == "suite" and isinstance(runtime_params.get("steps"), list):
         step_keys = secrets.get("step_api_keys") or {}
+        step_headers_map = secrets.get("step_headers") or {}
         for idx, step in enumerate(runtime_params["steps"]):
             if not isinstance(step, dict):
                 continue
@@ -162,6 +226,12 @@ def inject_job_secrets(
                 sp["api_key"] = step_keys[idx]
             elif isinstance(top_key, str) and top_key and "api_key" not in sp:
                 sp["api_key"] = top_key
+            merged_step_hdrs = _merge_headers_ci(
+                _merge_headers_ci(top_headers, sp.get("headers")),
+                step_headers_map.get(idx),
+            )
+            if merged_step_hdrs:
+                sp["headers"] = merged_step_hdrs
     return runtime_params
 
 
@@ -169,14 +239,35 @@ def collect_secret_strings(secrets: Mapping[str, Any] | None) -> list[str]:
     if not secrets:
         return []
     found: list[str] = []
-    top_key = secrets.get("api_key")
-    if isinstance(top_key, str) and len(top_key) >= 4 and top_key != "EMPTY":
-        found.append(top_key)
+
+    def _add_secret_val(val: Any) -> None:
+        if not isinstance(val, str):
+            return
+        if len(val) >= 4 and val != "EMPTY":
+            found.append(val)
+        if val.lower().startswith("bearer "):
+            tok = val[7:].strip()
+            if len(tok) >= 4 and tok != "EMPTY":
+                found.append(tok)
+
+    _add_secret_val(secrets.get("api_key"))
     step_keys = secrets.get("step_api_keys") or {}
     if isinstance(step_keys, Mapping):
         for val in step_keys.values():
-            if isinstance(val, str) and len(val) >= 4 and val != "EMPTY":
-                found.append(val)
+            _add_secret_val(val)
+
+    def _collect_headers_mapping(hdrs: Any) -> None:
+        if not isinstance(hdrs, Mapping):
+            return
+        for hk, hv in hdrs.items():
+            if is_sensitive_header_name(str(hk)):
+                _add_secret_val(hv)
+
+    _collect_headers_mapping(secrets.get("headers"))
+    step_hdrs = secrets.get("step_headers") or {}
+    if isinstance(step_hdrs, Mapping):
+        for hdrs in step_hdrs.values():
+            _collect_headers_mapping(hdrs)
     return list(dict.fromkeys(found))
 
 
