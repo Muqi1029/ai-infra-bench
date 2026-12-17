@@ -201,6 +201,17 @@ def add_output_args(
         default=os.environ.get("AIB_REPORT_URL"),
         help="Optional AIB platform URL to upload benchmark results ($AIB_REPORT_URL)",
     )
+    parser.add_argument(
+        "--record-requests",
+        type=str,
+        default=None,
+        help="Optional JSONL path to record per-request execution telemetry and phase timings",
+    )
+    parser.add_argument(
+        "--capture-chunks",
+        action="store_true",
+        help="Capture bounded streaming chunk arrival offsets in --record-requests JSONL",
+    )
 
 
 def validate_output_args(args: Namespace) -> None:
@@ -214,6 +225,11 @@ def validate_output_args(args: Namespace) -> None:
         result_path := getattr(args, "result_path", None)
     ) and not result_path.lower().endswith(".jsonl"):
         raise ValueError("--result-path must end with .jsonl")
+
+    if (
+        record_requests := getattr(args, "record_requests", None)
+    ) and not record_requests.lower().endswith(".jsonl"):
+        raise ValueError("--record-requests must end with .jsonl")
 
     if getattr(args, "dump_finish_reason_length", False) and not args.dump_path:
         args.dump_path = "aib-dump.jsonl"

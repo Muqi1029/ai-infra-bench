@@ -1819,6 +1819,7 @@ def _evaluate_rules(
     logits_items: Sequence[Mapping[str, Any]],
     rules: Mapping[str, float | None],
     hidden_states_items: Sequence[Mapping[str, Any]] = (),
+    badcase_items: Sequence[Mapping[str, Any]] = (),
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Evaluate user-configured thresholds (equality passes) and logits gates."""
     rule_results: List[Dict[str, Any]] = []
@@ -1929,7 +1930,7 @@ def _evaluate_rules(
     # Accuracy threshold rule
     acc_threshold = rules.get("max_accuracy_drop_pp")
     if acc_threshold is not None:
-        if not dataset_items:
+        if not dataset_items and not badcase_items:
             reason = "rule max_accuracy_drop_pp configured but no matched dataset evaluations exist"
             missing_metric_reasons.append(reason)
             rule_results.append(
@@ -2039,6 +2040,75 @@ def _evaluate_rules(
                 }
             )
 
+    for bc in badcase_items:
+        bc_passed = bc.get("passed")
+        if bc.get("comparable") and bc_passed is not None:
+            req_fail = bc.get("required_failures") or []
+            non_req_reg = bc.get("non_required_regressions") or []
+            p0_ok = len(req_fail) == 0
+            rule_results.append(
+                {
+                    "rule": "badcase_p0_gate",
+                    "workload": bc.get("workload_label"),
+                    "metric": "required_failures",
+                    "threshold": 0,
+                    "unit": "cases",
+                    "actual": len(req_fail),
+                    "passed": p0_ok,
+                    "reason": (
+                        f"required_failures={list(req_fail)}, "
+                        f"non_required_regressions={list(non_req_reg)}, "
+                        f"baseline_accuracy={bc.get('baseline_accuracy')}, "
+                        f"candidate_accuracy={bc.get('candidate_accuracy')}"
+                    ),
+                }
+            )
+            if acc_threshold is not None:
+                wl_label = bc.get("workload_label")
+                ok, raw_drop_pp = evaluate_metric_rule(
+                    bc.get("baseline_accuracy"),
+                    bc.get("candidate_accuracy"),
+                    limit=float(acc_threshold),
+                    mode="pp_drop",
+                )
+                if ok is None or raw_drop_pp is None:
+                    reason = f"missing required metric accuracy for max_accuracy_drop_pp on {wl_label}"
+                    missing_metric_reasons.append(reason)
+                    rule_results.append(
+                        {
+                            "rule": "max_accuracy_drop_pp",
+                            "workload": wl_label,
+                            "metric": "accuracy",
+                            "threshold": float(acc_threshold),
+                            "unit": "pp",
+                            "actual": None,
+                            "passed": None,
+                            "reason": reason,
+                        }
+                    )
+                else:
+                    disp_actual = format_rule_actual(raw_drop_pp, float(acc_threshold))
+                    val_str = format_rule_actual_str(
+                        raw_drop_pp, float(acc_threshold), signed=False
+                    )
+                    lim_str = format_rule_threshold(float(acc_threshold))
+                    rule_results.append(
+                        {
+                            "rule": "max_accuracy_drop_pp",
+                            "workload": wl_label,
+                            "metric": "accuracy",
+                            "threshold": float(acc_threshold),
+                            "unit": "pp",
+                            "actual": disp_actual,
+                            "passed": ok,
+                            "reason": (
+                                f"accuracy drop {val_str} pp <= {lim_str} pp"
+                                if ok
+                                else f"accuracy drop {val_str} pp exceeds limit {lim_str} pp"
+                            ),
+                        }
+                    )
+
     return rule_results, missing_metric_reasons
 
 
@@ -2087,6 +2157,7 @@ def compare(
     dataset_comparisons: List[Dict[str, Any]] = []
     logits_comparisons: List[Dict[str, Any]] = []
     hidden_states_comparisons: List[Dict[str, Any]] = []
+    badcase_comparisons: List[Dict[str, Any]] = []
 
     if not base_list:
         incomparable_reasons.append("baseline contains no records")
@@ -2518,6 +2589,79 @@ def compare(
                 }
             )
 
+    # 3d. Badcase regression workloads
+    base_bc_map: Dict[str, List[Mapping[str, Any]]] = {}
+    cand_bc_map: Dict[str, List[Mapping[str, Any]]] = {}
+    for rec in base_list:
+        if rec.get("kind") == "badcase":
+            wl = rec.get("workload") if isinstance(rec.get("workload"), Mapping) else {}
+            k = str(wl.get("name") or "badcases")
+            base_bc_map.setdefault(k, []).append(rec)
+    for rec in cand_list:
+        if rec.get("kind") == "badcase":
+            wl = rec.get("workload") if isinstance(rec.get("workload"), Mapping) else {}
+            k = str(wl.get("name") or "badcases")
+            cand_bc_map.setdefault(k, []).append(rec)
+
+    if base_bc_map or cand_bc_map:
+        from ai_infra_bench.badcase.runner import compare_badcase_runs
+
+        for k in sorted(set(base_bc_map) & set(cand_bc_map)):
+            b_recs = base_bc_map[k]
+            c_recs = cand_bc_map[k]
+            bc_res = compare_badcase_runs(b_recs, c_recs, fail_on_regression=False)
+            bad_statuses = [
+                f"{r.get('label') or 'side'} status={r.get('status')}"
+                for r in (*b_recs, *c_recs)
+                if r.get("status") in {"partial", "error", "incomplete"}
+            ]
+            reasons = list(bc_res.get("incomplete_reasons") or [])
+            for st_msg in bad_statuses:
+                if st_msg not in reasons:
+                    reasons.append(st_msg)
+            comparable = len(reasons) == 0
+            for reason in reasons:
+                incomparable_reasons.append(f"{k}: {reason}")
+            wrapped_bc = {
+                "kind": "badcase",
+                "workload_label": k,
+                "comparable": comparable,
+                **bc_res,
+            }
+            if bad_statuses and wrapped_bc.get("status") != "incomplete":
+                wrapped_bc["status"] = "incomplete"
+                wrapped_bc["verdict"] = "incomplete"
+                wrapped_bc["passed"] = None
+                wrapped_bc["exit_code"] = 2
+            badcase_comparisons.append(wrapped_bc)
+
+        for k in sorted(set(base_bc_map) - set(cand_bc_map)):
+            recs = base_bc_map[k]
+            unmatched.append(
+                {
+                    "side": "baseline_only",
+                    "kind": "badcase",
+                    "model": recs[0].get("model"),
+                    "workload": dict(recs[0].get("workload") or {}),
+                    "workload_label": k,
+                    "rounds": len(recs),
+                    "reason": "badcase workload present only in baseline",
+                }
+            )
+        for k in sorted(set(cand_bc_map) - set(base_bc_map)):
+            recs = cand_bc_map[k]
+            unmatched.append(
+                {
+                    "side": "candidate_only",
+                    "kind": "badcase",
+                    "model": recs[0].get("model"),
+                    "workload": dict(recs[0].get("workload") or {}),
+                    "workload_label": k,
+                    "rounds": len(recs),
+                    "reason": "badcase workload present only in candidate",
+                }
+            )
+
     # ---- 4. Rule evaluation & verdict (Exit code precedence: 2 > 1 > 0) ----
     rule_results, missing_rule_reasons = _evaluate_rules(
         perf_comparisons,
@@ -2525,6 +2669,7 @@ def compare(
         logits_comparisons,
         configured_rules,
         hidden_states_items=hidden_states_comparisons,
+        badcase_items=badcase_comparisons,
     )
     for item in (*perf_comparisons, *dataset_comparisons):
         item.pop("_raw_metrics", None)
@@ -2538,6 +2683,7 @@ def compare(
             *dataset_comparisons,
             *logits_comparisons,
             *hidden_states_comparisons,
+            *badcase_comparisons,
         )
         if item.get("comparable")
     ]
@@ -2614,6 +2760,7 @@ def compare(
             "eval_dataset": dataset_comparisons,
             "eval_logits": logits_comparisons,
             "eval_hidden_states": hidden_states_comparisons,
+            "badcases": badcase_comparisons,
             "unmatched": unmatched,
             "incomparable_reasons": incomplete_reasons,
             "rules": configured_rules,

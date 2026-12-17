@@ -1,0 +1,51 @@
+version: 1
+name: demo-flaky
+description: Synthetic badcases for determinism and flaky fault measurement (A03).
+required_priorities: [P0]
+cases:
+  - case_id: det-math-01
+    priority: P0
+    tags: [determinism, math]
+    attempts: 4
+    payload:
+      messages:
+        - role: user
+          content: "Only output the numeric result of 6 * 7."
+      temperature: 0
+      seed: 42
+    assert:
+      exact: "42"
+      no_repetition: true
+
+  - case_id: flaky-json-01
+    priority: P1
+    tags: [flaky, json]
+    attempts: 5
+    payload:
+      messages:
+        - role: user
+          content: "Return JSON {\"status\": \"ok\"}."
+      temperature: 0
+      seed: 42
+    assert:
+      json_schema:
+        type: object
+        required: [status]
+        properties:
+          status:
+            type: string
+      no_truncation: true
+
+  - case_id: sampled-01
+    priority: P2
+    tags: [sampling, distribution]
+    attempts: 4
+    payload:
+      messages:
+        - role: user
+          content: "Write a short greeting."
+      temperature: 0.7
+      top_p: 0.9
+      seed: 42
+    assert:
+      non_empty: true

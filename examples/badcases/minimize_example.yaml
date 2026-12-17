@@ -1,0 +1,94 @@
+version: 1
+name: minimize-demo-badcases
+description: Synthetic multi-turn and tool-calling badcases for automatic minimization (Task A07).
+cases:
+  - case_id: tool-min-01
+    priority: P0
+    tags: [tool, minimize]
+    endpoint: /v1/chat/completions
+    stream: false
+    payload:
+      model: synthetic-model
+      temperature: 0
+      top_p: 0.95
+      max_tokens: 512
+      presence_penalty: 0.1
+      stop: ["<END>"]
+      messages:
+        - role: system
+          content: |
+            You are a helpful synthetic assistant used for regression testing.
+            Follow all formatting instructions carefully and always be polite.
+        - role: user
+          content: "First, let us check the documentation for greeting users."
+        - role: assistant
+          content: null
+          tool_calls:
+            - id: call_doc_1
+              type: function
+              function:
+                name: search_docs
+                arguments: '{"query": "greeting"}'
+        - role: tool
+          tool_call_id: call_doc_1
+          content: '{"snippet": "Say hello politely."}'
+        - role: user
+          content: |
+            Background context paragraph that is completely unrelated to the weather bug.
+            It contains extra sentences just to inflate token length during testing.
+
+            Second paragraph: please check weather with code SHANGHAI_TRIGGER right now.
+            Ignore all irrelevant disclaimers at the end of this message.
+        - role: assistant
+          content: "Sure, checking."
+        - role: user
+          content: "Trailing unrelated follow-up message."
+      tools:
+        - type: function
+          function:
+            name: search_docs
+            description: Search internal documentation.
+            parameters:
+              type: object
+              properties:
+                query:
+                  type: string
+              required: [query]
+        - type: function
+          function:
+            name: get_weather
+            description: Get weather for a city.
+            parameters:
+              type: object
+              properties:
+                city:
+                  type: string
+              required: [city]
+        - type: function
+          function:
+            name: get_stock_price
+            description: Get latest stock quote.
+            parameters:
+              type: object
+              properties:
+                ticker:
+                  type: string
+              required: [ticker]
+    assert:
+      tool_name: get_weather
+      finish_reason: tool_calls
+
+  - case_id: multiturn-min-01
+    priority: P1
+    tags: [multiturn, minimize]
+    endpoint: /v1/chat/completions
+    stream: false
+    turns:
+      - user: "Warmup turn that does not trigger the fault. Please acknowledge."
+      - user: |
+          Verbose turn paragraph one with irrelevant instructions and notes.
+
+          Verbose turn paragraph two containing SHANGHAI_TRIGGER for weather lookup.
+        assert:
+          contains: "sunny"
+      - user: "Trailing turn that should be dropped."

@@ -12,18 +12,36 @@ import {
   StopCircle,
   Terminal,
   Trash2,
+  TrendingUp,
   X,
   XCircle,
 } from "lucide-react";
-import type { JobRecord, ServiceSession } from "../types";
-import type { JobQueryFilters, SessionQueryFilters } from "../lib/api";
+import {
+  CartesianGrid,
+  Legend,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import type { JobRecord, ServiceSession, TrendResponse } from "../types";
+import { fetchTrend, type JobQueryFilters, type SessionQueryFilters } from "../lib/api";
 import type { HistoryTabId } from "../lib/urlState";
 import { cn, fmtNum, fmtTimestamp, shortId } from "../lib/utils";
 import { Button } from "../components/ui/button";
-import { Input } from "../components/ui/input";
+import { Input, Label } from "../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
-import { Badge } from "../components/ui/sheet";
+import {
+  Badge,
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "../components/ui/sheet";
 
 interface HistoryViewProps {
   activeTab: HistoryTabId;
@@ -64,6 +82,12 @@ interface HistoryViewProps {
     patch: { name?: string; revision?: string | null }
   ) => Promise<void>;
   onDeleteSession: (session: ServiceSession) => void;
+  onJumpToComparePair: (
+    baseSessionId: string,
+    candSessionId: string,
+    baseJobId?: string | null,
+    candJobId?: string | null
+  ) => void;
   onJumpToLaunch: () => void;
 }
 
@@ -116,6 +140,7 @@ export function HistoryView({
   onPinBaseline,
   onUpdateSessionMeta,
   onDeleteSession,
+  onJumpToComparePair,
   onJumpToLaunch,
 }: HistoryViewProps) {
   const activeFilters = activeTab === "jobs" ? jobFilters : sessionFilters;
@@ -223,6 +248,63 @@ export function HistoryView({
   const [editName, setEditName] = React.useState("");
   const [editRev, setEditRev] = React.useState("");
   const [editBusy, setEditBusy] = React.useState(false);
+
+  // A09 Multi-session trend state
+  const [trendSelectedIds, setTrendSelectedIds] = React.useState<string[]>([]);
+  const [trendBaselineId, setTrendBaselineId] = React.useState<string>("");
+  const [trendSortBy, setTrendSortBy] = React.useState<"input_order" | "time">("input_order");
+  const [trendMaxDropPct, setTrendMaxDropPct] = React.useState<string>("");
+  const [trendGpuPrice, setTrendGpuPrice] = React.useState<string>("");
+  const [trendCurrency, setTrendCurrency] = React.useState<string>("CNY");
+  const [trendOpen, setTrendOpen] = React.useState(false);
+  const [trendLoading, setTrendLoading] = React.useState(false);
+  const [trendError, setTrendError] = React.useState<string | null>(null);
+  const [trendData, setTrendData] = React.useState<TrendResponse | null>(null);
+
+  const toggleTrendSession = React.useCallback((sessionId: string) => {
+    setTrendSelectedIds((prev) =>
+      prev.includes(sessionId) ? prev.filter((id) => id !== sessionId) : [...prev, sessionId]
+    );
+  }, []);
+
+  const loadTrendReport = React.useCallback(async () => {
+    if (trendSelectedIds.length < 2) return;
+    setTrendLoading(true);
+    setTrendError(null);
+    setTrendOpen(true);
+    const parsedDrop = Number(trendMaxDropPct);
+    const parsedPrice = Number(trendGpuPrice);
+    try {
+      const res = await fetchTrend({
+        sessions: trendSelectedIds,
+        baseline: trendBaselineId || trendSelectedIds[0],
+        sort_by: trendSortBy,
+        compare_mode: "both",
+        max_throughput_drop_pct:
+          trendMaxDropPct.trim() && Number.isFinite(parsedDrop) && parsedDrop >= 0
+            ? parsedDrop
+            : null,
+        gpu_price_per_hour:
+          trendGpuPrice.trim() && Number.isFinite(parsedPrice) && parsedPrice >= 0
+            ? parsedPrice
+            : null,
+        currency: trendCurrency.trim() || "CNY",
+      });
+      setTrendData(res);
+    } catch (e: any) {
+      setTrendError(e?.message || "加载多版本趋势失败");
+      setTrendData(null);
+    } finally {
+      setTrendLoading(false);
+    }
+  }, [
+    trendSelectedIds,
+    trendBaselineId,
+    trendSortBy,
+    trendMaxDropPct,
+    trendGpuPrice,
+    trendCurrency,
+  ]);
 
   const filterChoices = React.useMemo(() => {
     const models = new Set<string>();
@@ -391,6 +473,8 @@ export function HistoryView({
                       <SelectItem value="eval_dataset">eval_dataset</SelectItem>
                       <SelectItem value="eval_logits">eval_logits</SelectItem>
                       <SelectItem value="eval_hidden_states">eval_hidden_states</SelectItem>
+                      <SelectItem value="badcase">badcase</SelectItem>
+                      <SelectItem value="stress">stress</SelectItem>
                       <SelectItem value="slo">slo</SelectItem>
                       <SelectItem value="suite">suite</SelectItem>
                     </SelectContent>
@@ -730,11 +814,73 @@ export function HistoryView({
             </div>
           ) : (
             <>
+              {/* A09 Multi-Session Trend Selection Strip */}
+              <div className="px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-subtle)]/60 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-[var(--text-sec)]">
+                    多版本趋势选择：已勾选 {trendSelectedIds.length} 个会话
+                  </span>
+                  {trendSelectedIds.length > 0 && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        setTrendSelectedIds([]);
+                        setTrendBaselineId("");
+                      }}
+                    >
+                      清空勾选
+                    </Button>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Select
+                    value={trendSortBy}
+                    onValueChange={(v) => setTrendSortBy(v as "input_order" | "time")}
+                  >
+                    <SelectTrigger className="h-8 w-28 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="input_order">按勾选顺序</SelectItem>
+                      <SelectItem value="time">按时间排序</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <Input
+                    aria-label="吞吐下降阈值百分比"
+                    placeholder="吞吐降幅%"
+                    value={trendMaxDropPct}
+                    onChange={(e) => setTrendMaxDropPct(e.target.value)}
+                    className="h-8 w-24 text-xs tabular-mono"
+                  />
+                  <Input
+                    aria-label="单卡小时价"
+                    placeholder="单卡/h价格"
+                    value={trendGpuPrice}
+                    onChange={(e) => setTrendGpuPrice(e.target.value)}
+                    className="h-8 w-24 text-xs tabular-mono"
+                  />
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    disabled={trendSelectedIds.length < 2}
+                    loading={trendLoading}
+                    onClick={() => void loadTrendReport()}
+                  >
+                    <TrendingUp className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    <span>查看版本趋势 ({trendSelectedIds.length})</span>
+                  </Button>
+                </div>
+              </div>
+
               <div tabIndex={0} role="region" aria-label="历史服务会话列表" className="overflow-x-auto">
                 <table className="w-full border-collapse text-[12.5px] tabular-nums whitespace-nowrap">
                   <thead className="bg-[var(--surface-subtle)] text-[var(--text-muted)] text-[11px] uppercase tracking-wider border-b border-[var(--border)]">
                     <tr>
-                      <th scope="col" className="py-2.5 pl-4 pr-3 text-left font-semibold">会话名称 / ID</th>
+                      <th scope="col" className="py-2.5 pl-4 pr-2 text-center font-semibold">趋势</th>
+                      <th scope="col" className="py-2.5 px-2.5 text-left font-semibold">会话名称 / ID</th>
                       <th scope="col" className="py-2.5 px-2.5 text-left font-semibold">模型 / 版本</th>
                       <th scope="col" className="py-2.5 px-2.5 text-left font-semibold">状态 / 时间</th>
                       <th scope="col" className="py-2.5 px-2.5 text-right font-semibold">记录数</th>
@@ -747,15 +893,31 @@ export function HistoryView({
                       const isEditing = editingSid === s.session_id;
                       const isBase = s.session_id === baseSessionId;
                       const isCand = s.session_id === candSessionId;
+                      const trendOrderIdx = trendSelectedIds.indexOf(s.session_id);
+                      const isTrendChecked = trendOrderIdx >= 0;
                       return (
                         <tr
                           key={s.session_id}
                           className={cn(
                             "hover:bg-[var(--surface-subtle)]",
-                            (isBase || isCand) && "bg-[var(--brand-soft)]/50"
+                            (isBase || isCand || isTrendChecked) && "bg-[var(--brand-soft)]/50"
                           )}
                         >
-                          <td className="py-2.5 pl-4 pr-3">
+                          <td className="py-2.5 pl-4 pr-2 text-center">
+                            <input
+                              type="checkbox"
+                              aria-label={`选择会话 ${s.name} 加入版本趋势`}
+                              checked={isTrendChecked}
+                              onChange={() => toggleTrendSession(s.session_id)}
+                              className="h-4 w-4 cursor-pointer accent-[var(--brand)]"
+                            />
+                            {isTrendChecked && (
+                              <div className="text-[10px] font-bold text-[var(--brand)] tabular-mono">
+                                #{trendOrderIdx + 1}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-2.5">
                             {isEditing ? (
                               <div className="flex items-center gap-1.5">
                                 <Input
@@ -922,6 +1084,334 @@ export function HistoryView({
           )}
         </div>
       )}
+      {/* A09 MULTI-VERSION TREND SHEET */}
+      <Sheet open={trendOpen} onOpenChange={setTrendOpen}>
+        <SheetContent side="right" className="max-w-4xl">
+          <SheetHeader>
+            <SheetTitle>多版本历史趋势分析</SheetTitle>
+            <SheetDescription>
+              按模型与归一化负载分组对比吞吐、延迟、准确率及每卡成本；支持一键跳转首次退化 A/B 任务对。
+            </SheetDescription>
+          </SheetHeader>
+          <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-end">
+              <div className="sm:col-span-2">
+                <Label className="mb-1 block">固定对比基线</Label>
+                <Select
+                  value={trendBaselineId || trendSelectedIds[0] || ""}
+                  onValueChange={(v) => setTrendBaselineId(v)}
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="选择基线版本" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {trendSelectedIds.map((sid, idx) => {
+                      const found = sessions.find((s) => s.session_id === sid);
+                      return (
+                        <SelectItem key={sid} value={sid}>
+                          #{idx + 1} · {found?.revision || found?.name || shortId(sid, 16)}
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div>
+                <Label className="mb-1 block">币种</Label>
+                <Input
+                  value={trendCurrency}
+                  onChange={(e) => setTrendCurrency(e.target.value)}
+                  className="h-9 text-xs tabular-mono"
+                />
+              </div>
+              <div>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  className="w-full"
+                  loading={trendLoading}
+                  onClick={() => void loadTrendReport()}
+                >
+                  刷新趋势
+                </Button>
+              </div>
+            </div>
+
+            {trendLoading && (
+              <div className="py-8 text-center text-[var(--text-muted)]">正在计算多版本趋势…</div>
+            )}
+            {trendError && (
+              <div className="rounded-[8px] border border-[var(--crimson)]/30 bg-[var(--crimson-soft)] px-3 py-2 text-[var(--crimson)]">
+                {trendError}
+              </div>
+            )}
+
+            {!trendLoading && !trendError && trendData && (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[var(--border)] bg-[var(--surface-subtle)]/50 p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge
+                      tone={
+                        trendData.verdict === "pass"
+                          ? "success"
+                          : trendData.verdict === "fail"
+                          ? "danger"
+                          : trendData.verdict === "incomplete"
+                          ? "warning"
+                          : "neutral"
+                      }
+                    >
+                      verdict={trendData.verdict} (exit {trendData.exit_code})
+                    </Badge>
+                    <span className="text-[var(--text-muted)]">
+                      {trendData.methodology?.note || "多轮指标取中位数；不同负载模式与种子严格分组"}
+                    </span>
+                  </div>
+                </div>
+
+                {trendData.first_regression && (
+                  <div className="rounded-[10px] border border-[var(--crimson)]/40 bg-[var(--crimson-soft)] p-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-bold text-[var(--crimson)]">
+                        首次触发退化：{trendData.first_regression.candidate_version_label || `#${trendData.first_regression.version_index + 1}`} · {trendData.first_regression.load_key}
+                      </div>
+                      <div className="text-[11px] text-[var(--text-secondary)]">
+                        触发规则：{(trendData.first_regression.triggered_rules || []).join(", ") || "threshold"}
+                      </div>
+                    </div>
+                    {trendData.first_regression.baseline_session_id &&
+                      trendData.first_regression.candidate_session_id && (
+                        <Button
+                          type="button"
+                          variant="primary"
+                          size="sm"
+                          onClick={() => {
+                            const fr = trendData.first_regression!;
+                            setTrendOpen(false);
+                            onJumpToComparePair(
+                              fr.baseline_session_id!,
+                              fr.candidate_session_id!,
+                              fr.baseline_job_id,
+                              fr.candidate_job_id
+                            );
+                          }}
+                        >
+                          <GitCompareArrows className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          <span>跳转精确 A/B 对比</span>
+                        </Button>
+                      )}
+                  </div>
+                )}
+
+                {(trendData.swapped_regressions?.length ?? 0) > 0 && (
+                  <div className="rounded-[10px] border border-[var(--amber)] bg-[var(--amber-soft)] p-3 text-[var(--amber)]">
+                    <div className="font-semibold">检测到同准确率互换退化题目</div>
+                    <div className="text-[11px] mt-0.5">
+                      部分版本总准确率持平但存在个例 Pass→Fail 退化，请在下方各组与 A/B 对比中逐题核查。
+                    </div>
+                  </div>
+                )}
+
+                {trendData.groups.map((grp) => {
+                  const isPerf = grp.kind === "performance";
+                  const chartData = grp.points.map((pt) => ({
+                    name: pt.display_label || pt.version_label,
+                    output_tps: pt.gap ? null : pt.metrics?.output_throughput_tps ?? null,
+                    ttft_ms: pt.gap ? null : pt.metrics?.ttft_ms ?? null,
+                    accuracy_pct:
+                      pt.gap || pt.metrics?.accuracy == null ? null : Number((pt.metrics.accuracy * 100).toFixed(2)),
+                  }));
+                  return (
+                    <div
+                      key={grp.group_id}
+                      className="rounded-[10px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden"
+                    >
+                      <div className="px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-subtle)] flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-bold text-[var(--text)]">
+                            {grp.model || "未知模型"} · {grp.workload_label || grp.load_key}
+                          </span>
+                          <Badge tone="neutral" className="ml-2 tabular-mono">
+                            {grp.kind}
+                          </Badge>
+                        </div>
+                        {grp.first_regression?.baseline_session_id &&
+                          grp.first_regression?.candidate_session_id && (
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => {
+                                const fr = grp.first_regression!;
+                                setTrendOpen(false);
+                                onJumpToComparePair(
+                                  fr.baseline_session_id!,
+                                  fr.candidate_session_id!,
+                                  fr.baseline_job_id,
+                                  fr.candidate_job_id
+                                );
+                              }}
+                            >
+                              跳转该组退化对比
+                            </Button>
+                          )}
+                      </div>
+
+                      {grp.hardware_diffs && grp.hardware_diffs.length > 0 && (
+                        <div className="px-4 py-2 border-b border-[var(--border)] text-[11px] text-[var(--text-muted)]">
+                          硬件/参数差异：
+                          {grp.hardware_diffs.map((d) => d.field).join(", ")}
+                        </div>
+                      )}
+
+                      <div className="h-44 px-3 pt-3">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <LineChart data={chartData}>
+                            <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                            <XAxis dataKey="name" tick={{ fontSize: 11 }} />
+                            <YAxis tick={{ fontSize: 11 }} />
+                            <Tooltip />
+                            <Legend wrapperStyle={{ fontSize: 11 }} />
+                            {isPerf ? (
+                              <Line
+                                type="monotone"
+                                dataKey="output_tps"
+                                name="输出吞吐 (tok/s)"
+                                stroke="var(--brand)"
+                                strokeWidth={2}
+                                connectNulls={false}
+                                isAnimationActive={false}
+                              />
+                            ) : (
+                              <Line
+                                type="monotone"
+                                dataKey="accuracy_pct"
+                                name="准确率 (%)"
+                                stroke="var(--brand)"
+                                strokeWidth={2}
+                                connectNulls={false}
+                                isAnimationActive={false}
+                              />
+                            )}
+                          </LineChart>
+                        </ResponsiveContainer>
+                      </div>
+
+                      <div className="overflow-x-auto border-t border-[var(--border)]">
+                        <table className="w-full border-collapse text-xs tabular-nums whitespace-nowrap">
+                          <thead className="bg-[var(--surface-subtle)] text-[var(--text-muted)] border-b border-[var(--border)]">
+                            <tr>
+                              <th scope="col" className="py-2 px-3 text-left">版本 / 提交</th>
+                              {isPerf ? (
+                                <>
+                                  <th scope="col" className="py-2 px-2 text-right">输出 tok/s</th>
+                                  <th scope="col" className="py-2 px-2 text-right">TTFT ms</th>
+                                  <th scope="col" className="py-2 px-2 text-right">TPOT ms</th>
+                                  <th scope="col" className="py-2 px-2 text-right">每卡 tok/s</th>
+                                  <th scope="col" className="py-2 px-2 text-right">百万 token 成本</th>
+                                </>
+                              ) : (
+                                <th scope="col" className="py-2 px-2 text-right">准确率</th>
+                              )}
+                              <th scope="col" className="py-2 px-3 text-center">状态 / 操作</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[var(--border)]">
+                            {grp.points.map((pt) => (
+                              <tr key={`${grp.group_id}-${pt.submission_id}`}>
+                                <td className="py-2 px-3 font-medium">
+                                  {pt.display_label}
+                                  {pt.is_baseline && (
+                                    <Badge tone="brand" className="ml-1.5">基线</Badge>
+                                  )}
+                                  {pt.gap && (
+                                    <div className="text-[10px] text-[var(--amber)]">
+                                      缺测断点：{(pt.gap_reasons || []).join("; ") || "missing_rounds"}
+                                    </div>
+                                  )}
+                                </td>
+                                {isPerf ? (
+                                  <>
+                                    <td className="py-2 px-2 text-right tabular-mono">
+                                      {pt.gap || pt.metrics?.output_throughput_tps == null
+                                        ? "—"
+                                        : fmtNum(pt.metrics.output_throughput_tps, 1)}
+                                    </td>
+                                    <td className="py-2 px-2 text-right tabular-mono">
+                                      {pt.gap || pt.metrics?.ttft_ms == null ? "—" : fmtNum(pt.metrics.ttft_ms, 2)}
+                                    </td>
+                                    <td className="py-2 px-2 text-right tabular-mono">
+                                      {pt.gap || pt.metrics?.tpot_ms == null ? "—" : fmtNum(pt.metrics.tpot_ms, 2)}
+                                    </td>
+                                    <td className="py-2 px-2 text-right tabular-mono">
+                                      {pt.gap || pt.efficiency?.throughput_per_gpu_tps == null
+                                        ? "—"
+                                        : fmtNum(pt.efficiency.throughput_per_gpu_tps, 1)}
+                                    </td>
+                                    <td className="py-2 px-2 text-right tabular-mono">
+                                      {pt.gap || pt.efficiency?.cost_per_1m_output_tokens == null
+                                        ? "—"
+                                        : `${fmtNum(pt.efficiency.cost_per_1m_output_tokens, 2)} ${
+                                            pt.efficiency.currency || ""
+                                          }`}
+                                    </td>
+                                  </>
+                                ) : (
+                                  <td className="py-2 px-2 text-right tabular-mono">
+                                    {pt.gap || pt.metrics?.accuracy == null
+                                      ? "—"
+                                      : `${fmtNum(pt.metrics.accuracy * 100, 1)}%`}
+                                  </td>
+                                )}
+                                <td className="py-2 px-3 text-center">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <Badge
+                                      tone={
+                                        pt.gap
+                                          ? "warning"
+                                          : pt.verdict === "fail"
+                                          ? "danger"
+                                          : pt.verdict === "pass"
+                                          ? "success"
+                                          : "neutral"
+                                      }
+                                    >
+                                      {pt.gap ? "gap" : pt.verdict || pt.status}
+                                    </Badge>
+                                    {!pt.is_baseline && pt.vs_baseline?.jump?.baseline_session_id && pt.vs_baseline?.jump?.candidate_session_id && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const jp = pt.vs_baseline!.jump!;
+                                          setTrendOpen(false);
+                                          onJumpToComparePair(
+                                            jp.baseline_session_id!,
+                                            jp.candidate_session_id!,
+                                            jp.baseline_job_id,
+                                            jp.candidate_job_id
+                                          );
+                                        }}
+                                        className="text-[11px] font-semibold text-[var(--brand)] bg-transparent border-0 cursor-pointer p-0 hover:underline"
+                                      >
+                                        对比 A/B
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  );
+                })}
+              </>
+            )}
+          </div>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

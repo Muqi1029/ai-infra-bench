@@ -92,9 +92,20 @@ class OutputMetric:
     spec_correct_drafts_histogram: List[int] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        # Track the cumulative elapsed timestamp (ms) of the last non-empty SSE
-        # chunk outside dataclass fields so dataclasses.asdict() output is unchanged.
+        # Track runtime-only telemetry outside dataclass fields so
+        # dataclasses.asdict() / legacy dump-path serialization is unchanged.
         self._last_stream_ms: float | None = None
+        self._request_id: str | None = None
+        self._http_status: int | None = None
+        self._is_streaming: bool = True
+        self._cache_tokens_known: bool = False
+        self._t_sent_mono: float | None = None
+        self._t_first_chunk_mono: float | None = None
+        self._t_end_mono: float | None = None
+        self._ts_sent_unix: float | None = None
+        self._ts_end_unix: float | None = None
+        self._chunk_offsets_ms: List[float] = []
+        self._event_meta: Dict[str, Any] = {}
 
     def update_output(
         self,
@@ -148,11 +159,18 @@ class OutputMetric:
         if self.ttft_ms == 0.0:
             self.ttft_ms = elapsed_ms
             self._last_stream_ms = elapsed_ms
+            self._t_first_chunk_mono = (
+                self._t_sent_mono + (elapsed_ms / 1000.0)
+                if self._t_sent_mono is not None
+                else time.monotonic()
+            )
+            self._chunk_offsets_ms.append(round(elapsed_ms, 3))
         else:
             prev_ms = self._last_stream_ms
             if prev_ms is None:
                 prev_ms = self.ttft_ms + math.fsum(self.itl_ms)
             delta_ms = elapsed_ms - prev_ms
+            self._chunk_offsets_ms.append(round(elapsed_ms, 3))
             if delta_ms > 0.0:
                 self.itl_ms.append(delta_ms)
                 self._last_stream_ms = elapsed_ms
@@ -202,6 +220,7 @@ class OutputMetric:
             # prefill. Keep the high-water mark so Global cache ratio is not
             # wiped by a later empty/zero chunk.
             if field_name == "cached_tokens":
+                self._cache_tokens_known = True
                 self.cached_tokens = max(self.cached_tokens, value)
             else:
                 setattr(self, field_name, value)
@@ -210,6 +229,7 @@ class OutputMetric:
         if hasattr(cached_details, "model_dump"):
             cached_details = cached_details.model_dump()
         if isinstance(cached_details, Mapping):
+            self._cache_tokens_known = True
             device = cached_details.get("device")
             host = cached_details.get("host")
             storage = cached_details.get("storage")

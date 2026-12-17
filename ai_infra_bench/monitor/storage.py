@@ -147,6 +147,19 @@ CREATE TABLE IF NOT EXISTS correctness_runs (
 
 CREATE INDEX IF NOT EXISTS idx_eval_session ON correctness_runs(session_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_eval_job ON correctness_runs(job_id);
+
+CREATE TABLE IF NOT EXISTS badcase_suites (
+    suite_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    required_priorities_json TEXT NOT NULL DEFAULT '["P0"]',
+    required_case_ids_json TEXT NOT NULL DEFAULT '[]',
+    cases_json TEXT NOT NULL DEFAULT '[]',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_badcase_suites_name ON badcase_suites(name, updated_at DESC);
 """
 
 _KEY_DEPLOYMENT_CONFIG_KEYS = (
@@ -318,6 +331,22 @@ def _params_summary(job_type: str, params: Mapping[str, Any]) -> dict[str, Any]:
             "ref_base_url": params.get("ref_base_url"),
             "atol": params.get("atol"),
             "rtol": params.get("rtol"),
+        }
+    if job_type == "badcase":
+        return {
+            "name": params.get("name"),
+            "suite_id": params.get("suite_id"),
+            "repeat": params.get("repeat", 1),
+            "max_concurrency": params.get("max_concurrency", 1),
+        }
+    if job_type == "stress":
+        return {
+            "name": params.get("name"),
+            "suite_id": params.get("suite_id"),
+            "max_concurrency": params.get("max_concurrency"),
+            "qps": params.get("qps"),
+            "duration_s": params.get("duration_s"),
+            "probe_interval_s": params.get("probe_interval_s"),
         }
     if job_type == "slo":
         return {
@@ -1740,6 +1769,104 @@ class PlatformStore:
             return [self._deserialize_bench_run(r) for r in rows]
 
     # ------------------------------------------------------------------
+    # Request-Level Performance Drilldown Artifacts (A08)
+    # ------------------------------------------------------------------
+    def _bench_run_requests_path(self, run_id: str) -> Path:
+        safe_id = "".join(
+            ch if (ch.isalnum() or ch in {"-", "_"}) else "_" for ch in str(run_id)
+        )
+        return self.artifacts_dir / f"req_{safe_id}.jsonl"
+
+    def save_bench_run_requests(
+        self, run_id: str, events: Sequence[Mapping[str, Any]]
+    ) -> Path:
+        out_path = self._bench_run_requests_path(run_id)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8") as fh:
+            for ev in events:
+                fh.write(_json_dumps(sanitize_json_value(dict(ev))) + "\n")
+        return out_path
+
+    def query_bench_run_requests(
+        self,
+        run_id: str,
+        *,
+        sort_by: str = "e2e_ms",
+        order: str = "desc",
+        offset: int = 0,
+        limit: int = 50,
+        min_input_tokens: int | None = None,
+        max_input_tokens: int | None = None,
+        cache_status: str | None = None,
+        success: bool | None = None,
+        role: str | None = None,
+        load_point: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        from ai_infra_bench.performance.request_events import query_request_events
+
+        run = self.get_bench_run(run_id)
+        if run is None:
+            return None
+        req_path = self._bench_run_requests_path(run_id)
+        if not req_path.is_file():
+            return sanitize_json_value(
+                {
+                    "run_id": run_id,
+                    "has_details": False,
+                    "historical_no_details": True,
+                    "message": "该运行未保存逐请求明细（历史运行或未开启明细采集）。",
+                    "events": [],
+                    "total": 0,
+                    "offset": int(offset),
+                    "limit": int(limit),
+                    "has_more": False,
+                    "summary": {"total": 0},
+                    "groups": {"cache_status": {}, "success": {}},
+                }
+            )
+        res = query_request_events(
+            req_path,
+            sort_by=sort_by,
+            order=order,
+            offset=offset,
+            limit=limit,
+            min_input_tokens=min_input_tokens,
+            max_input_tokens=max_input_tokens,
+            cache_status=cache_status,
+            success=success,
+            role=role,
+            load_point=load_point,
+            request_id=request_id,
+        )
+        res["run_id"] = run_id
+        res["has_details"] = True
+        res["historical_no_details"] = False
+        return res
+
+    def get_bench_run_request_detail(
+        self, run_id: str, request_id: str
+    ) -> dict[str, Any] | None:
+        from ai_infra_bench.performance.request_events import get_request_event_detail
+
+        run = self.get_bench_run(run_id)
+        if run is None:
+            return None
+        req_path = self._bench_run_requests_path(run_id)
+        if not req_path.is_file():
+            return None
+        telem = run.get("telemetry") or {}
+        telem_points = (
+            telem.get("points") if isinstance(telem.get("points"), list) else []
+        )
+        detail = get_request_event_detail(
+            req_path, request_id, telemetry_points=telem_points
+        )
+        if detail is not None:
+            detail["run_id"] = run_id
+        return detail
+
+    # ------------------------------------------------------------------
     # Correctness Runs
     # ------------------------------------------------------------------
     def add_correctness_run(
@@ -2380,7 +2507,34 @@ class PlatformStore:
                 ]
             return record
 
-        # hidden_states or other eval types
+        # hidden_states or badcase or other eval types
+        if record["eval_type"] == "badcase":
+            offset = 0
+            if cursor is not None:
+                decoded = decode_cursor(cursor)
+                if not isinstance(decoded, Mapping) or not isinstance(
+                    decoded.get("offset"), int
+                ):
+                    raise ValueError("invalid cases pagination cursor")
+                offset = max(0, decoded["offset"])
+            items = list(all_cases)
+            if change == "failed":
+                items = [c for c in items if c.get("passed") is False]
+            elif change == "passed":
+                items = [c for c in items if c.get("passed") is True]
+            total = len(items)
+            page = items[offset : offset + limit]
+            next_offset = offset + len(page)
+            has_more = next_offset < total
+            record["cases"] = page
+            record["total"] = total
+            record["total_cases"] = total
+            record["has_more"] = has_more
+            record["next_cursor"] = (
+                encode_cursor({"offset": next_offset}) if has_more else None
+            )
+            return record
+
         record["cases"] = all_cases[:limit]
         record["total"] = len(all_cases)
         record["total_cases"] = len(all_cases)
@@ -2474,3 +2628,438 @@ class PlatformStore:
             **summary,
             "sessions": details,
         }
+
+    # ------------------------------------------------------------------
+    # Badcase Regression Suites (A01)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _normalize_badcase_suite_payload(
+        *,
+        cases: Sequence[Mapping[str, Any]] | None = None,
+        badcase_yaml: str | None = None,
+        required_priorities: Sequence[str] | None = None,
+        required_case_ids: Sequence[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+        import yaml
+
+        from ai_infra_bench.badcase.schema import (
+            BadcaseConfigError,
+            redact_case_for_export,
+            validate_badcase_spec,
+        )
+        from ai_infra_bench.monitor.suite_config import (
+            JobValidationError,
+            assert_no_custom_checker,
+        )
+
+        raw_doc: dict[str, Any] = {}
+        if badcase_yaml not in (None, ""):
+            if not isinstance(badcase_yaml, str):
+                raise JobValidationError(
+                    "badcase_yaml 必须是字符串",
+                    code="invalid_param",
+                    field="badcase_yaml",
+                )
+            try:
+                loaded = yaml.safe_load(badcase_yaml)
+            except yaml.YAMLError as exc:
+                raise JobValidationError(
+                    f"badcase_yaml 解析失败: {exc}",
+                    code="invalid_yaml",
+                    field="badcase_yaml",
+                ) from exc
+            if not isinstance(loaded, Mapping):
+                raise JobValidationError(
+                    "badcase_yaml 根节点必须是映射",
+                    code="invalid_param",
+                    field="badcase_yaml",
+                )
+            assert_no_custom_checker(loaded, prefix="badcase_yaml")
+            raw_doc = dict(loaded)
+        else:
+            raw_doc = {
+                "version": 1,
+                "cases": [dict(c) for c in (cases or [])],
+            }
+            if required_priorities is not None:
+                raw_doc["required_priorities"] = list(required_priorities)
+            if required_case_ids is not None:
+                raw_doc["required_case_ids"] = list(required_case_ids)
+
+        if not raw_doc.get("cases"):
+            raise JobValidationError(
+                "badcase 回归集至少需要包含 1 个用例",
+                code="missing_field",
+                field="cases",
+            )
+        assert_no_custom_checker(raw_doc, prefix="badcase")
+
+        # Deduplicate by case_id (later entry updates earlier) before strict schema validation
+        dedup_map: dict[str, dict[str, Any]] = {}
+        passthrough_invalid: list[dict[str, Any]] = []
+        for item in raw_doc.get("cases") or []:
+            if not isinstance(item, Mapping):
+                raise JobValidationError(
+                    "cases 中的每一项必须是对象",
+                    code="invalid_param",
+                    field="cases",
+                )
+            redacted = redact_case_for_export(item)
+            cid = str(redacted.get("case_id") or "").strip()
+            if cid:
+                dedup_map[cid] = redacted
+            else:
+                passthrough_invalid.append(redacted)
+        raw_doc["cases"] = [*dedup_map.values(), *passthrough_invalid]
+
+        try:
+            spec = validate_badcase_spec(
+                raw_doc,
+                required_priorities=(
+                    list(required_priorities)
+                    if required_priorities is not None
+                    else raw_doc.get("required_priorities")
+                ),
+                required_case_ids=(
+                    list(required_case_ids)
+                    if required_case_ids is not None
+                    else raw_doc.get("required_case_ids")
+                ),
+            )
+        except BadcaseConfigError as exc:
+            raise JobValidationError(
+                f"badcase 配置非法: {exc}",
+                code="invalid_param",
+                field="cases",
+            ) from exc
+
+        cleaned_cases = [redact_case_for_export(c) for c in raw_doc["cases"]]
+        return (
+            cleaned_cases,
+            list(spec.required_priorities),
+            list(spec.required_case_ids),
+        )
+
+    @staticmethod
+    def _deserialize_badcase_suite(row: sqlite3.Row) -> dict[str, Any]:
+        cases = _json_loads(row["cases_json"], [])
+        req_prios = _json_loads(row["required_priorities_json"], ["P0"])
+        req_ids = _json_loads(row["required_case_ids_json"], [])
+        return {
+            "suite_id": row["suite_id"],
+            "name": row["name"],
+            "description": row["description"],
+            "required_priorities": req_prios,
+            "required_case_ids": req_ids,
+            "cases_count": len(cases),
+            "cases": cases,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_badcase_suites(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM badcase_suites ORDER BY updated_at DESC, name ASC"
+            ).fetchall()
+            return [self._deserialize_badcase_suite(r) for r in rows]
+
+    def get_badcase_suite(self, suite_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM badcase_suites WHERE suite_id=?", (suite_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return self._deserialize_badcase_suite(row)
+
+    def create_badcase_suite(
+        self,
+        *,
+        name: str,
+        description: str = "",
+        cases: Sequence[Mapping[str, Any]] | None = None,
+        badcase_yaml: str | None = None,
+        required_priorities: Sequence[str] | None = None,
+        required_case_ids: Sequence[str] | None = None,
+        suite_id: str | None = None,
+    ) -> dict[str, Any]:
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("回归集 name 不能为空")
+        cleaned_cases, req_prios, req_ids = self._normalize_badcase_suite_payload(
+            cases=cases,
+            badcase_yaml=badcase_yaml,
+            required_priorities=required_priorities,
+            required_case_ids=required_case_ids,
+        )
+        sid = str(suite_id).strip() if suite_id else _new_id("bcs")
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO badcase_suites ("
+                "suite_id, name, description, required_priorities_json, "
+                "required_case_ids_json, cases_json, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    sid,
+                    clean_name,
+                    str(description or ""),
+                    _json_dumps(req_prios),
+                    _json_dumps(req_ids),
+                    _json_dumps(cleaned_cases),
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM badcase_suites WHERE suite_id=?", (sid,)
+            ).fetchone()
+            return self._deserialize_badcase_suite(row)
+
+    def update_badcase_suite(
+        self,
+        suite_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        cases: Sequence[Mapping[str, Any]] | None = None,
+        badcase_yaml: str | None = None,
+        required_priorities: Sequence[str] | None = None,
+        required_case_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            existing = self.get_badcase_suite(suite_id)
+            if existing is None:
+                return None
+            new_name = str(name).strip() if name is not None else existing["name"]
+            if not new_name:
+                raise ValueError("回归集 name 不能为空")
+            new_desc = (
+                str(description) if description is not None else existing["description"]
+            )
+            if cases is not None or badcase_yaml not in (None, ""):
+                cleaned_cases, req_prios, req_ids = (
+                    self._normalize_badcase_suite_payload(
+                        cases=cases,
+                        badcase_yaml=badcase_yaml,
+                        required_priorities=(
+                            required_priorities
+                            if required_priorities is not None
+                            else existing["required_priorities"]
+                        ),
+                        required_case_ids=(
+                            required_case_ids
+                            if required_case_ids is not None
+                            else existing["required_case_ids"]
+                        ),
+                    )
+                )
+            else:
+                cleaned_cases = existing["cases"]
+                req_prios = (
+                    list(required_priorities)
+                    if required_priorities is not None
+                    else existing["required_priorities"]
+                )
+                req_ids = (
+                    list(required_case_ids)
+                    if required_case_ids is not None
+                    else existing["required_case_ids"]
+                )
+            now = time.time()
+            self._conn.execute(
+                "UPDATE badcase_suites SET name=?, description=?, "
+                "required_priorities_json=?, required_case_ids_json=?, "
+                "cases_json=?, updated_at=? WHERE suite_id=?",
+                (
+                    new_name,
+                    new_desc,
+                    _json_dumps(req_prios),
+                    _json_dumps(req_ids),
+                    _json_dumps(cleaned_cases),
+                    now,
+                    suite_id,
+                ),
+            )
+            self._conn.commit()
+            return self.get_badcase_suite(suite_id)
+
+    def add_cases_to_badcase_suite(
+        self, suite_id: str, new_cases: Sequence[Mapping[str, Any]]
+    ) -> tuple[dict[str, Any], list[str], list[str]]:
+        if not new_cases:
+            raise ValueError("new_cases 不能为空")
+        with self._lock:
+            existing = self.get_badcase_suite(suite_id)
+            if existing is None:
+                raise StoreNotFoundError(
+                    f"回归集不存在: {suite_id}",
+                    code="badcase_suite_not_found",
+                    field="suite_id",
+                )
+            existing_ids = {str(c.get("case_id")) for c in existing["cases"]}
+            added_ids: list[str] = []
+            updated_ids: list[str] = []
+            for item in new_cases:
+                if isinstance(item, Mapping):
+                    cid = str(item.get("case_id") or "").strip()
+                    if cid:
+                        if cid in existing_ids:
+                            if cid not in updated_ids:
+                                updated_ids.append(cid)
+                        else:
+                            if cid not in added_ids:
+                                added_ids.append(cid)
+            merged = [*existing["cases"], *new_cases]
+            updated = self.update_badcase_suite(suite_id, cases=merged)
+            assert updated is not None
+            return updated, added_ids, updated_ids
+
+    def delete_badcase_suite(self, suite_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM badcase_suites WHERE suite_id=?", (suite_id,)
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def export_badcase_suite_yaml(self, suite_id: str) -> str | None:
+        import yaml
+
+        from ai_infra_bench.badcase.schema import redact_case_for_export
+
+        suite = self.get_badcase_suite(suite_id)
+        if suite is None:
+            return None
+        doc: dict[str, Any] = {
+            "version": 1,
+            "required_priorities": list(suite.get("required_priorities") or ["P0"]),
+            "cases": [redact_case_for_export(c) for c in suite.get("cases") or []],
+        }
+        if suite.get("required_case_ids"):
+            doc["required_case_ids"] = list(suite["required_case_ids"])
+        return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
+
+    def build_badcase_draft_from_case(
+        self,
+        *,
+        eval_id: str | None = None,
+        case_id: str | None = None,
+        raw_case: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build an editable, secret-redacted badcase draft from a stored or inline sample.
+
+        Never automatically marks a baseline answer as expected ground truth.
+        """
+        from ai_infra_bench.badcase.schema import redact_case_for_export
+
+        source_row: dict[str, Any] = dict(raw_case or {})
+        eval_record: dict[str, Any] | None = None
+        if eval_id:
+            eval_record = self.get_correctness_run(eval_id)
+            if eval_record is None:
+                raise StoreNotFoundError(
+                    f"评测记录不存在: {eval_id}",
+                    code="eval_not_found",
+                    field="eval_id",
+                )
+            if case_id and not source_row:
+                for row in self.load_all_eval_cases(eval_id):
+                    row_cid = str(
+                        row.get("case_id")
+                        or row.get("question_id")
+                        or row.get("index")
+                        or ""
+                    )
+                    if row_cid == str(case_id):
+                        source_row = dict(row)
+                        break
+
+        cid_seed = (
+            case_id
+            or source_row.get("case_id")
+            or source_row.get("question_id")
+            or (
+                f"sample-{source_row['index']}"
+                if source_row.get("index") is not None
+                else "case-01"
+            )
+        )
+        safe_cid = (
+            "".join(
+                ch if (ch.isalnum() or ch in {"-", "_", "."}) else "-"
+                for ch in str(cid_seed)
+            ).strip("-")
+            or "case-01"
+        )
+
+        payload: dict[str, Any] | None = None
+        if isinstance(source_row.get("payload"), Mapping):
+            payload = redact_secrets(dict(source_row["payload"]))
+        else:
+            req_msgs = source_row.get("messages")
+            req_prompt = source_row.get("prompt") or source_row.get("question")
+            if isinstance(req_msgs, list) and req_msgs:
+                payload = {"messages": redact_secrets(req_msgs)}
+            elif isinstance(req_prompt, str) and req_prompt.strip():
+                payload = {"messages": [{"role": "user", "content": req_prompt}]}
+            if payload is not None and source_row.get("temperature") is not None:
+                payload["temperature"] = source_row["temperature"]
+            elif payload is not None:
+                payload["temperature"] = 0
+
+        missing_request_body = payload is None
+        baseline_output_preview = (
+            source_row.get("baseline_prediction")
+            or source_row.get("baseline_output")
+            or source_row.get("prediction")
+            or source_row.get("response_text")
+        )
+        gold_ref = source_row.get("gold") or source_row.get("reference")
+        assertions: dict[str, Any] = {"non_empty": True, "no_repetition": True}
+        if isinstance(gold_ref, str) and gold_ref.strip():
+            assertions["exact"] = gold_ref.strip()
+
+        draft_case: dict[str, Any] = {
+            "case_id": safe_cid,
+            "priority": "P0",
+            "tags": ["from-studio"],
+            "payload": (
+                payload
+                if payload is not None
+                else {"messages": [{"role": "user", "content": ""}]}
+            ),
+            "assert": assertions,
+        }
+        redacted_case = redact_case_for_export(draft_case)
+        return sanitize_json_value(
+            {
+                "draft": redacted_case,
+                "missing_request_body": missing_request_body,
+                "missing_request_warning": (
+                    "该历史样本缺少完整请求正文，请手动补充 payload 或关联原始用例 YAML。"
+                    if missing_request_body
+                    else None
+                ),
+                "baseline_output_preview": (
+                    str(baseline_output_preview)[:500]
+                    if baseline_output_preview is not None
+                    else None
+                ),
+                "auto_ground_truth_applied": False,
+                "notice": (
+                    "基线输出仅供参考，未自动设为预期正确答案；"
+                    + (
+                        "已提取参考标准答案到 assert.exact，请保存前复核。"
+                        if isinstance(gold_ref, str) and gold_ref.strip()
+                        else "请确认或补充 assert 断言规则后再保存到回归集。"
+                    )
+                ),
+                "source_eval_id": eval_id,
+                "source_suite_name": (
+                    eval_record.get("suite_name") if eval_record else None
+                ),
+            }
+        )

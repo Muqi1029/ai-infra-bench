@@ -474,7 +474,8 @@ _HTML_TEMPLATE = """<!doctype html>
           text:
             "Perf: " + (data.performance || []).length +
             " | Dataset: " + (data.eval_dataset || []).length +
-            " | Logits: " + (data.eval_logits || []).length,
+            " | Logits: " + (data.eval_logits || []).length +
+            " | Badcases: " + (data.badcases || []).length,
         }}),
         el("div", {{ class: "k mono", text: "Unmatched: " + (data.unmatched || []).length }}),
       ]),
@@ -516,6 +517,7 @@ _HTML_TEMPLATE = """<!doctype html>
     for (const d of data.eval_dataset || []) allItems.push({{ kind: "eval_dataset", item: d }});
     for (const l of data.eval_logits || []) allItems.push({{ kind: "eval_logits", item: l }});
     for (const h of data.eval_hidden_states || []) allItems.push({{ kind: "eval_hidden_states", item: h }});
+    for (const b of data.badcases || []) allItems.push({{ kind: "badcase", item: b }});
 
     const tablist = document.getElementById("workload-tablist");
     const panelsContainer = document.getElementById("workload-panels");
@@ -795,6 +797,45 @@ _HTML_TEMPLATE = """<!doctype html>
       return body;
     }}
 
+    function buildBadcasePanelBody(item) {{
+      const body = el("div", {{ class: "panel-body" }});
+      const vText = item.passed === true ? "✓ PASS" : item.passed === false ? "✗ FAIL" : "INCOMPLETE";
+      const vCls = item.passed === true ? "badge-good" : item.passed === false ? "badge-bad" : "badge-warn";
+      body.appendChild(
+        el("div", {{ style: "display:flex;flex-wrap:wrap;gap:8px;align-items:center;" }}, [
+          el("span", {{ class: "badge mono " + vCls, text: vText }}),
+          el("span", {{ class: "badge mono", text: "Required fail: " + (item.required_failures || []).length }}),
+          el("span", {{ class: "badge mono", text: "Non-req regress: " + (item.non_required_regressions || []).length }}),
+        ])
+      );
+      const cases = item.cases || [];
+      if (cases.length > 0) {{
+        const cCap = "cap-bc-" + Math.random().toString(36).slice(2, 8);
+        body.appendChild(
+          el("div", {{ class: "table-wrapper", tabindex: "0", role: "region", "aria-labelledby": cCap }}, [
+            el("table", null, [
+              el("caption", {{ id: cCap, text: "Per-Case Regression Status" }}),
+              el("thead", null, [el("tr", null, [
+                el("th", {{ scope: "col", text: "Case ID" }}),
+                el("th", {{ scope: "col", text: "Priority" }}),
+                el("th", {{ scope: "col", text: "Baseline" }}),
+                el("th", {{ scope: "col", text: "Candidate" }}),
+                el("th", {{ scope: "col", text: "Change" }}),
+              ])]),
+              el("tbody", null, cases.map((c) => el("tr", null, [
+                el("th", {{ scope: "row", class: "mono", text: c.case_id }}),
+                el("td", {{ class: "mono", text: (c.priority || "") + (c.required ? " *" : "") }}),
+                el("td", {{ text: c.baseline_passed === true ? "PASS" : c.baseline_passed === false ? "FAIL" : "N/A" }}),
+                el("td", {{ text: c.candidate_passed === true ? "PASS" : c.candidate_passed === false ? "FAIL" : "N/A" }}),
+                el("td", {{ class: c.change === "improved" ? "dir-improved" : c.change === "regressed" ? "dir-regressed" : "", text: c.change || "" }}),
+              ]))),
+            ]),
+          ])
+        );
+      }}
+      return body;
+    }}
+
     let activeIndex = 0;
     function renderWorkloads() {{
       tablist.textContent = "";
@@ -830,7 +871,7 @@ _HTML_TEMPLATE = """<!doctype html>
 
       allItems.forEach((entry, idx) => {{
         const tabId = "wl-tab-" + idx;
-        const prefix = entry.kind === "performance" ? "[Perf] " : entry.kind === "eval_dataset" ? "[Eval] " : entry.kind === "eval_hidden_states" ? "[Hidden] " : "[Logits] ";
+        const prefix = entry.kind === "performance" ? "[Perf] " : entry.kind === "eval_dataset" ? "[Eval] " : entry.kind === "eval_hidden_states" ? "[Hidden] " : entry.kind === "badcase" ? "[Badcase] " : "[Logits] ";
         const tab = el("button", {{
           type: "button",
           role: "tab",
@@ -868,6 +909,7 @@ _HTML_TEMPLATE = """<!doctype html>
         if (entry.kind === "performance") panel.appendChild(buildPerfPanelBody(entry.item, verbose));
         else if (entry.kind === "eval_dataset") panel.appendChild(buildDatasetPanelBody(entry.item, verbose));
         else if (entry.kind === "eval_hidden_states") panel.appendChild(buildHiddenStatesPanelBody(entry.item));
+        else if (entry.kind === "badcase") panel.appendChild(buildBadcasePanelBody(entry.item));
         else panel.appendChild(buildLogitsPanelBody(entry.item, verbose));
 
         panels.push(panel);

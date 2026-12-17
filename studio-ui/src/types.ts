@@ -6,6 +6,8 @@ export interface PlatformCapabilities {
   offline_export?: boolean;
   eval_logits?: boolean;
   eval_hidden_states?: boolean;
+  badcase?: boolean;
+  stress?: boolean;
   prometheus?: boolean;
   grafana?: boolean;
   auth_enabled?: boolean;
@@ -105,7 +107,7 @@ export interface CorrectnessRun {
   eval_id: string;
   job_id?: string | null;
   session_id?: string;
-  eval_type: "dataset" | "logits" | "hidden_states" | string;
+  eval_type: "dataset" | "logits" | "hidden_states" | "badcase" | string;
   suite_name: string;
   status?: "ok" | "partial" | "error" | string;
   passed?: boolean | null;
@@ -297,7 +299,7 @@ export interface CompareAmbiguity {
 }
 
 export interface CorrectnessComparisonItem {
-  eval_type: "dataset" | "logits" | "hidden_states" | string;
+  eval_type: "dataset" | "logits" | "hidden_states" | "badcase" | string;
   suite_name: string;
   baseline_eval_id?: string | null;
   candidate_eval_id?: string | null;
@@ -347,6 +349,8 @@ export interface CorrectnessComparisonItem {
   reference_warning?: string | null;
   baseline_passed?: boolean | null;
   candidate_passed?: boolean | null;
+  required_failures?: string[];
+  non_required_regressions?: string[];
   is_multi_case?: boolean;
   cases_count?: number | null;
   summary?: Record<string, any>;
@@ -544,4 +548,246 @@ export interface PagedJobsResponse {
   jobs: JobRecord[];
   next_cursor: string | null;
   has_more: boolean;
+}
+
+export interface BadcaseSuite {
+  suite_id: string;
+  name: string;
+  description?: string;
+  required_priorities: string[];
+  required_case_ids: string[];
+  cases_count: number;
+  cases: Array<Record<string, any>>;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BadcaseDraftResponse {
+  draft: Record<string, any>;
+  missing_request_body: boolean;
+  missing_request_warning?: string | null;
+  baseline_output_preview?: string | null;
+  auto_ground_truth_applied: boolean;
+  notice?: string;
+  source_eval_id?: string | null;
+  source_suite_name?: string | null;
+}
+
+export interface RunRequestGroupSummary {
+  count: number;
+  e2e_ms_p50?: number | null;
+  e2e_ms_p95?: number | null;
+  ttft_ms_p50?: number | null;
+  ttft_ms_p95?: number | null;
+  max_chunk_gap_ms_p50?: number | null;
+  max_chunk_gap_ms_p95?: number | null;
+  queue_wait_ms_p50?: number | null;
+  queue_wait_ms_p95?: number | null;
+}
+
+export interface RunRequestEvent {
+  run_id: string;
+  request_id: string;
+  load_point?: string | null;
+  round_num?: number;
+  attempt?: number;
+  case_id?: string | null;
+  role?: string;
+  seq?: number | null;
+  is_streaming?: boolean;
+  success: boolean;
+  http_status?: number | null;
+  error_category?: string;
+  error?: string | null;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  cached_tokens?: number | null;
+  cache_tokens_known?: boolean;
+  cache_status?: "hit" | "miss" | "unknown" | string;
+  queue_wait_ms?: number | null;
+  ttft_ms?: number | null;
+  decode_ms?: number | null;
+  e2e_ms?: number | null;
+  total_client_ms?: number | null;
+  max_chunk_gap_ms?: number | null;
+  p95_chunk_gap_ms?: number | null;
+  mean_chunk_gap_ms?: number | null;
+  chunk_count?: number;
+  chunks_captured?: boolean;
+  chunks_truncated?: boolean;
+  timeline_note?: string;
+  ts_sent_unix?: number | null;
+  ts_finished_unix?: number | null;
+}
+
+export interface RunRequestsResponse {
+  run_id: string;
+  has_details?: boolean;
+  historical_no_details?: boolean;
+  message?: string;
+  total?: number;
+  total_events?: number;
+  total_matched?: number;
+  offset: number;
+  limit: number;
+  has_more: boolean;
+  sort_by?: string;
+  order?: string;
+  items?: RunRequestEvent[];
+  events?: RunRequestEvent[];
+  summary?: RunRequestGroupSummary;
+  groups?: {
+    cache_status?: Record<string, RunRequestGroupSummary>;
+    success?: Record<string, RunRequestGroupSummary>;
+  };
+}
+
+export interface RunRequestDetailResponse extends RunRequestEvent {
+  phases?: {
+    queue_wait_ms?: number | null;
+    ttft_ms?: number | null;
+    decode_ms?: number | null;
+    e2e_ms?: number | null;
+    total_client_ms?: number | null;
+    max_chunk_gap_ms?: number | null;
+    p95_chunk_gap_ms?: number | null;
+    mean_chunk_gap_ms?: number | null;
+  };
+  chunk_timeline?: {
+    captured: boolean;
+    truncated: boolean;
+    chunk_count: number;
+    offsets_ms: number[];
+    gaps_ms: number[];
+    note?: string;
+  };
+  telemetry?: {
+    alignment_status: string;
+    message?: string;
+    window_start_unix?: number | null;
+    window_end_unix?: number | null;
+    sample_count?: number;
+    clock_skew_s?: number | null;
+    max_clock_skew_s?: number;
+    points?: Array<Record<string, any>>;
+    summary?: Record<string, any>;
+  };
+}
+
+export interface TrendPoint {
+  version_index: number;
+  version_id: string;
+  submission_id: string;
+  version_label: string;
+  display_label: string;
+  timestamp?: number | string | null;
+  session_id?: string | null;
+  job_id?: string | null;
+  run_ids?: string[];
+  eval_ids?: string[];
+  is_baseline?: boolean;
+  present: boolean;
+  gap: boolean;
+  gap_reasons?: string[];
+  status: string;
+  rounds_present?: number;
+  expected_rounds?: number | null;
+  metrics: {
+    output_throughput_tps?: number | null;
+    ttft_ms?: number | null;
+    tpot_ms?: number | null;
+    itl_ms?: number | null;
+    latency_ms?: number | null;
+    failure_rate?: number | null;
+    request_goodput_rps?: number | null;
+    accuracy?: number | null;
+  };
+  efficiency?: {
+    gpu_count?: number | null;
+    throughput_per_gpu_tps?: number | null;
+    cost_per_1m_output_tokens?: number | null;
+    currency?: string | null;
+  };
+  vs_baseline?: {
+    triggered_rules?: string[];
+    passed?: boolean | null;
+    jump?: {
+      baseline_session_id?: string | null;
+      candidate_session_id?: string | null;
+      baseline_job_id?: string | null;
+      candidate_job_id?: string | null;
+      load_key?: string;
+    };
+  } | null;
+  vs_prev?: {
+    triggered_rules?: string[];
+    passed?: boolean | null;
+  } | null;
+  verdict?: string;
+  passed?: boolean | null;
+}
+
+export interface TrendGroup {
+  group_id: string;
+  kind: string;
+  model?: string | null;
+  load_key: string;
+  workload_label?: string;
+  comparable_group?: boolean;
+  hardware_diffs?: Array<{
+    field: string;
+    values: Array<{ version_label: string; value: unknown }>;
+  }>;
+  series?: Record<string, Array<number | null>>;
+  points: TrendPoint[];
+  gaps?: Array<Record<string, any>>;
+  first_regression?: {
+    group_id: string;
+    version_index: number;
+    candidate_version_label?: string;
+    baseline_version_label?: string;
+    baseline_session_id?: string | null;
+    candidate_session_id?: string | null;
+    baseline_job_id?: string | null;
+    candidate_job_id?: string | null;
+    load_key?: string;
+    triggered_rules?: string[];
+  } | null;
+  case_summary?: {
+    regressed_cases?: string[];
+    swapped_regressions?: Array<Record<string, any>>;
+  };
+}
+
+export interface TrendResponse {
+  schema_version: number;
+  methodology?: Record<string, any>;
+  baseline?: Record<string, any>;
+  rules?: Record<string, number>;
+  cost_config?: {
+    gpu_price_per_hour?: number | null;
+    currency?: string | null;
+  };
+  versions: Array<Record<string, any>>;
+  groups: TrendGroup[];
+  gaps?: Array<Record<string, any>>;
+  first_regression?: {
+    group_id: string;
+    version_index: number;
+    candidate_version_label?: string;
+    baseline_version_label?: string;
+    baseline_session_id?: string | null;
+    candidate_session_id?: string | null;
+    baseline_job_id?: string | null;
+    candidate_job_id?: string | null;
+    load_key?: string;
+    triggered_rules?: string[];
+  } | null;
+  regressed_cases?: Array<Record<string, any>>;
+  swapped_regressions?: Array<Record<string, any>>;
+  incomparable_reasons?: string[];
+  status: string;
+  verdict: string;
+  passed: boolean | null;
+  exit_code: number;
 }

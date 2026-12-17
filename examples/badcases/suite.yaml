@@ -1,0 +1,5 @@
+model: demo-model
+correctness:
+  - badcases:
+      path: ./cases.yaml
+      required_priorities: [P0]

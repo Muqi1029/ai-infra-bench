@@ -1,5 +1,7 @@
 import {
   COMPARE_RULE_KEYS,
+  type BadcaseDraftResponse,
+  type BadcaseSuite,
   type CompareResponse,
   type CompareRules,
   type CompareStat,
@@ -9,7 +11,10 @@ import {
   type PagedJobsResponse,
   type PagedSessionsResponse,
   type PlatformInfo,
+  type RunRequestDetailResponse,
+  type RunRequestsResponse,
   type ServiceSession,
+  type TrendResponse,
 } from "../types";
 import { formatRuleNumber, normalizeCompareRules } from "./urlState";
 import { api } from "./utils";
@@ -257,4 +262,133 @@ export function probeBackend(baseUrl: string, apiKey?: string): Promise<any> {
       ...(apiKey ? { api_key: apiKey } : {}),
     }),
   });
+}
+
+export function listBadcaseSuites(): Promise<{ suites: BadcaseSuite[] }> {
+  return api<{ suites: BadcaseSuite[] }>("/api/badcases");
+}
+
+export function createBadcaseSuite(body: {
+  name: string;
+  description?: string;
+  cases?: Array<Record<string, unknown>>;
+  badcase_yaml?: string;
+  required_priorities?: string[];
+  required_case_ids?: string[];
+}): Promise<BadcaseSuite> {
+  return api<BadcaseSuite>("/api/badcases", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function addCasesToBadcaseSuite(
+  suiteId: string,
+  cases: Array<Record<string, unknown>>
+): Promise<{ suite: BadcaseSuite; added_case_ids: string[]; updated_case_ids: string[] }> {
+  return api(`/api/badcases/${encodeURIComponent(suiteId)}/cases`, {
+    method: "POST",
+    body: JSON.stringify({ cases }),
+  });
+}
+
+export function deleteBadcaseSuite(suiteId: string): Promise<{ status: string; deleted: string }> {
+  return api(`/api/badcases/${encodeURIComponent(suiteId)}`, { method: "DELETE" });
+}
+
+export function buildBadcaseSuiteExportUrl(suiteId: string): string {
+  return `/api/badcases/${encodeURIComponent(suiteId)}?format=yaml`;
+}
+
+export function buildBadcaseDraftFromCase(body: {
+  eval_id?: string | null;
+  case_id?: string | null;
+  raw_case?: Record<string, unknown> | null;
+}): Promise<BadcaseDraftResponse> {
+  return api<BadcaseDraftResponse>("/api/badcases/draft-from-case", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function fetchRunRequests(
+  runId: string,
+  params: {
+    sort_by?: "e2e_ms" | "ttft_ms" | "max_chunk_gap_ms" | string;
+    order?: "asc" | "desc";
+    offset?: number;
+    limit?: number;
+    cache_status?: string;
+    success?: string;
+    min_input_tokens?: number;
+    max_input_tokens?: number;
+    role?: string;
+    load_point?: string;
+  } = {},
+  signal?: AbortSignal
+): Promise<RunRequestsResponse> {
+  const sp = new URLSearchParams();
+  if (params.sort_by) sp.set("sort_by", params.sort_by);
+  if (params.order) sp.set("order", params.order);
+  if (params.offset != null) sp.set("offset", String(params.offset));
+  if (params.limit != null) sp.set("limit", String(params.limit));
+  if (params.cache_status && params.cache_status !== "all") sp.set("cache_status", params.cache_status);
+  if (params.success && params.success !== "all") sp.set("success", params.success);
+  if (params.min_input_tokens != null) sp.set("min_input_tokens", String(params.min_input_tokens));
+  if (params.max_input_tokens != null) sp.set("max_input_tokens", String(params.max_input_tokens));
+  if (params.role && params.role !== "all") sp.set("role", params.role);
+  if (params.load_point) sp.set("load_point", params.load_point);
+  const qs = sp.toString();
+  return api<RunRequestsResponse>(
+    `/api/runs/${encodeURIComponent(runId)}/requests${qs ? `?${qs}` : ""}`,
+    { signal }
+  );
+}
+
+export function fetchRunRequestDetail(
+  runId: string,
+  requestId: string,
+  signal?: AbortSignal
+): Promise<RunRequestDetailResponse> {
+  return api<RunRequestDetailResponse>(
+    `/api/runs/${encodeURIComponent(runId)}/requests/${encodeURIComponent(requestId)}`,
+    { signal }
+  );
+}
+
+export function fetchTrend(
+  params: {
+    sessions: string[];
+    baseline?: string | null;
+    sort_by?: "input_order" | "time";
+    compare_mode?: "both" | "fixed_baseline" | "adjacent";
+    stat?: CompareStat;
+    max_throughput_drop_pct?: number | null;
+    max_ttft_increase_pct?: number | null;
+    max_accuracy_drop_pp?: number | null;
+    gpu_price_per_hour?: number | null;
+    currency?: string | null;
+  },
+  signal?: AbortSignal
+): Promise<TrendResponse> {
+  const sp = new URLSearchParams();
+  sp.set("sessions", params.sessions.join(","));
+  if (params.baseline) sp.set("baseline", params.baseline);
+  if (params.sort_by) sp.set("sort_by", params.sort_by);
+  if (params.compare_mode) sp.set("compare_mode", params.compare_mode);
+  if (params.stat) sp.set("stat", params.stat);
+  if (params.max_throughput_drop_pct != null) {
+    sp.set("max_throughput_drop_pct", String(params.max_throughput_drop_pct));
+  }
+  if (params.max_ttft_increase_pct != null) {
+    sp.set("max_ttft_increase_pct", String(params.max_ttft_increase_pct));
+  }
+  if (params.max_accuracy_drop_pp != null) {
+    sp.set("max_accuracy_drop_pp", String(params.max_accuracy_drop_pp));
+  }
+  if (params.gpu_price_per_hour != null) {
+    sp.set("gpu_price_per_hour", String(params.gpu_price_per_hour));
+  }
+  if (params.currency) sp.set("currency", params.currency);
+  return api<TrendResponse>(`/api/trend?${sp.toString()}`, { signal });
 }

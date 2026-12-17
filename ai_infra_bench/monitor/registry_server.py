@@ -67,8 +67,12 @@ _SESSION_DETAIL_ROUTE = re.compile(r"^/api/sessions/([^/]+)$")
 _JOB_DETAIL_ROUTE = re.compile(r"^/api/jobs/([^/]+)$")
 _JOB_CANCEL_ROUTE = re.compile(r"^/api/jobs/([^/]+)/cancel$")
 _RUN_DETAIL_ROUTE = re.compile(r"^/api/runs/([^/]+)$")
+_RUN_REQUESTS_ROUTE = re.compile(r"^/api/runs/([^/]+)/requests$")
+_RUN_REQUEST_DETAIL_ROUTE = re.compile(r"^/api/runs/([^/]+)/requests/([^/]+)$")
 _EVAL_DETAIL_ROUTE = re.compile(r"^/api/evals/([^/]+)$")
 _EVAL_CASES_ROUTE = re.compile(r"^/api/evals/([^/]+)/cases$")
+_BADCASE_SUITE_DETAIL_ROUTE = re.compile(r"^/api/badcases/([^/]+)$")
+_BADCASE_SUITE_CASES_ROUTE = re.compile(r"^/api/badcases/([^/]+)/cases$")
 
 _COMPARE_RULE_PARAMS = (
     "max_throughput_drop_pct",
@@ -540,6 +544,125 @@ class RegistryServer:
                     ),
                 }
 
+            def _handle_trend(self, params: Mapping[str, list[str]]) -> None:
+                raw_groups = params.get("sessions") or params.get("session_ids") or []
+                session_ids: list[str] = []
+                for chunk in raw_groups:
+                    for item in str(chunk).split(","):
+                        cleaned = item.strip()
+                        if cleaned:
+                            session_ids.append(cleaned)
+                if not session_ids:
+                    raise JobValidationError(
+                        "缺少必需的 sessions 参数（例如 sessions=sess_1,sess_2,sess_3）",
+                        code="missing_field",
+                        field="sessions",
+                    )
+
+                stat = (_first_param(params, "stat") or "p95").lower()
+                if stat not in {"mean", "p50", "p95", "p99"}:
+                    raise JobValidationError(
+                        f"不支持的统计口径 {stat!r}，可选: p95, p50, p99, mean",
+                        code="invalid_param",
+                        field="stat",
+                    )
+                sort_by = (_first_param(params, "sort_by") or "input_order").lower()
+                if sort_by not in {"input_order", "time"}:
+                    raise JobValidationError(
+                        f"不支持的 sort_by {sort_by!r}，可选: input_order, time",
+                        code="invalid_param",
+                        field="sort_by",
+                    )
+                compare_mode = (_first_param(params, "compare_mode") or "both").lower()
+                if compare_mode not in {"fixed_baseline", "adjacent", "both"}:
+                    raise JobValidationError(
+                        f"不支持的 compare_mode {compare_mode!r}，可选: both, fixed_baseline, adjacent",
+                        code="invalid_param",
+                        field="compare_mode",
+                    )
+
+                job_map: dict[str, str] = {}
+                for raw_jm in params.get("job_ids") or []:
+                    for pair in str(raw_jm).split(","):
+                        if ":" in pair:
+                            k, v = pair.split(":", 1)
+                            if k.strip() and v.strip():
+                                job_map[k.strip()] = v.strip()
+
+                rules: dict[str, float] = {}
+                for rname in _COMPARE_RULE_PARAMS:
+                    rval = _parse_float_param(params, rname)
+                    if rval is not None:
+                        if rval < 0:
+                            raise JobValidationError(
+                                f"阈值 {rname} 必须 >= 0",
+                                code="invalid_param",
+                                field=rname,
+                            )
+                        rules[rname] = rval
+
+                required_rounds = _parse_int_param(
+                    params, "required_rounds", default=None, min_value=1
+                )
+                gpu_price = _parse_float_param(params, "gpu_price_per_hour")
+                if gpu_price is not None and gpu_price < 0:
+                    raise JobValidationError(
+                        "gpu_price_per_hour 必须 >= 0",
+                        code="invalid_param",
+                        field="gpu_price_per_hour",
+                    )
+                gpu_count_override = _parse_int_param(
+                    params, "gpu_count_override", default=None, min_value=1
+                )
+                req_cases: list[str] = []
+                for raw_c in params.get("require_case_id") or []:
+                    for citem in str(raw_c).split(","):
+                        if citem.strip():
+                            req_cases.append(citem.strip())
+
+                from ai_infra_bench.trend.aggregator import (
+                    TrendError,
+                    build_trend_report,
+                    trend_versions_from_studio_sessions,
+                )
+
+                try:
+                    entries = trend_versions_from_studio_sessions(
+                        outer.store,
+                        session_ids,
+                        job_ids=job_map or None,
+                        expected_rounds=required_rounds,
+                    )
+                    report = build_trend_report(
+                        entries,
+                        baseline=_first_param(params, "baseline"),
+                        sort_by=sort_by,
+                        compare_mode=compare_mode,
+                        stat=stat,
+                        rules=rules or None,
+                        required_case_ids=req_cases or None,
+                        gpu_price_per_hour=gpu_price,
+                        currency=_first_param(params, "currency"),
+                        gpu_count_override=gpu_count_override,
+                        required_rounds=required_rounds,
+                        allow_different_repeat=_parse_bool_param(
+                            params, "allow_different_repeat", False
+                        ),
+                    )
+                except TrendError as exc:
+                    msg = str(exc)
+                    if "not found" in msg.lower():
+                        self._send_error_json(
+                            404, msg, code="session_not_found", field="sessions"
+                        )
+                    else:
+                        self._send_error_json(
+                            400, msg, code="invalid_param", field="sessions"
+                        )
+                    return
+
+                self._send_json(200, report)
+
             # -------------------- GET --------------------
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
@@ -577,6 +700,10 @@ class RegistryServer:
                                     "offline_export": True,
                                     "eval_logits": True,
                                     "eval_hidden_states": numpy_ok,
+                                    "badcase": True,
+                                    "stress": True,
+                                    "request_drilldown": True,
+                                    "trend": True,
                                     "prometheus": outer.prometheus_port is not None,
                                     "grafana": outer.grafana_port is not None,
                                     "auth_enabled": bool(outer._auth_tokens),
@@ -707,6 +834,72 @@ class RegistryServer:
                         else:
                             self._send_json(200, run)
                         return
+                    if match := _RUN_REQUESTS_ROUTE.fullmatch(route):
+                        rid = urllib.parse.unquote(match.group(1))
+                        sort_by = _first_param(params, "sort_by") or "e2e_ms"
+                        order = _first_param(params, "order") or "desc"
+                        offset = (
+                            _parse_int_param(params, "offset", default=0, min_value=0)
+                            or 0
+                        )
+                        limit = (
+                            _parse_int_param(
+                                params, "limit", default=50, min_value=1, max_value=500
+                            )
+                            or 50
+                        )
+                        min_in = _parse_int_param(
+                            params, "min_input_tokens", default=None, min_value=0
+                        )
+                        max_in = _parse_int_param(
+                            params, "max_input_tokens", default=None, min_value=0
+                        )
+                        cache_st = _first_param(params, "cache_status")
+                        raw_succ = _first_param(params, "success")
+                        succ_val: bool | None = (
+                            True
+                            if raw_succ == "true"
+                            else (False if raw_succ == "false" else None)
+                        )
+                        role_val = _first_param(params, "role")
+                        lp_val = _first_param(params, "load_point")
+                        res = outer.store.query_bench_run_requests(
+                            rid,
+                            sort_by=sort_by,
+                            order=order,
+                            offset=offset,
+                            limit=limit,
+                            min_input_tokens=min_in,
+                            max_input_tokens=max_in,
+                            cache_status=cache_st,
+                            success=succ_val,
+                            role=role_val,
+                            load_point=lp_val,
+                        )
+                        if res is None:
+                            self._send_error_json(
+                                404,
+                                f"性能记录不存在: {rid}",
+                                code="run_not_found",
+                                field="run_id",
+                            )
+                        else:
+                            self._send_json(200, res)
+                        return
+                    if match := _RUN_REQUEST_DETAIL_ROUTE.fullmatch(route):
+                        rid = urllib.parse.unquote(match.group(1))
+                        req_id = urllib.parse.unquote(match.group(2))
+                        detail = outer.store.get_bench_run_request_detail(rid, req_id)
+                        if detail is None:
+                            self._send_error_json(
+                                404,
+                                f"未找到请求明细: {rid}/{req_id}",
+                                code="request_not_found",
+                                field="request_id",
+                            )
+                        else:
+                            self._send_json(200, detail)
+                        return
                     if match := _EVAL_DETAIL_ROUTE.fullmatch(route):
                         eid = urllib.parse.unquote(match.group(1))
                         ev = outer.store.get_correctness_run(eid)
@@ -762,6 +955,9 @@ class RegistryServer:
                             code="invalid_param",
                             field="format",
                         )
+                    if route == "/api/trend":
+                        self._handle_trend(params)
+                        return
                     if match := _EVAL_CASES_ROUTE.fullmatch(route):
                         eid = urllib.parse.unquote(match.group(1))
                         limit = _parse_int_param(
@@ -801,6 +997,48 @@ class RegistryServer:
                             )
                         else:
                             self._send_json(200, cases_doc)
+                        return
+                    if route == "/api/badcases":
+                        if not self._require_scope("read"):
+                            return
+                        self._send_json(
+                            200, {"suites": outer.store.list_badcase_suites()}
+                        )
+                        return
+                    if match := _BADCASE_SUITE_DETAIL_ROUTE.fullmatch(route):
+                        if not self._require_scope("read"):
+                            return
+                        sid = urllib.parse.unquote(match.group(1))
+                        fmt = (_first_param(params, "format") or "json").lower()
+                        if fmt == "yaml":
+                            yaml_text = outer.store.export_badcase_suite_yaml(sid)
+                            if yaml_text is None:
+                                self._send_error_json(
+                                    404,
+                                    f"回归集不存在: {sid}",
+                                    code="badcase_suite_not_found",
+                                    field="suite_id",
+                                )
+                                return
+                            self._send_bytes(
+                                200,
+                                yaml_text.encode("utf-8"),
+                                "application/x-yaml; charset=utf-8",
+                                extra_headers={
+                                    "Content-Disposition": f'attachment; filename="{sid}.yaml"'
+                                },
+                            )
+                            return
+                        suite = outer.store.get_badcase_suite(sid)
+                        if suite is None:
+                            self._send_error_json(
+                                404,
+                                f"回归集不存在: {sid}",
+                                code="badcase_suite_not_found",
+                                field="suite_id",
+                            )
+                            return
+                        self._send_json(200, suite)
                         return
                     if route == "/api/events":
                         self._handle_sse()
@@ -842,6 +1080,78 @@ class RegistryServer:
                         if not self._require_scope("read"):
                             return
                         self._handle_validate_job()
+                    elif route == "/api/badcases":
+                        if not self._require_scope("execute"):
+                            return
+                        body = self._read_json_object()
+                        created = outer.store.create_badcase_suite(
+                            name=str(body.get("name") or ""),
+                            description=str(body.get("description") or ""),
+                            cases=body.get("cases"),
+                            badcase_yaml=body.get("badcase_yaml"),
+                            required_priorities=body.get("required_priorities"),
+                            required_case_ids=body.get("required_case_ids"),
+                            suite_id=body.get("suite_id"),
+                        )
+                        self._send_json(201, created)
+                    elif route == "/api/badcases/draft-from-case":
+                        if not self._require_scope("read"):
+                            return
+                        body = self._read_json_object()
+                        draft = outer.store.build_badcase_draft_from_case(
+                            eval_id=body.get("eval_id"),
+                            case_id=body.get("case_id"),
+                            raw_case=body.get("raw_case"),
+                        )
+                        self._send_json(200, draft)
+                    elif match := _BADCASE_SUITE_CASES_ROUTE.fullmatch(route):
+                        if not self._require_scope("execute"):
+                            return
+                        sid = urllib.parse.unquote(match.group(1))
+                        body = self._read_json_object()
+                        raw_cases = body.get("cases")
+                        if raw_cases is None and isinstance(body.get("case"), Mapping):
+                            raw_cases = [body["case"]]
+                        if not isinstance(raw_cases, list) or not raw_cases:
+                            raise JobValidationError(
+                                "需要非空 cases 数组或 case 对象",
+                                code="missing_field",
+                                field="cases",
+                            )
+                        updated, added_ids, updated_ids = (
+                            outer.store.add_cases_to_badcase_suite(sid, raw_cases)
+                        )
+                        self._send_json(
+                            200,
+                            {
+                                "suite": updated,
+                                "added_case_ids": added_ids,
+                                "updated_case_ids": updated_ids,
+                            },
+                        )
+                    elif match := _BADCASE_SUITE_DETAIL_ROUTE.fullmatch(route):
+                        if not self._require_scope("execute"):
+                            return
+                        sid = urllib.parse.unquote(match.group(1))
+                        body = self._read_json_object()
+                        updated = outer.store.update_badcase_suite(
+                            sid,
+                            name=body.get("name"),
+                            description=body.get("description"),
+                            cases=body.get("cases"),
+                            badcase_yaml=body.get("badcase_yaml"),
+                            required_priorities=body.get("required_priorities"),
+                            required_case_ids=body.get("required_case_ids"),
+                        )
+                        if updated is None:
+                            self._send_error_json(
+                                404,
+                                f"回归集不存在: {sid}",
+                                code="badcase_suite_not_found",
+                                field="suite_id",
+                            )
+                        else:
+                            self._send_json(200, updated)
                     elif route == "/api/jobs":
                         self._handle_create_job()
                     elif match := _JOB_CANCEL_ROUTE.fullmatch(route):
@@ -909,6 +1219,48 @@ class RegistryServer:
                 except ReloadError as error:
                     self._send_error_json(500, str(error), code="reload_failed")
 
+            def do_PUT(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                route = parsed.path.rstrip("/") or "/"
+                try:
+                    if match := _BADCASE_SUITE_DETAIL_ROUTE.fullmatch(route):
+                        if not self._require_scope("execute"):
+                            return
+                        sid = urllib.parse.unquote(match.group(1))
+                        body = self._read_json_object()
+                        updated = outer.store.update_badcase_suite(
+                            sid,
+                            name=body.get("name"),
+                            description=body.get("description"),
+                            cases=body.get("cases"),
+                            badcase_yaml=body.get("badcase_yaml"),
+                            required_priorities=body.get("required_priorities"),
+                            required_case_ids=body.get("required_case_ids"),
+                        )
+                        if updated is None:
+                            self._send_error_json(
+                                404,
+                                f"回归集不存在: {sid}",
+                                code="badcase_suite_not_found",
+                                field="suite_id",
+                            )
+                        else:
+                            self._send_json(200, updated)
+                    else:
+                        self._send_error_json(
+                            404, f"unknown endpoint: {route}", code="not_found"
+                        )
+                except StoreNotFoundError as error:
+                    self._send_error_json(
+                        404, str(error), code=error.code, field=error.field
+                    )
+                except JobValidationError as error:
+                    self._send_error_json(
+                        400, str(error), code=error.code, field=error.field
+                    )
+                except (ConfigurationError, ValueError, json.JSONDecodeError) as error:
+                    self._send_error_json(400, str(error), code="invalid_param")
+
             # -------------------- PATCH --------------------
             def do_PATCH(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
@@ -936,6 +1288,21 @@ class RegistryServer:
                 parsed = urllib.parse.urlsplit(self.path)
                 route = parsed.path.rstrip("/") or "/"
                 try:
+                    if match := _BADCASE_SUITE_DETAIL_ROUTE.fullmatch(route):
+                        if not self._require_scope("execute"):
+                            return
+                        sid = urllib.parse.unquote(match.group(1))
+                        deleted = outer.store.delete_badcase_suite(sid)
+                        if not deleted:
+                            self._send_error_json(
+                                404,
+                                f"回归集不存在: {sid}",
+                                code="badcase_suite_not_found",
+                                field="suite_id",
+                            )
+                        else:
+                            self._send_json(200, {"status": "ok", "deleted": sid})
+                        return
                     if not self._require_scope("admin"):
                         return
                     if route in {"/api/register", "/api/targets"}:

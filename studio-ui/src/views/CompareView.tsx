@@ -41,17 +41,33 @@ import {
   type MatchedLoadPoint,
   type MetricDelta,
   type PlatformInfo,
+  type RunRequestDetailResponse,
+  type RunRequestEvent,
+  type RunRequestsResponse,
   type ServiceSession,
 } from "../types";
 import { formatRuleNumber, type CompareTabId } from "../lib/urlState";
-import { buildCompareExportUrl, fetchJobs, fetchSessions } from "../lib/api";
+import {
+  buildCompareExportUrl,
+  fetchJobs,
+  fetchRunRequestDetail,
+  fetchRunRequests,
+  fetchSessions,
+} from "../lib/api";
 import { PagedListController } from "../lib/pagedQuery";
 import { cn, fmtNum, fmtPct, fmtTimestamp, formatDirectionLabel, shortId } from "../lib/utils";
 import { Button } from "../components/ui/button";
 import { Input, Label } from "../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
-import { Badge } from "../components/ui/sheet";
+import {
+  Badge,
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "../components/ui/sheet";
 import { CorrectnessTab } from "./CorrectnessTab";
 
 const AUTO_JOB_VALUE = "__auto__";
@@ -401,6 +417,105 @@ export function CompareView({
     }
     return matchedPoints[0];
   }, [matchedPoints, highlightedLoadKey]);
+
+  // A08 Request-level slow-request drilldown state
+  const [drillOpen, setDrillOpen] = React.useState(false);
+  const [drillRunId, setDrillRunId] = React.useState<string>("");
+  const [drillSortBy, setDrillSortBy] = React.useState<"e2e_ms" | "ttft_ms" | "max_chunk_gap_ms">("e2e_ms");
+  const [drillCacheFilter, setDrillCacheFilter] = React.useState<string>("all");
+  const [drillSuccessFilter, setDrillSuccessFilter] = React.useState<string>("all");
+  const [drillOffset, setDrillOffset] = React.useState<number>(0);
+  const [drillLoading, setDrillLoading] = React.useState<boolean>(false);
+  const [drillError, setDrillError] = React.useState<string | null>(null);
+  const [drillListData, setDrillListData] = React.useState<RunRequestsResponse | null>(null);
+  const [selectedReqId, setSelectedReqId] = React.useState<string | null>(null);
+  const [detailLoading, setDetailLoading] = React.useState<boolean>(false);
+  const [detailError, setDetailError] = React.useState<string | null>(null);
+  const [selectedReqDetail, setSelectedReqDetail] = React.useState<RunRequestDetailResponse | null>(null);
+  const drillLimit = 25;
+
+  const availableDrillRuns = React.useMemo(() => {
+    if (!activePoint) return [] as Array<{ runId: string; label: string }>;
+    const out: Array<{ runId: string; label: string }> = [];
+    (activePoint.candidate_run_ids || []).forEach((id, idx) => {
+      if (id) out.push({ runId: id, label: `候选 B · R${idx + 1} (${shortId(id, 14)})` });
+    });
+    (activePoint.baseline_run_ids || []).forEach((id, idx) => {
+      if (id) out.push({ runId: id, label: `基线 A · R${idx + 1} (${shortId(id, 14)})` });
+    });
+    return out;
+  }, [activePoint]);
+
+  const loadDrillList = React.useCallback(
+    async (
+      runId: string,
+      opts?: {
+        sortBy?: "e2e_ms" | "ttft_ms" | "max_chunk_gap_ms";
+        cacheStatus?: string;
+        success?: string;
+        offset?: number;
+      }
+    ) => {
+      if (!runId) return;
+      const effSort = opts?.sortBy ?? drillSortBy;
+      const effCache = opts?.cacheStatus ?? drillCacheFilter;
+      const effSucc = opts?.success ?? drillSuccessFilter;
+      const effOff = opts?.offset ?? drillOffset;
+      setDrillLoading(true);
+      setDrillError(null);
+      try {
+        const res = await fetchRunRequests(runId, {
+          sort_by: effSort,
+          order: "desc",
+          offset: effOff,
+          limit: drillLimit,
+          cache_status: effCache,
+          success: effSucc,
+        });
+        setDrillListData(res);
+      } catch (e: any) {
+        setDrillError(e?.message || "加载慢请求明细失败");
+        setDrillListData(null);
+      } finally {
+        setDrillLoading(false);
+      }
+    },
+    [drillSortBy, drillCacheFilter, drillSuccessFilter, drillOffset]
+  );
+
+  const openRequestDrilldown = React.useCallback(
+    (runId?: string) => {
+      const targetId =
+        runId ||
+        activePoint?.candidate_run_ids?.[0] ||
+        activePoint?.baseline_run_ids?.[0] ||
+        "";
+      if (!targetId) return;
+      setDrillRunId(targetId);
+      setDrillOffset(0);
+      setSelectedReqId(null);
+      setSelectedReqDetail(null);
+      setDetailError(null);
+      setDrillOpen(true);
+      void loadDrillList(targetId, { offset: 0 });
+    },
+    [activePoint, loadDrillList]
+  );
+
+  const openRequestDetail = React.useCallback(async (runId: string, reqId: string) => {
+    setSelectedReqId(reqId);
+    setDetailLoading(true);
+    setDetailError(null);
+    try {
+      const detail = await fetchRunRequestDetail(runId, reqId);
+      setSelectedReqDetail(detail);
+    } catch (e: any) {
+      setDetailError(e?.message || "加载单请求时间线失败");
+      setSelectedReqDetail(null);
+    } finally {
+      setDetailLoading(false);
+    }
+  }, []);
 
   // Separate Concurrency vs QPS chart data (NEVER merge different modes or workloads onto one axis!)
   const { concSweepData, qpsSweepData, kvSweepData } = React.useMemo(() => {
@@ -1352,14 +1467,27 @@ export function CompareView({
                     )}
                   </div>
 
-                  <Tabs value={statKey} onValueChange={(v) => onStatKeyChange(v as any)}>
-                    <TabsList aria-label="延迟分位数口径">
-                      <TabsTrigger value="p95">P95</TabsTrigger>
-                      <TabsTrigger value="p50">P50</TabsTrigger>
-                      <TabsTrigger value="p99">P99</TabsTrigger>
-                      <TabsTrigger value="mean">均值</TabsTrigger>
-                    </TabsList>
-                  </Tabs>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => openRequestDrilldown()}
+                      disabled={!availableDrillRuns.length}
+                      title="按 TTFT、E2E、chunk 间隔检索该负载点的慢请求与同时段服务遥测"
+                    >
+                      <Search className="w-3.5 h-3.5 mr-1" strokeWidth={1.75} aria-hidden="true" />
+                      请求下钻
+                    </Button>
+                    <Tabs value={statKey} onValueChange={(v) => onStatKeyChange(v as any)}>
+                      <TabsList aria-label="延迟分位数口径">
+                        <TabsTrigger value="p95">P95</TabsTrigger>
+                        <TabsTrigger value="p50">P50</TabsTrigger>
+                        <TabsTrigger value="p99">P99</TabsTrigger>
+                        <TabsTrigger value="mean">均值</TabsTrigger>
+                      </TabsList>
+                    </Tabs>
+                  </div>
                 </div>
 
                 {/* Quick Load-Point Pills when multiple matched points exist */}
@@ -1581,8 +1709,21 @@ export function CompareView({
                               {r.successful_requests ?? "—"} / {r.total_requests ?? "—"}
                             </td>
                             <td className="py-2 px-4 text-right tabular-mono">
-                              {r.kv_cache_peak_pct != null ? `${r.kv_cache_peak_pct}%` : "无遥测"}
-                              {r.max_waiting_reqs != null ? ` · wait=${r.max_waiting_reqs}` : ""}
+                              <span className="inline-flex items-center gap-2">
+                                <span>
+                                  {r.kv_cache_peak_pct != null ? `${r.kv_cache_peak_pct}%` : "无遥测"}
+                                  {r.max_waiting_reqs != null ? ` · wait=${r.max_waiting_reqs}` : ""}
+                                </span>
+                                {r.run_id && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openRequestDrilldown(r.run_id)}
+                                    className="text-[11px] font-semibold text-[var(--brand)] bg-transparent border-0 cursor-pointer p-0 underline-offset-2 hover:underline"
+                                  >
+                                    请求明细
+                                  </button>
+                                )}
+                              </span>
                             </td>
                           </tr>
                         ))}
@@ -2089,6 +2230,386 @@ export function CompareView({
           onJumpToLaunch={onJumpToLaunch}
         />
       )}
+
+      {/* A08 SLOW-REQUEST DRILLDOWN SHEET */}
+      <Sheet open={drillOpen} onOpenChange={setDrillOpen}>
+        <SheetContent side="right" className="max-w-3xl">
+          <SheetHeader>
+            <SheetTitle>请求级性能下钻 · {activePoint?.display_load_key || activePoint?.load_key || "当前负载点"}</SheetTitle>
+            <SheetDescription>
+              区分客户端排队等待、请求发出后 TTFT 与后续流式片段间隔，并叠加同时段服务端遥测窗口。
+            </SheetDescription>
+          </SheetHeader>
+          <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4 text-xs">
+            {/* Run & Filter Controls */}
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+              <div className="sm:col-span-2">
+                <Label className="mb-1 block">选择 Run</Label>
+                <Select
+                  value={drillRunId}
+                  onValueChange={(nextId) => {
+                    setDrillRunId(nextId);
+                    setDrillOffset(0);
+                    setSelectedReqId(null);
+                    setSelectedReqDetail(null);
+                    void loadDrillList(nextId, { offset: 0 });
+                  }}
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="选择一次运行" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {availableDrillRuns.map((item) => (
+                      <SelectItem key={item.runId} value={item.runId}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div>
+                <Label className="mb-1 block">排序指标</Label>
+                <Select
+                  value={drillSortBy}
+                  onValueChange={(val) => {
+                    const next = val as "e2e_ms" | "ttft_ms" | "max_chunk_gap_ms";
+                    setDrillSortBy(next);
+                    setDrillOffset(0);
+                    void loadDrillList(drillRunId, { sortBy: next, offset: 0 });
+                  }}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="e2e_ms">E2E 耗时</SelectItem>
+                    <SelectItem value="ttft_ms">TTFT</SelectItem>
+                    <SelectItem value="max_chunk_gap_ms">最大 Chunk 间隔</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div>
+                <Label className="mb-1 block">缓存 / 成功筛选</Label>
+                <div className="flex gap-1.5">
+                  <Select
+                    value={drillCacheFilter}
+                    onValueChange={(val) => {
+                      setDrillCacheFilter(val);
+                      setDrillOffset(0);
+                      void loadDrillList(drillRunId, { cacheStatus: val, offset: 0 });
+                    }}
+                  >
+                    <SelectTrigger className="flex-1">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">缓存:全部</SelectItem>
+                      <SelectItem value="hit">命中</SelectItem>
+                      <SelectItem value="miss">未命中</SelectItem>
+                      <SelectItem value="unknown">未知</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <Select
+                    value={drillSuccessFilter}
+                    onValueChange={(val) => {
+                      setDrillSuccessFilter(val);
+                      setDrillOffset(0);
+                      void loadDrillList(drillRunId, { success: val, offset: 0 });
+                    }}
+                  >
+                    <SelectTrigger className="flex-1">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">状态:全部</SelectItem>
+                      <SelectItem value="true">仅成功</SelectItem>
+                      <SelectItem value="false">仅失败</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+            </div>
+
+            {drillLoading && (
+              <div className="py-8 text-center text-[var(--text-muted)]">正在加载请求明细…</div>
+            )}
+
+            {drillError && (
+              <div className="rounded-[8px] border border-[var(--crimson)]/30 bg-[var(--crimson-soft)] px-3 py-2 text-[var(--crimson)]">
+                {drillError}
+              </div>
+            )}
+
+            {!drillLoading && !drillError && drillListData?.historical_no_details && (
+              <div className="rounded-[10px] border border-[var(--border)] bg-[var(--surface-subtle)] p-4 text-[var(--text-secondary)] space-y-1">
+                <div className="font-semibold text-[var(--text)]">历史运行无逐请求明细</div>
+                <div>{drillListData.message || "该运行未保存逐请求明细（历史运行或未开启明细采集），汇总指标仍保持有效。"}</div>
+              </div>
+            )}
+
+            {!drillLoading && !drillError && drillListData && !drillListData.historical_no_details && (
+              <>
+                {/* Group Summary Strip */}
+                <div className="rounded-[10px] border border-[var(--border)] bg-[var(--surface-subtle)]/60 p-3 grid grid-cols-2 sm:grid-cols-4 gap-2 tabular-nums">
+                  <div>
+                    <div className="text-[11px] text-[var(--text-muted)]">匹配样本量</div>
+                    <div className="font-semibold">
+                      {drillListData.total_matched ?? 0} / {drillListData.total_events ?? drillListData.total_matched ?? 0}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--text-muted)]">E2E P50 / P95</div>
+                    <div className="font-semibold tabular-mono">
+                      {fmtNum(drillListData.summary?.e2e_ms_p50, 1)} / {fmtNum(drillListData.summary?.e2e_ms_p95, 1)} ms
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--text-muted)]">缓存分布 (H / M / U)</div>
+                    <div className="font-semibold tabular-mono">
+                      {drillListData.groups?.cache_status?.hit?.count ?? 0} /{" "}
+                      {drillListData.groups?.cache_status?.miss?.count ?? 0} /{" "}
+                      {drillListData.groups?.cache_status?.unknown?.count ?? 0}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--text-muted)]">成功 / 失败</div>
+                    <div className="font-semibold tabular-mono">
+                      {drillListData.groups?.success?.true?.count ?? 0} /{" "}
+                      {drillListData.groups?.success?.false?.count ?? 0}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Paginated Request List */}
+                {(() => {
+                  const rows: RunRequestEvent[] = drillListData.items || drillListData.events || [];
+                  const totalMatched = drillListData.total_matched ?? drillListData.total ?? rows.length;
+                  return (
+                    <div className="rounded-[10px] border border-[var(--border)] overflow-x-auto">
+                      <table className="w-full border-collapse text-xs tabular-nums whitespace-nowrap">
+                        <thead className="bg-[var(--surface-subtle)] text-[var(--text-muted)] border-b border-[var(--border)]">
+                          <tr>
+                            <th scope="col" className="py-2 px-3 text-left">Request ID / 角色</th>
+                            <th scope="col" className="py-2 px-2 text-right">输入/输出</th>
+                            <th scope="col" className="py-2 px-2 text-center">缓存</th>
+                            <th scope="col" className="py-2 px-2 text-right">排队</th>
+                            <th scope="col" className="py-2 px-2 text-right">TTFT</th>
+                            <th scope="col" className="py-2 px-2 text-right">E2E</th>
+                            <th scope="col" className="py-2 px-2 text-right">最大间隔</th>
+                            <th scope="col" className="py-2 px-3 text-center">状态</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[var(--border)]">
+                          {rows.map((ev) => {
+                            const isSel = selectedReqId === ev.request_id;
+                            return (
+                              <tr
+                                key={ev.request_id}
+                                onClick={() => void openRequestDetail(drillRunId, ev.request_id)}
+                                className={cn(
+                                  "cursor-pointer transition-colors hover:bg-[var(--surface-subtle)]",
+                                  isSel && "bg-[var(--brand-soft)]/50"
+                                )}
+                              >
+                                <td className="py-2 px-3 font-medium">
+                                  <span className="tabular-mono">{shortId(ev.request_id, 18)}</span>
+                                  {ev.role && ev.role !== "background" && (
+                                    <Badge tone="neutral" className="ml-1.5">{ev.role}</Badge>
+                                  )}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-mono">
+                                  {ev.prompt_tokens ?? "—"} / {ev.completion_tokens ?? "—"}
+                                </td>
+                                <td className="py-2 px-2 text-center">
+                                  <Badge
+                                    tone={
+                                      ev.cache_status === "hit"
+                                        ? "success"
+                                        : ev.cache_status === "miss"
+                                        ? "warning"
+                                        : "neutral"
+                                    }
+                                  >
+                                    {ev.cache_status || "unknown"}
+                                  </Badge>
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-mono">
+                                  {ev.queue_wait_ms != null ? `${fmtNum(ev.queue_wait_ms, 1)} ms` : "—"}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-mono">
+                                  {ev.ttft_ms != null ? `${fmtNum(ev.ttft_ms, 1)} ms` : "—"}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-mono font-semibold">
+                                  {ev.e2e_ms != null ? `${fmtNum(ev.e2e_ms, 1)} ms` : "—"}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-mono">
+                                  {ev.max_chunk_gap_ms != null ? `${fmtNum(ev.max_chunk_gap_ms, 1)} ms` : "—"}
+                                </td>
+                                <td className="py-2 px-3 text-center">
+                                  <Badge tone={ev.success ? "success" : "danger"}>
+                                    {ev.success ? "OK" : ev.error_category || "ERR"}
+                                  </Badge>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                          {rows.length === 0 && (
+                            <tr>
+                              <td colSpan={8} className="py-6 text-center text-[var(--text-muted)]">
+                                当前筛选条件下无匹配请求
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                      <div className="px-3 py-2 border-t border-[var(--border)] bg-[var(--surface-subtle)]/40 flex items-center justify-between">
+                        <span className="text-[var(--text-muted)] tabular-mono">
+                          第 {drillOffset + 1}–{drillOffset + rows.length} 条 / 共 {totalMatched} 条
+                        </span>
+                        <div className="flex gap-1.5">
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={drillOffset <= 0 || drillLoading}
+                            onClick={() => {
+                              const nextOff = Math.max(0, drillOffset - drillLimit);
+                              setDrillOffset(nextOff);
+                              void loadDrillList(drillRunId, { offset: nextOff });
+                            }}
+                          >
+                            上一页
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={!drillListData.has_more || drillLoading}
+                            onClick={() => {
+                              const nextOff = drillOffset + drillLimit;
+                              setDrillOffset(nextOff);
+                              void loadDrillList(drillRunId, { offset: nextOff });
+                            }}
+                          >
+                            下一页
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Single Request Phase Timeline & Server Telemetry Alignment */}
+                {selectedReqId && (
+                  <div className="rounded-[10px] border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold text-[var(--text)]">
+                        单请求时间线 · <span className="tabular-mono">{selectedReqId}</span>
+                      </div>
+                      {selectedReqDetail && (
+                        <Badge tone={selectedReqDetail.success ? "success" : "danger"}>
+                          {selectedReqDetail.success ? "成功" : `失败 (${selectedReqDetail.error_category || "error"})`}
+                        </Badge>
+                      )}
+                    </div>
+
+                    {detailLoading && <div className="text-[var(--text-muted)]">加载时间线细节…</div>}
+                    {detailError && <div className="text-[var(--crimson)]">{detailError}</div>}
+
+                    {selectedReqDetail && !detailLoading && (
+                      <>
+                        {/* Split Client Scheduling Wait vs In-Flight TTFT vs Streaming Decode */}
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          <div className="rounded-[8px] border border-[var(--border)] p-2.5">
+                            <div className="text-[11px] text-[var(--text-muted)]">客户端调度等待</div>
+                            <div className="font-bold tabular-mono mt-0.5">
+                              {selectedReqDetail.phases?.queue_wait_ms != null
+                                ? `${fmtNum(selectedReqDetail.phases.queue_wait_ms, 2)} ms`
+                                : "—"}
+                            </div>
+                          </div>
+                          <div className="rounded-[8px] border border-[var(--border)] p-2.5">
+                            <div className="text-[11px] text-[var(--text-muted)]">发出后 TTFT</div>
+                            <div className="font-bold tabular-mono mt-0.5">
+                              {selectedReqDetail.phases?.ttft_ms != null
+                                ? `${fmtNum(selectedReqDetail.phases.ttft_ms, 2)} ms`
+                                : "—"}
+                            </div>
+                          </div>
+                          <div className="rounded-[8px] border border-[var(--border)] p-2.5">
+                            <div className="text-[11px] text-[var(--text-muted)]">后续流式解码</div>
+                            <div className="font-bold tabular-mono mt-0.5">
+                              {selectedReqDetail.phases?.decode_ms != null
+                                ? `${fmtNum(selectedReqDetail.phases.decode_ms, 2)} ms`
+                                : "—"}
+                            </div>
+                          </div>
+                          <div className="rounded-[8px] border border-[var(--border)] p-2.5">
+                            <div className="text-[11px] text-[var(--text-muted)]">最大片段间隔</div>
+                            <div className="font-bold tabular-mono mt-0.5">
+                              {selectedReqDetail.phases?.max_chunk_gap_ms != null
+                                ? `${fmtNum(selectedReqDetail.phases.max_chunk_gap_ms, 2)} ms`
+                                : "—"}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Timeline / Non-Streaming / Failed Note & SSE Multi-Token Disclaimer */}
+                        <div className="rounded-[8px] bg-[var(--surface-subtle)] px-3 py-2 text-[var(--text-secondary)] space-y-1">
+                          <div>{selectedReqDetail.chunk_timeline?.note || selectedReqDetail.timeline_note}</div>
+                          <div className="text-[11px] text-[var(--text-muted)]">
+                            注：SSE 单个片段可能包含多个 token；未开启逐片段捕获或缺少逐 token 数据时仅展示整体指标或片段间隔。
+                          </div>
+                          {selectedReqDetail.chunk_timeline?.captured &&
+                            selectedReqDetail.chunk_timeline.gaps_ms.length > 0 && (
+                              <div className="text-[11px] tabular-mono pt-1 overflow-x-auto">
+                                Chunk 间隔序列 (ms):{" "}
+                                {selectedReqDetail.chunk_timeline.gaps_ms
+                                  .slice(0, 30)
+                                  .map((g) => fmtNum(g, 1))
+                                  .join(", ")}
+                                {selectedReqDetail.chunk_timeline.gaps_ms.length > 30
+                                  ? ` … (+${selectedReqDetail.chunk_timeline.gaps_ms.length - 30} more)`
+                                  : ""}
+                              </div>
+                            )}
+                        </div>
+
+                        {/* Aligned Server Telemetry */}
+                        <div className="rounded-[8px] border border-[var(--border)] p-3 space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold">同时段服务端遥测对齐</span>
+                            <Badge
+                              tone={
+                                selectedReqDetail.telemetry?.alignment_status === "aligned"
+                                  ? "success"
+                                  : "warning"
+                              }
+                            >
+                              {selectedReqDetail.telemetry?.alignment_status || "unknown"}
+                            </Badge>
+                          </div>
+                          <div className="text-[var(--text-secondary)]">
+                            {selectedReqDetail.telemetry?.message ||
+                              `窗口内采样点数: ${selectedReqDetail.telemetry?.sample_count ?? 0}`}
+                          </div>
+                          {(selectedReqDetail.telemetry?.sample_count ?? 0) > 0 && (
+                            <div className="text-[11px] tabular-mono text-[var(--text-muted)]">
+                              KV 峰值: {fmtNum(selectedReqDetail.telemetry?.summary?.kv_cache_peak_pct, 1)}% · 最大等待队列:{" "}
+                              {selectedReqDetail.telemetry?.summary?.max_waiting_reqs ?? "—"} · 采样点:{" "}
+                              {selectedReqDetail.telemetry?.sample_count}
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

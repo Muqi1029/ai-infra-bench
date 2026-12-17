@@ -73,6 +73,46 @@ _COMMANDS: dict[str, SubcommandSpec] = {
         "ai_infra_bench.correctness.hidden_states:main",
         "Evaluate hidden states",
     ),
+    "badcase": SubcommandSpec(
+        "ai_infra_bench.badcase.cli:main",
+        "Run custom badcase regression assertions",
+    ),
+    "flaky": SubcommandSpec(
+        "ai_infra_bench.badcase.flaky_cli:main",
+        "Measure determinism, token drift, and flaky failure rates across repeated attempts",
+    ),
+    "specialty": SubcommandSpec(
+        "ai_infra_bench.specialty.cli:main",
+        "Run built-in inference engine specialty checks (cache, boundary, spec, streaming, cancel, tokenizer)",
+    ),
+    "stress": SubcommandSpec(
+        "ai_infra_bench.stress.cli:main",
+        "Run coordinated background load with periodic correctness probes",
+    ),
+    "replay": SubcommandSpec(
+        "ai_infra_bench.replay.cli:main",
+        "Replay timestamped OpenAI-compatible traffic traces preserving sessions and stream modes",
+    ),
+    "soak": SubcommandSpec(
+        "ai_infra_bench.soak.cli:main",
+        "Run long-duration soak stability and post-burst recovery tests",
+    ),
+    "trend": SubcommandSpec(
+        "ai_infra_bench.trend.cli:main",
+        "Compare multi-version historical performance, correctness, and GPU cost trends",
+    ),
+    "bisect": SubcommandSpec(
+        "ai_infra_bench.bisect.cli:main",
+        "Automatically locate the first regressing version or Git commit",
+    ),
+    "tune": SubcommandSpec(
+        "ai_infra_bench.tune.cli:main",
+        "Search server configurations within correctness, latency, and budget constraints",
+    ),
+    "minimize": SubcommandSpec(
+        "ai_infra_bench.badcase.minimize_cli:main",
+        "Automatically minimize failing badcases to minimal reproducible YAML",
+    ),
     "monitor": SubcommandSpec(
         "ai_infra_bench.monitor.cli:main",
         "Run real-time monitoring, auto-registration, and Benchmark Studio",

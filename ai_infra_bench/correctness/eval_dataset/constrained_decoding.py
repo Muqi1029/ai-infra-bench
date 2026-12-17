@@ -72,7 +72,7 @@ def check_function(function) -> bool:
     try:
         args = json.loads(function["arguments"])
     except json.decoder.JSONDecodeError:
-        logger.error(f"Failed to loads: {function["arguments"]}")
+        logger.error(f"Failed to loads: {function['arguments']}")
         return False
 
     if args["name_"] != "Muqi Li" or args["_age"] != 24:
@@ -112,7 +112,7 @@ def check_answer(response_body, mode: str, is_thinking: bool) -> bool:
                 return False
             return True
         except Exception:
-            logger.error(f"Failed to loads: {message.get("content")}")
+            logger.error(f"Failed to loads: {message.get('content')}")
             return False
     else:
         raise ValueError(f"{mode=} is not supported")

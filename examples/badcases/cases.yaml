@@ -1,0 +1,24 @@
+version: 1
+name: demo-badcases
+cases:
+  - case_id: tool-01
+    priority: P0
+    tags: [tool, streaming]
+    stream: true
+    payload_path: ./tool.json
+    assert:
+      tool_name: get_weather
+      tool_arguments:
+        city: 上海
+      finish_reason: tool_calls
+
+  - case_id: answer-01
+    priority: P1
+    payload:
+      messages:
+        - role: user
+          content: "只输出 6 × 7 的结果"
+      temperature: 0
+    assert:
+      exact: "42"
+      no_repetition: true

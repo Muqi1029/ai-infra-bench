@@ -3,7 +3,7 @@
 export const MANUAL_TARGET_VALUE = "__manual__";
 
 export type LoadMode = "concurrency" | "qps";
-export type QuickPresetId = "perf" | "correctness" | "combined" | "custom";
+export type QuickPresetId = "perf" | "correctness" | "combined" | "stress" | "custom";
 
 export interface LaunchTargetPreset {
   onlineTarget: string;
@@ -26,6 +26,7 @@ export interface LaunchFormState {
   enableLogits: boolean;
   enableHidden: boolean;
   enableSlo: boolean;
+  enableStress: boolean;
   // Bench
   loadMode: LoadMode;
   bDataset: string;
@@ -67,6 +68,13 @@ export interface LaunchFormState {
   sloNumReq: string;
   sloWarmup: string;
   sloTtft: string;
+  // Stress + probes
+  stressConcurrency: string;
+  stressDuration: string;
+  stressProbeInterval: string;
+  stressProbeConcurrency: string;
+  stressSpecialtyGroups: string[];
+  stressCasesYaml: string;
   // Optional transient runtime credential (never stored when reusing config!)
   apiKey: string;
   // Optional YAML suite mode
@@ -87,6 +95,7 @@ export function createDefaultLaunchForm(): LaunchFormState {
     enableLogits: false,
     enableHidden: false,
     enableSlo: false,
+    enableStress: false,
     loadMode: "concurrency",
     bDataset: "random",
     bWorkloadName: "",
@@ -124,6 +133,12 @@ export function createDefaultLaunchForm(): LaunchFormState {
     sloNumReq: "50",
     sloWarmup: "3",
     sloTtft: "800",
+    stressConcurrency: "1 8",
+    stressDuration: "30s",
+    stressProbeInterval: "5s",
+    stressProbeConcurrency: "1",
+    stressSpecialtyGroups: ["long_context_boundary", "streaming_thinking_tools"],
+    stressCasesYaml: "",
     apiKey: "",
     yamlMode: false,
     yamlText: "",
@@ -154,6 +169,7 @@ export function applyQuickPreset(
       enableLogits: false,
       enableHidden: false,
       enableSlo: false,
+      enableStress: false,
     };
   }
   if (preset === "correctness") {
@@ -167,6 +183,7 @@ export function applyQuickPreset(
       enableLogits: false,
       enableHidden: false,
       enableSlo: false,
+      enableStress: false,
     };
   }
   if (preset === "combined") {
@@ -179,6 +196,20 @@ export function applyQuickPreset(
       enableLogits: false,
       enableHidden: false,
       enableSlo: false,
+      enableStress: false,
+    };
+  }
+  if (preset === "stress") {
+    return {
+      ...prev,
+      ...clearPreserved,
+      yamlMode: false,
+      enableBench: false,
+      enableEvalDs: false,
+      enableLogits: false,
+      enableHidden: false,
+      enableSlo: false,
+      enableStress: true,
     };
   }
   return prev;
@@ -191,7 +222,8 @@ export function detectActivePreset(form: LaunchFormState): QuickPresetId {
     !form.enableEvalDs &&
     !form.enableLogits &&
     !form.enableHidden &&
-    !form.enableSlo
+    !form.enableSlo &&
+    !form.enableStress
   ) {
     return "perf";
   }
@@ -200,7 +232,8 @@ export function detectActivePreset(form: LaunchFormState): QuickPresetId {
     form.enableEvalDs &&
     !form.enableLogits &&
     !form.enableHidden &&
-    !form.enableSlo
+    !form.enableSlo &&
+    !form.enableStress
   ) {
     return "correctness";
   }
@@ -209,9 +242,20 @@ export function detectActivePreset(form: LaunchFormState): QuickPresetId {
     form.enableEvalDs &&
     !form.enableLogits &&
     !form.enableHidden &&
-    !form.enableSlo
+    !form.enableSlo &&
+    !form.enableStress
   ) {
     return "combined";
+  }
+  if (
+    !form.enableBench &&
+    !form.enableEvalDs &&
+    !form.enableLogits &&
+    !form.enableHidden &&
+    !form.enableSlo &&
+    form.enableStress
+  ) {
+    return "stress";
   }
   return "custom";
 }
@@ -707,12 +751,57 @@ export function buildJobSubmission(
     }
   }
 
+  if (form.enableStress) {
+    const mcTokens = form.stressConcurrency
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const mcVals: number[] = [];
+    for (const tok of mcTokens) {
+      const parsed = parseStrictInt(tok, { min: 1 });
+      if (!parsed.ok || parsed.value === null) {
+        addError("stress-concurrency", `并发档位无效: ${tok}`);
+        break;
+      }
+      mcVals.push(parsed.value);
+    }
+    if (!mcVals.length) {
+      addError("stress-concurrency", "请至少输入一个并发档位（例如 1 8）");
+    }
+    const probeConc = parseStrictInt(form.stressProbeConcurrency, { min: 1 });
+    if (!probeConc.ok) addError("stress-probe-conc", probeConc.error);
+    if (!form.stressDuration.trim()) addError("stress-duration", "请填写每档持续时长（如 30s、5m）");
+    if (!form.stressProbeInterval.trim()) addError("stress-probe-interval", "请填写探测间隔（如 5s）");
+    if (!form.stressSpecialtyGroups.length && !form.stressCasesYaml.trim()) {
+      addError("stress-cases-yaml", "请选择内置探测组或粘贴 Badcase YAML");
+    }
+    if (probeConc.ok && !errors["stress-concurrency"] && !errors["stress-probe-conc"] && !errors["stress-duration"] && !errors["stress-probe-interval"] && !errors["stress-cases-yaml"]) {
+      steps.push({
+        type: "stress",
+        params: {
+          model,
+          max_concurrency: mcVals,
+          duration: form.stressDuration.trim(),
+          probe_interval: form.stressProbeInterval.trim(),
+          probe_concurrency: probeConc.value,
+          ...(form.stressSpecialtyGroups.length ? { specialty_groups: form.stressSpecialtyGroups } : {}),
+          ...(form.stressCasesYaml.trim() ? { badcase_yaml: form.stressCasesYaml } : {}),
+          ...(form.apiKey.trim() ? { api_key: form.apiKey.trim() } : {}),
+        },
+      });
+      previewLines.push(
+        `带压正确性探测 · 并发=[${mcVals.join(", ")}] · 时长=${form.stressDuration.trim()} · 探测间隔=${form.stressProbeInterval.trim()}`
+      );
+    }
+  }
+
   if (
     !form.enableBench &&
     !form.enableEvalDs &&
     !form.enableLogits &&
     !form.enableHidden &&
-    !form.enableSlo
+    !form.enableSlo &&
+    !form.enableStress
   ) {
     addError("suite-switches", "请至少开启一项测试能力");
   }
@@ -745,7 +834,7 @@ export function buildJobSubmission(
   };
 }
 
-const SIMPLE_FORM_STEP_ORDER = ["eval_logits", "eval_hidden_states", "eval_dataset", "bench", "slo"];
+const SIMPLE_FORM_STEP_ORDER = ["eval_logits", "eval_hidden_states", "eval_dataset", "bench", "slo", "stress"];
 const SIMPLE_BENCH_DATASETS = new Set(["random", "gsm8k", "gpqa", "sharegpt"]);
 const SIMPLE_EVAL_DATASETS = new Set(["gsm8k", "gpqa", "aime25", "constrained_decoding"]);
 
@@ -1021,6 +1110,20 @@ export function buildRedactedCliSnippet(
       p.max_concurrency != null ? `--max-concurrency ${p.max_concurrency}` : "",
       p.repeat && p.repeat > 1 ? `--repeat ${p.repeat}` : "",
       `--report-to ${origin}`,
+    ].filter(Boolean);
+    return parts.join(" ");
+  }
+  if (jtype === "stress") {
+    const parts = [
+      "aib stress",
+      `--base-url ${baseUrl}`,
+      p.model ? `--model ${p.model}` : "",
+      Array.isArray(p.max_concurrency) ? `--max-concurrency ${p.max_concurrency.join(" ")}` : "",
+      p.duration ? `--duration ${p.duration}` : "",
+      p.probe_interval ? `--probe-interval ${p.probe_interval}` : "",
+      Array.isArray(p.specialty_groups) && p.specialty_groups.length
+        ? `--specialty-groups ${p.specialty_groups.join(" ")}`
+        : "",
     ].filter(Boolean);
     return parts.join(" ");
   }

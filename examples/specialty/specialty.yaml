@@ -1,0 +1,31 @@
+# Example specialty configuration for Task A02 (Built-in Engine Specialty Suite)
+base_url: http://127.0.0.1:30000
+groups:
+  - prefix_cache
+  - batch_invariance
+  - long_context_boundary
+  - streaming_thinking_tools
+  - cancel_recovery
+  - tokenizer
+
+seed: 42
+batch_size: 4
+top_logprobs: 3
+rtol: 0.0
+atol: 0.01
+
+boundary:
+  thresholds: [128, 256, 4096]
+  mode: prompt
+  output_budget: 16
+  template_overhead_tokens: 0
+
+speculative:
+  mode: deterministic
+  samples: 8
+  length_diff_tol: 5.0
+  tvd_tol: 0.35
+  jsd_tol: 0.25
+
+cancel_settle_s: 0.15
+kv_tol_pct: 5.0

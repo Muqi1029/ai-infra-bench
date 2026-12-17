@@ -1,0 +1,4 @@
+{"messages": [{"role": "user", "content": "Summarize the KV cache paging architecture in 2 sentences."}], "max_tokens": 32, "temperature": 0}
+{"messages": [{"role": "user", "content": "Explain why continuous batching improves GPU utilization."}], "max_tokens": 32, "temperature": 0}
+{"messages": [{"role": "user", "content": "Describe prefix caching trade-offs for multi-turn chat."}], "max_tokens": 32, "temperature": 0}
+{"messages": [{"role": "user", "content": "List three metrics used to monitor LLM serving latency."}], "max_tokens": 32, "temperature": 0}

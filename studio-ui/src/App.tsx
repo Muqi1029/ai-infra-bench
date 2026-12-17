@@ -1192,6 +1192,14 @@ export function App() {
               }
             }}
             onDeleteSession={handleRequestDeleteSession}
+            onJumpToComparePair={(baseSid, candSid, baseJobId, candJobId) => {
+              setBaseSessionId(baseSid);
+              setCandSessionId(candSid);
+              setBaselineJobId(baseJobId ?? null);
+              setCandidateJobId(candJobId ?? null);
+              setMissingRecordNotice(null);
+              setView("compare");
+            }}
             onJumpToLaunch={() => setView("launch")}
           />
         )}

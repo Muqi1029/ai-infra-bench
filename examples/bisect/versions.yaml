@@ -1,0 +1,45 @@
+# Ordered version manifest for `aib bisect` (A10).
+# Versions are listed in publication order from known-good (index 0) to known-bad (index -1).
+# Replace `result_path` with your real JSONL result files/directories, or use `base_url`
+# / `service_cmd` with `--suite examples/suite.yaml`.
+
+verify_mode: auto
+rules:
+  max_throughput_drop_pct: 5.0
+  max_ttft_increase_pct: 15.0
+
+versions:
+  - id: v1.0.0
+    label: v1.0.0 (known-good)
+    result_path: ./results/v1.0.0.jsonl
+    metadata:
+      commit: "1000001"
+  - id: v1.1.0
+    result_path: ./results/v1.1.0.jsonl
+    metadata:
+      commit: "1000002"
+  - id: v1.2.0
+    result_path: ./results/v1.2.0.jsonl
+    metadata:
+      commit: "1000003"
+  - id: v1.3.0
+    result_path: ./results/v1.3.0.jsonl
+    metadata:
+      commit: "1000004"
+  - id: v1.4.0
+    result_path: ./results/v1.4.0.jsonl
+    metadata:
+      commit: "1000005"
+  - id: v1.5.0
+    result_path: ./results/v1.5.0.jsonl
+    metadata:
+      commit: "1000006"
+  - id: v1.6.0
+    result_path: ./results/v1.6.0.jsonl
+    metadata:
+      commit: "1000007"
+  - id: v1.7.0
+    label: v1.7.0 (known-bad)
+    result_path: ./results/v1.7.0.jsonl
+    metadata:
+      commit: "1000008"

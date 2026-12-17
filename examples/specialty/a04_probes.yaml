@@ -1,0 +1,12 @@
+# Load-safe / A04-compatible specialty groups only
+base_url: http://127.0.0.1:30000
+groups:
+  - long_context_boundary
+  - streaming_thinking_tools
+  - tokenizer
+
+seed: 42
+boundary:
+  thresholds: [128, 256, 4096]
+  mode: prompt
+  output_budget: 16

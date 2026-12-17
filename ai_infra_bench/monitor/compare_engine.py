@@ -2004,7 +2004,7 @@ def _compare_correctness_runs(
     ) -> dict[tuple[Any, ...], dict[str, Any]]:
         grouped: dict[tuple[str, str, str], dict[str, list[Mapping[str, Any]]]] = {}
         for ev in evals:
-            if ev.get("eval_type") == "dataset":
+            if ev.get("eval_type") in {"dataset", "badcase"}:
                 continue
             snap = ev.get("config_snapshot") or {}
             summ = ev.get("summary") or {}
@@ -2824,6 +2824,172 @@ def _compare_correctness_runs(
             }
         )
 
+    # Badcase regression checks (reusing ai_infra_bench.badcase.runner.compare_badcase_runs!)
+    b_bc_map: dict[str, list[Mapping[str, Any]]] = {}
+    c_bc_map: dict[str, list[Mapping[str, Any]]] = {}
+    for ev in b_evals:
+        if ev.get("eval_type") == "badcase":
+            b_bc_map.setdefault(str(ev.get("suite_name") or "badcases"), []).append(ev)
+    for ev in c_evals:
+        if ev.get("eval_type") == "badcase":
+            c_bc_map.setdefault(str(ev.get("suite_name") or "badcases"), []).append(ev)
+
+    if b_bc_map or c_bc_map:
+        from ai_infra_bench.badcase.runner import compare_badcase_runs
+
+        def _bc_side_records(
+            eval_list: Sequence[Mapping[str, Any]],
+            sname: str,
+        ) -> tuple[list[dict[str, Any]], list[str]]:
+            recs: list[dict[str, Any]] = []
+            extra_reasons: list[str] = []
+            by_job: dict[str, list[Mapping[str, Any]]] = {}
+            for e in eval_list:
+                by_job.setdefault(str(e.get("job_id") or "__ingested__"), []).append(e)
+            ordered_jobs = sorted(
+                by_job.items(),
+                key=lambda kv: (
+                    max((_finite(x.get("created_at")) or 0.0) for x in kv[1]),
+                    kv[0],
+                ),
+                reverse=True,
+            )
+            chosen_evals = ordered_jobs[0][1]
+            for ev in chosen_evals:
+                summ = ev.get("summary") or {}
+                recs.append(
+                    {
+                        "workload": {"name": sname},
+                        "summary": {
+                            "expected_manifest": summ.get("expected_manifest"),
+                        },
+                        "_cases_file_missing": bool(ev.get("cases_file_missing")),
+                    }
+                )
+                if ev.get("status") in {"partial", "error", "incomplete"}:
+                    extra_reasons.append(
+                        f"{sname}: status={ev.get('status')} ({ev.get('incomplete_reason') or 'incomplete'})"
+                    )
+                if (
+                    not ev.get("cases_file_missing")
+                    and cases_loader is not None
+                    and ev.get("eval_id")
+                ):
+                    for crow in cases_loader(str(ev["eval_id"])):
+                        recs.append(dict(crow))
+            return recs, extra_reasons
+
+        all_bc_names = sorted(set(b_bc_map) | set(c_bc_map))
+        for sname in all_bc_names:
+            b_list = b_bc_map.get(sname) or []
+            c_list = c_bc_map.get(sname) or []
+            if b_list and c_list:
+                b_recs, b_extra = _bc_side_records(b_list, sname)
+                c_recs, c_extra = _bc_side_records(c_list, sname)
+                bc_res = compare_badcase_runs(b_recs, c_recs, fail_on_regression=False)
+                inc_reasons = list(bc_res.get("incomplete_reasons") or [])
+                for er in (*b_extra, *c_extra):
+                    if er not in inc_reasons:
+                        inc_reasons.append(er)
+                b_ev = b_list[-1]
+                c_ev = c_list[-1]
+                if inc_reasons:
+                    item_status = "incomplete"
+                    item_passed = None
+                else:
+                    item_status = "ok"
+                    item_passed = bc_res.get("passed")
+                items.append(
+                    {
+                        "eval_type": "badcase",
+                        "suite_name": sname,
+                        "baseline_eval_id": b_ev.get("eval_id"),
+                        "candidate_eval_id": c_ev.get("eval_id"),
+                        "baseline_job_id": b_ev.get("job_id"),
+                        "candidate_job_id": c_ev.get("job_id"),
+                        "status": item_status,
+                        "comparable": len(inc_reasons) == 0,
+                        "passed": item_passed,
+                        "standalone_passed": c_ev.get("passed"),
+                        "incomplete_reason": (
+                            "; ".join(inc_reasons) if inc_reasons else None
+                        ),
+                        "_item_incomplete_reasons": inc_reasons,
+                        "baseline_accuracy": bc_res.get("baseline_accuracy"),
+                        "candidate_accuracy": bc_res.get("candidate_accuracy"),
+                        "required_failures": list(
+                            bc_res.get("required_failures") or []
+                        ),
+                        "non_required_regressions": list(
+                            bc_res.get("non_required_regressions") or []
+                        ),
+                        "baseline_passed": b_ev.get("passed"),
+                        "candidate_passed": c_ev.get("passed"),
+                        "summary": bc_res,
+                    }
+                )
+            else:
+                only_side = "baseline" if b_list else "candidate"
+                ev_only = (b_list or c_list)[-1]
+                reason = (
+                    f"Badcase 回归集 {sname} 仅存在于基线会话"
+                    if b_list
+                    else f"Badcase 回归集 {sname} 仅存在于候选会话"
+                )
+                items.append(
+                    {
+                        "eval_type": "badcase",
+                        "suite_name": sname,
+                        "baseline_eval_id": ev_only.get("eval_id") if b_list else None,
+                        "candidate_eval_id": ev_only.get("eval_id") if c_list else None,
+                        "baseline_job_id": ev_only.get("job_id") if b_list else None,
+                        "candidate_job_id": ev_only.get("job_id") if c_list else None,
+                        "status": ev_only.get("status") or "ok",
+                        "comparable": False,
+                        "passed": (
+                            None if not single_execution else ev_only.get("passed")
+                        ),
+                        "standalone_passed": ev_only.get("passed"),
+                        "incomplete_reason": (
+                            reason
+                            if not single_execution
+                            else ev_only.get("incomplete_reason")
+                        ),
+                        "_item_incomplete_reasons": (
+                            [] if single_execution else [reason]
+                        ),
+                        "baseline_accuracy": (
+                            ev_only.get("correct_rate") if b_list else None
+                        ),
+                        "candidate_accuracy": (
+                            ev_only.get("correct_rate") if c_list else None
+                        ),
+                        "required_failures": [],
+                        "non_required_regressions": [],
+                        "baseline_passed": ev_only.get("passed") if b_list else None,
+                        "candidate_passed": ev_only.get("passed") if c_list else None,
+                        "summary": redact_secrets(ev_only.get("summary") or {}),
+                    }
+                )
+                if not single_execution:
+                    unmatched_ds.append(
+                        {
+                            "kind": "badcase",
+                            "side": only_side,
+                            "load_key": f"badcase:{sname}",
+                            "workload": sname,
+                            "mode": "badcase",
+                            "max_concurrency": None,
+                            "request_rate": None,
+                            "input_len": None,
+                            "output_len": None,
+                            "rounds": int(ev_only.get("round") or 1),
+                            "run_ids": [ev_only.get("eval_id")],
+                            "reason_code": f"only_in_{only_side}",
+                            "reason": reason,
+                        }
+                    )
+
     return items, unmatched_ds
 
 
@@ -3592,7 +3758,7 @@ def compare_sessions_summary(
     if not single_execution:
         unmatched.extend(unmatched_ds)
         for corr in correctness:
-            if corr["eval_type"] == "dataset":
+            if corr["eval_type"] in {"dataset", "badcase"}:
                 comparability_incomplete_reasons.extend(
                     corr.get("_item_incomplete_reasons") or []
                 )
@@ -3716,13 +3882,22 @@ def compare_sessions_summary(
         if "max_accuracy_drop_pp" in active_rules:
             limit = active_rules["max_accuracy_drop_pp"]
             ds_items = [c for c in correctness if c["eval_type"] == "dataset"]
-            if not ds_items:
+            bc_acc_items = [
+                c
+                for c in correctness
+                if c["eval_type"] == "badcase" and c.get("comparable", True)
+            ]
+            if not ds_items and not bc_acc_items:
                 missing_rule_reasons.append(
-                    "已配置规则 max_accuracy_drop_pp，但缺少可配对的数据集评测"
+                    "已配置规则 max_accuracy_drop_pp，但缺少可配对的数据集或回归集评测"
                 )
-            for corr in ds_items:
-                b_acc = corr.get("_raw_baseline_accuracy")
-                c_acc = corr.get("_raw_candidate_accuracy")
+            for corr in (*ds_items, *bc_acc_items):
+                if corr["eval_type"] == "badcase":
+                    b_acc = corr.get("baseline_accuracy")
+                    c_acc = corr.get("candidate_accuracy")
+                else:
+                    b_acc = corr.get("_raw_baseline_accuracy")
+                    c_acc = corr.get("_raw_candidate_accuracy")
                 ok, raw_drop_pp = evaluate_metric_rule(
                     b_acc, c_acc, limit=limit, mode="pp_drop"
                 )
@@ -3748,12 +3923,13 @@ def compare_sessions_summary(
                     )
                     corr["passed"] = False
                 elif (
-                    corr.get("status") == "ok"
+                    corr["eval_type"] == "dataset"
+                    and corr.get("status") == "ok"
                     and corr.get("comparable", True)
                     and not (corr.get("_item_incomplete_reasons") or [])
                 ):
                     corr["passed"] = True
-                else:
+                elif corr["eval_type"] == "dataset":
                     corr["passed"] = None
 
     # Strip internal full-precision / helper keys before serialization
@@ -3805,10 +3981,31 @@ def compare_sessions_summary(
                     f"{nc['suite_name']} 数值校验未产出通过/失败判定"
                 )
 
+    # Badcase P0 regression gates
+    badcase_passes: list[dict[str, Any]] = []
+    if not single_execution:
+        for bc in correctness:
+            if bc["eval_type"] != "badcase" or not bc.get("comparable"):
+                continue
+            req_fail = bc.get("required_failures") or []
+            if req_fail:
+                bc["passed"] = False
+                triggered_rules.append(
+                    {
+                        "rule": "badcase_p0_gate",
+                        "suite_name": bc["suite_name"],
+                        "limit": 0,
+                        "actual": len(req_fail),
+                        "message": f"{bc['suite_name']} 必测 Badcase 未通过: {', '.join(req_fail)}",
+                    }
+                )
+            elif bc.get("passed") is True:
+                badcase_passes.append(bc)
+
     has_comparable_perf = any(pt.get("comparable", True) for pt in matched)
     has_comparable_corr = any(
         (
-            c["eval_type"] == "dataset"
+            c["eval_type"] in {"dataset", "badcase"}
             and c.get("comparable", True)
             and c.get("baseline_eval_id")
             and c.get("candidate_eval_id")
@@ -3925,6 +4122,7 @@ def compare_sessions_summary(
     any_rule_passed = (not single_execution) and (
         (bool(active_rules) and not missing_rule_reasons and not triggered_rules)
         or bool(numerical_passes)
+        or bool(badcase_passes)
     )
     verdict, passed, exit_code = resolve_verdict(
         incomplete_reasons=incomplete_reasons,

@@ -367,6 +367,7 @@ async def run_requests(
     *,
     burstiness: float = 1.0,
     run_stats: Dict[str, Any] | None = None,
+    on_request_event: Callable[[OutputMetric], Any] | None = None,
 ) -> List[OutputMetric]:
     if max_concurrency is not None and max_concurrency <= 0:
         raise ValueError("max_concurrency must be positive")
@@ -382,7 +383,9 @@ async def run_requests(
         else override_payload
     )
 
-    async def run_request(payload: Dict[str, Any]) -> OutputMetric:
+    async def run_request(
+        payload: Dict[str, Any], *, planned_at_mono: float | None = None
+    ) -> OutputMetric:
         nonlocal completion_tokens_sum, in_flight, peak_concurrency
 
         async with semaphore or nullcontext():
@@ -392,7 +395,21 @@ async def run_requests(
             in_flight += 1
             peak_concurrency = max(peak_concurrency, in_flight)
             try:
-                output = await request_func(session, request_url, payload)
+                if on_request_event is not None:
+                    event_meta = (
+                        {"planned_at_mono": planned_at_mono}
+                        if planned_at_mono is not None
+                        else None
+                    )
+                    output = await request_func(
+                        session,
+                        request_url,
+                        payload,
+                        on_request_event=on_request_event,
+                        event_meta=event_meta,
+                    )
+                else:
+                    output = await request_func(session, request_url, payload)
             finally:
                 in_flight -= 1
         if pbar is not None:
@@ -414,14 +431,20 @@ async def run_requests(
         # client-side worker cap so server queuing is measured faithfully.
         spawned: List[asyncio.Task] = []
 
-        async def run_indexed(idx: int, raw_payload: Mapping[str, Any]) -> None:
-            outputs[idx] = await run_request(dict(raw_payload))
+        async def run_indexed(
+            idx: int, raw_payload: Mapping[str, Any], planned_mono: float
+        ) -> None:
+            outputs[idx] = await run_request(
+                dict(raw_payload), planned_at_mono=planned_mono
+            )
 
         try:
             async for payload in _arrival_stream():
                 index = len(outputs)
                 outputs.append(None)
-                spawned.append(asyncio.create_task(run_indexed(index, payload)))
+                spawned.append(
+                    asyncio.create_task(run_indexed(index, payload, time.monotonic()))
+                )
             if spawned:
                 await asyncio.gather(*spawned)
         finally:
@@ -446,8 +469,10 @@ async def run_requests(
             try:
                 if item is None:
                     return
-                index, payload = item
-                outputs[index] = await run_request(payload)
+                index, payload, planned_mono = item
+                outputs[index] = await run_request(
+                    payload, planned_at_mono=planned_mono
+                )
             finally:
                 queue.task_done()
 
@@ -455,7 +480,7 @@ async def run_requests(
         async for payload in _arrival_stream():
             index = len(outputs)
             outputs.append(None)
-            await queue.put((index, payload))
+            await queue.put((index, payload, time.monotonic()))
         for _ in range(max_concurrency):
             await queue.put(None)
 
@@ -481,6 +506,7 @@ async def execute_benchmark_rounds(
     before_round: Callable[[int, int, float, int | None], Awaitable[Any]] | None = None,
     after_round: Callable[[BenchRoundResult, Any], Awaitable[None]] | None = None,
     retain_outputs: bool | None = None,
+    on_request_event: Callable[[OutputMetric], Any] | None = None,
 ) -> List[BenchRoundResult]:
     """Execute warmup, optional cache flush, and measured rounds across load points.
 
@@ -576,6 +602,8 @@ async def execute_benchmark_rounds(
                     extra_kwargs["burstiness"] = burstiness
                 if max_concurrency is None:
                     extra_kwargs["run_stats"] = run_stats
+                if on_request_event is not None:
+                    extra_kwargs["on_request_event"] = on_request_event
 
                 async with _create_bench_client_session(
                     max_concurrency, args.api_key, args.request_timeout
@@ -815,7 +843,49 @@ async def run_benchmark(args: Namespace) -> int:
                 },
             )
 
-    round_results = await execute_benchmark_rounds(args, after_round=_on_round_done)
+    record_requests_path = getattr(args, "record_requests", None)
+    collector = None
+    event_cb = None
+    if record_requests_path:
+        from ai_infra_bench.performance.request_events import RequestEventCollector
+
+        collector = RequestEventCollector(
+            record_requests_path,
+            run_id=f"bench_{uuid.uuid4().hex[:8]}",
+            capture_chunks=bool(getattr(args, "capture_chunks", False)),
+        )
+        round_ctx_state: Dict[str, Any] = {"load_point": None, "round_num": 1}
+
+        async def _before_round_collector(
+            global_round_index: int,
+            _total_rounds: int,
+            request_rate: float,
+            max_concurrency: int | None,
+        ) -> None:
+            qps_label = "inf" if request_rate == float("inf") else f"{request_rate:g}"
+            c_label = "unlimited" if max_concurrency is None else str(max_concurrency)
+            round_ctx_state["load_point"] = f"qps={qps_label},c={c_label}"
+            round_ctx_state["round_num"] = global_round_index
+
+        event_cb = lambda output: collector.record(  # noqa: E731
+            output,
+            load_point=round_ctx_state["load_point"],
+            round_num=round_ctx_state["round_num"],
+            role="background",
+        )
+    else:
+        _before_round_collector = None
+
+    try:
+        round_results = await execute_benchmark_rounds(
+            args,
+            before_round=_before_round_collector,
+            after_round=_on_round_done,
+            on_request_event=event_cb,
+        )
+    finally:
+        if collector is not None:
+            collector.close()
     if not round_results:
         return 2
     if any(r.status == "error" for r in round_results):

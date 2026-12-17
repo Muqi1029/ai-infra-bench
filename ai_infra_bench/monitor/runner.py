@@ -501,6 +501,14 @@ class PlatformRunner:
                         outcome = await self._run_eval_hidden_states_job(
                             job_id, session, runtime_params, secret_strings
                         )
+                    elif jtype == "badcase":
+                        outcome = await self._run_badcase_job(
+                            job_id, session, runtime_params, secret_strings
+                        )
+                    elif jtype == "stress":
+                        outcome = await self._run_stress_job(
+                            job_id, session, runtime_params, secret_strings
+                        )
                     elif jtype == "suite":
                         outcome = await self._run_suite_job(
                             job_id, session, runtime_params, secret_strings
@@ -952,6 +960,30 @@ class PlatformRunner:
             )
             saved_runs.append(saved_run)
             round_statuses.append(round_res.status)
+
+            try:
+                from ai_infra_bench.performance.request_events import (
+                    build_request_event_from_metric,
+                )
+
+                capture_chunks = bool(params.get("capture_chunks", False))
+                run_events = [
+                    build_request_event_from_metric(
+                        out,
+                        run_id=saved_run["run_id"],
+                        request_id=f"{saved_run['run_id']}-{idx:05d}",
+                        load_point=workload_desc,
+                        round_num=round_res.round_index,
+                        attempt=1,
+                        role="background",
+                        seq=idx,
+                        capture_chunks=capture_chunks,
+                    )
+                    for idx, out in enumerate(round_res.outputs, start=1)
+                ]
+                self.store.save_bench_run_requests(saved_run["run_id"], run_events)
+            except Exception:
+                logger.debug("Failed to persist bench request events", exc_info=True)
 
             out_tps = (yaml_record.get("summary") or {}).get(
                 "output_throughput_tps", 0.0
@@ -1903,6 +1935,573 @@ class PlatformRunner:
             "eval_ids": [saved["eval_id"]],
         }
 
+    async def _run_badcase_job(
+        self,
+        job_id: str,
+        session: Mapping[str, Any],
+        params: Mapping[str, Any],
+        secret_strings: Sequence[str] = (),
+        *,
+        suite_step_index: int | None = None,
+    ) -> dict[str, Any]:
+        from ai_infra_bench.badcase.runner import _read_jsonl, execute_badcases
+        from ai_infra_bench.badcase.schema import (
+            load_badcase_file,
+            validate_badcase_spec,
+        )
+        from ai_infra_bench.monitor.suite_config import (
+            JobValidationError,
+            assert_no_custom_checker,
+        )
+
+        assert_no_custom_checker(params, prefix="badcase")
+        t_start = time.time()
+        model = self._resolve_model(session, params)
+        suite_id = params.get("suite_id")
+        suite_name = str(params.get("name") or "badcases")
+        req_prios = params.get("required_priorities")
+        req_cids = params.get("required_case_ids")
+        case_ids = params.get("case_ids")
+        tags = params.get("tags")
+
+        if suite_id:
+            stored_suite = self.store.get_badcase_suite(str(suite_id))
+            if stored_suite is None:
+                raise ValueError(f"Badcase 回归集不存在: {suite_id}")
+            if params.get("name") in (None, "", "badcases"):
+                suite_name = stored_suite["name"]
+            if req_prios is None:
+                req_prios = stored_suite.get("required_priorities")
+            if req_cids is None:
+                req_cids = stored_suite.get("required_case_ids")
+            raw_doc = {
+                "version": 1,
+                "cases": stored_suite["cases"],
+                "required_priorities": req_prios or ["P0"],
+                "required_case_ids": req_cids or [],
+            }
+            assert_no_custom_checker(raw_doc, prefix=f"suite:{suite_id}")
+            spec = validate_badcase_spec(
+                raw_doc,
+                case_ids=case_ids,
+                tags=tags,
+                required_priorities=req_prios,
+                required_case_ids=req_cids,
+            )
+        elif params.get("cases"):
+            raw_doc = {
+                "version": 1,
+                "cases": params["cases"],
+                "required_priorities": req_prios or ["P0"],
+                "required_case_ids": req_cids or [],
+            }
+            assert_no_custom_checker(raw_doc, prefix="badcase")
+            spec = validate_badcase_spec(
+                raw_doc,
+                case_ids=case_ids,
+                tags=tags,
+                required_priorities=req_prios,
+                required_case_ids=req_cids,
+            )
+        elif params.get("path"):
+            spec = load_badcase_file(
+                str(params["path"]),
+                case_ids=case_ids,
+                tags=tags,
+                required_priorities=req_prios,
+                required_case_ids=req_cids,
+            )
+        else:
+            raise JobValidationError(
+                "badcase 任务需要 suite_id、cases 或 path",
+                code="missing_field",
+                field="params",
+            )
+
+        if any(
+            c.custom_checker or any(t.custom_checker for t in c.turns)
+            for c in spec.cases
+        ):
+            raise JobValidationError(
+                "共享 Studio 禁用自定义 Python custom_checker",
+                code="custom_checker_forbidden",
+                field="custom_checker",
+            )
+
+        repeat = max(1, int(params.get("repeat") or 1))
+        attempts_override = (
+            int(params["attempts"]) if params.get("attempts") is not None else None
+        )
+        max_concurrency = max(1, int(params.get("max_concurrency") or 1))
+        req_timeout = float(params.get("request_timeout") or 60.0)
+        override_payload = params.get("override_payload")
+        import os
+
+        api_key = str(
+            params.get("api_key") or os.environ.get("OPENAI_API_KEY", "EMPTY")
+        )
+        step_tag = f"s{suite_step_index}" if suite_step_index is not None else "single"
+        details_dir = self.store.artifacts_dir / f"badcase_{job_id}_{step_tag}"
+
+        self._emit_job_progress(
+            job_id,
+            {
+                "pct": 10,
+                "stage": f"running badcases ({len(spec.cases)} cases, {repeat} rounds)",
+            },
+            f"Running badcase suite '{suite_name}' ({len(spec.cases)} case(s), repeat={repeat}, max_concurrency={max_concurrency})",
+            extra_secrets=secret_strings,
+        )
+
+        round_outcomes: list[dict[str, Any]] = []
+        for round_idx in range(1, repeat + 1):
+            out = await execute_badcases(
+                spec,
+                base_url=session["base_url"],
+                api_key=api_key,
+                model=model,
+                details_dir=details_dir,
+                run_id=job_id,
+                round_index=round_idx,
+                rounds=repeat,
+                max_concurrency=max_concurrency,
+                allow_custom_checker=False,
+                request_timeout_s=req_timeout,
+                attempts_override=attempts_override,
+                override_payload=override_payload,
+            )
+            round_outcomes.append(out)
+            pct = 10 + int(80 * round_idx / repeat)
+            self._emit_job_progress(
+                job_id,
+                {"pct": pct, "stage": f"badcase round {round_idx}/{repeat} done"},
+                extra_secrets=secret_strings,
+            )
+
+        t_end = time.time()
+        expected_manifest = json.loads(
+            (details_dir / "expected.json").read_text(encoding="utf-8")
+        )
+        attempt_rows = _read_jsonl(details_dir / "cases.jsonl")
+
+        statuses = [str(o.get("status") or "ok") for o in round_outcomes]
+        if all(s == "error" for s in statuses):
+            agg_status = "error"
+        elif any(s != "ok" for s in statuses):
+            agg_status = "partial"
+        else:
+            agg_status = "ok"
+
+        total_att = sum(
+            int((o.get("counts") or {}).get("total_attempts") or 0)
+            for o in round_outcomes
+        )
+        passed_att = sum(
+            int((o.get("counts") or {}).get("passed_attempts") or 0)
+            for o in round_outcomes
+        )
+        failed_att = sum(
+            int((o.get("counts") or {}).get("failed_attempts") or 0)
+            for o in round_outcomes
+        )
+        req_errs = sum(
+            int((o.get("counts") or {}).get("request_errors") or 0)
+            for o in round_outcomes
+        )
+        chk_errs = sum(
+            int((o.get("counts") or {}).get("checker_errors") or 0)
+            for o in round_outcomes
+        )
+        unverif_att = sum(
+            int((o.get("counts") or {}).get("unverifiable_attempts") or 0)
+            for o in round_outcomes
+        )
+
+        agg_counts = {
+            "total_cases": len(spec.cases),
+            "total_attempts": total_att,
+            "passed_attempts": passed_att,
+            "failed_attempts": failed_att,
+            "request_errors": req_errs,
+            "checker_errors": chk_errs,
+            "unverifiable_attempts": unverif_att,
+        }
+        inc_reason = None
+        if agg_status != "ok" or unverif_att > 0:
+            agg_passed: bool | None = None
+            inc_reason = (
+                f"status={agg_status}, request_errors={req_errs}, "
+                f"checker_errors={chk_errs}, unverifiable={unverif_att}"
+            )
+            if agg_status == "ok" and unverif_att > 0:
+                agg_status = "incomplete"
+        elif any(
+            o.get("passed") is False or o.get("required_passed") is False
+            for o in round_outcomes
+        ):
+            agg_passed = False
+        else:
+            agg_passed = True
+
+        correct_rate = (passed_att / total_att) if total_att > 0 else None
+        wrong_rate = (failed_att / total_att) if total_att > 0 else None
+        failed_rate = ((req_errs + chk_errs) / total_att) if total_att > 0 else None
+
+        saved = self.store.add_correctness_run(
+            session_id=session["session_id"],
+            eval_type="badcase",
+            suite_name=suite_name,
+            passed=agg_passed,
+            status=agg_status,
+            incomplete_reason=inc_reason,
+            round_num=repeat,
+            correct_rate=correct_rate,
+            wrong_rate=wrong_rate,
+            failed_rate=failed_rate,
+            config_snapshot=redact_secrets(
+                {
+                    "suite_id": suite_id,
+                    "name": suite_name,
+                    "model": model,
+                    "required_priorities": list(spec.required_priorities),
+                    "required_case_ids": list(spec.required_case_ids),
+                    "repeat": repeat,
+                    "attempts": attempts_override,
+                    "max_concurrency": max_concurrency,
+                    "allow_custom_checker": False,
+                }
+            ),
+            summary={
+                "suite_id": suite_id,
+                "name": suite_name,
+                "rounds": repeat,
+                "required_priorities": list(spec.required_priorities),
+                "required_case_ids": list(spec.required_case_ids),
+                "counts": agg_counts,
+                "expected_manifest": expected_manifest,
+                "cases": round_outcomes[-1].get("cases") or [],
+            },
+            cases=attempt_rows,
+            job_id=job_id,
+            t_start=t_start,
+            t_end=t_end,
+        )
+        self._emit_job_progress(
+            job_id,
+            {"pct": 95, "stage": "badcases done"},
+            f"Badcases '{suite_name}' finished: status={agg_status}, passed={agg_passed}, "
+            f"passed_attempts={passed_att}/{total_att}",
+            extra_secrets=secret_strings,
+        )
+        self.events.publish("correctness_run_added", saved)
+        return {
+            "status": agg_status,
+            "passed": agg_passed,
+            "run_ids": [],
+            "eval_ids": [saved["eval_id"]],
+            "incomplete_reason": inc_reason,
+        }
+
+    async def _run_stress_job(
+        self,
+        job_id: str,
+        session: Mapping[str, Any],
+        params: Mapping[str, Any],
+        secret_strings: Sequence[str] = (),
+        *,
+        suite_step_index: int | None = None,
+    ) -> dict[str, Any]:
+        import os
+
+        from ai_infra_bench.monitor.suite_config import assert_no_custom_checker
+        from ai_infra_bench.stress.runner import StressRunConfig, execute_stress_run
+
+        assert_no_custom_checker(params, prefix="stress")
+        model = self._resolve_model(session, params)
+        suite_id = params.get("suite_id")
+        cases_data: Mapping[str, Any] | None = None
+        req_prios = params.get("required_priorities")
+        req_cids = params.get("required_case_ids")
+        suite_name = str(params.get("name") or "stress-check")
+
+        if suite_id:
+            stored_suite = self.store.get_badcase_suite(str(suite_id))
+            if stored_suite is None:
+                raise ValueError(f"Badcase 回归集不存在: {suite_id}")
+            if params.get("name") in (None, "", "stress-check"):
+                suite_name = f"stress:{stored_suite['name']}"
+            if req_prios is None:
+                req_prios = stored_suite.get("required_priorities")
+            if req_cids is None:
+                req_cids = stored_suite.get("required_case_ids")
+            cases_data = {
+                "version": 1,
+                "cases": stored_suite["cases"],
+                "required_priorities": req_prios or ["P0"],
+                "required_case_ids": req_cids or [],
+            }
+            assert_no_custom_checker(cases_data, prefix=f"suite:{suite_id}")
+        elif params.get("cases"):
+            cases_data = {
+                "version": 1,
+                "cases": params["cases"],
+                "required_priorities": req_prios or ["P0"],
+                "required_case_ids": req_cids or [],
+            }
+
+        workload_requests = params.get("workload_requests")
+        if workload_requests is None and params.get("workload_path") is None:
+            in_len = max(1, int(params.get("input_len") or 64))
+            out_len = max(1, int(params.get("output_len") or 16))
+            filler = "hello " * max(1, in_len // 2)
+            workload_requests = [
+                {
+                    "messages": [
+                        {"role": "user", "content": f"Load test prompt: {filler}"}
+                    ],
+                    "max_tokens": out_len,
+                    "temperature": 0,
+                }
+            ]
+
+        class _JobCancelSignal:
+            def __init__(self, store: Any, jid: str) -> None:
+                self._store = store
+                self._jid = jid
+
+            def is_set(self) -> bool:
+                cur = self._store.get_job(self._jid, include_logs=False)
+                return bool(cur and cur.get("status") == "cancelled")
+
+        step_tag = f"s{suite_step_index}" if suite_step_index is not None else "single"
+        details_dir = self.store.artifacts_dir / f"stress_{job_id}_{step_tag}"
+        api_key = str(
+            params.get("api_key") or os.environ.get("OPENAI_API_KEY", "EMPTY")
+        )
+        cfg = StressRunConfig(
+            base_url=session["base_url"],
+            api_key=api_key,
+            model=model,
+            label=suite_name,
+            workload_path=params.get("workload_path"),
+            workload_requests=workload_requests,
+            cases_path=params.get("path"),
+            cases_data=cases_data,
+            specialty_groups=params.get("specialty_groups"),
+            case_ids=params.get("case_ids"),
+            tags=params.get("tags"),
+            required_priorities=req_prios,
+            required_case_ids=req_cids,
+            allow_custom_checker=False,
+            max_concurrency=params.get("max_concurrency"),
+            qps=params.get("qps"),
+            duration_s=float(params.get("duration_s") or 10.0),
+            probe_interval_s=float(params.get("probe_interval_s") or 2.0),
+            probe_concurrency=int(params.get("probe_concurrency") or 1),
+            total_inflight_cap=params.get("total_inflight_cap"),
+            warmup_requests=int(params.get("warmup_requests") or 0),
+            override_payload=params.get("override_payload"),
+            details_dir=details_dir,
+            result_dir=details_dir.parent,
+            run_id=job_id,
+        )
+
+        def _on_progress(prog: dict[str, Any]) -> None:
+            self._emit_job_progress(
+                job_id,
+                prog,
+                prog.get("stage"),
+                extra_secrets=secret_strings,
+            )
+
+        t_start = time.time()
+        out = await execute_stress_run(
+            cfg,
+            cancel_event=_JobCancelSignal(self.store, job_id),
+            progress_cb=_on_progress,
+        )
+        t_end = time.time()
+
+        probe_rows = []
+        probes_path = details_dir / "probes.jsonl"
+        if probes_path.is_file():
+            for line in probes_path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    probe_rows.append(json.loads(line))
+        expected_manifest = None
+        exp_path = details_dir / "expected.json"
+        if exp_path.is_file():
+            expected_manifest = json.loads(exp_path.read_text(encoding="utf-8"))
+
+        # Persist background summary run + correctness probe run inside this session
+        run_ids: list[str] = []
+        bg_m = out.get("background_metrics") or {}
+        if bg_m:
+            saved_run = self.store.add_bench_run(
+                session_id=session["session_id"],
+                job_id=job_id,
+                subcommand="stress",
+                workload=suite_name,
+                yaml_record={
+                    "kind": "stress",
+                    "tiers": out.get("tiers") or [],
+                    "summary": bg_m,
+                    "metrics": bg_m,
+                },
+                telemetry={},
+                config_snapshot=redact_secrets(
+                    {
+                        "name": suite_name,
+                        "max_concurrency": params.get("max_concurrency"),
+                        "qps": params.get("qps"),
+                        "duration_s": params.get("duration_s"),
+                        "probe_interval_s": params.get("probe_interval_s"),
+                    }
+                ),
+                status=str(out.get("status") or "ok"),
+                incomplete_reason="; ".join(out.get("incomplete_reasons") or [])
+                or None,
+                round_num=1,
+                t_start=t_start,
+                t_end=t_end,
+            )
+            run_ids.append(saved_run["run_id"])
+            self.events.publish("bench_run_added", saved_run)
+
+            try:
+                stress_events: list[dict[str, Any]] = []
+                bg_file = details_dir / "background.jsonl"
+                if bg_file.is_file():
+                    for line in bg_file.read_text(encoding="utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        row = json.loads(line)
+                        e2e = row.get("latency_ms")
+                        ttft = row.get("ttft_ms")
+                        stress_events.append(
+                            {
+                                "schema_version": 1,
+                                "run_id": saved_run["run_id"],
+                                "request_id": row.get("request_id")
+                                or f"{saved_run['run_id']}-bg-{len(stress_events)+1}",
+                                "load_point": row.get("tier_label") or suite_name,
+                                "round": 1,
+                                "attempt": 1,
+                                "role": "background",
+                                "seq": len(stress_events) + 1,
+                                "sent_offset_ms": (
+                                    (float(row["offset_s"]) * 1000.0)
+                                    if row.get("offset_s") is not None
+                                    else None
+                                ),
+                                "ttft_ms": ttft,
+                                "tpot_ms": row.get("tpot_ms"),
+                                "e2e_ms": e2e,
+                                "max_chunk_gap_ms": None,
+                                "prompt_tokens": int(row.get("prompt_tokens") or 0),
+                                "completion_tokens": int(
+                                    row.get("completion_tokens") or 0
+                                ),
+                                "cached_tokens": 0,
+                                "cache_status": "unknown",
+                                "success": bool(row.get("success", False)),
+                                "error_category": (
+                                    "none" if row.get("success") else "network_error"
+                                ),
+                                "error_message": row.get("error_message"),
+                                "timeline_note": "Stress background request event summary",
+                            }
+                        )
+                for p_idx, prow in enumerate(probe_rows, start=1):
+                    stress_events.append(
+                        {
+                            "schema_version": 1,
+                            "run_id": saved_run["run_id"],
+                            "request_id": prow.get("request_id")
+                            or f"{saved_run['run_id']}-probe-{p_idx}",
+                            "load_point": prow.get("tier_label") or suite_name,
+                            "round": int(prow.get("round") or 1),
+                            "attempt": int(prow.get("attempt") or 1),
+                            "case_id": prow.get("case_id"),
+                            "role": "probe",
+                            "seq": len(stress_events) + 1,
+                            "e2e_ms": prow.get("latency_ms"),
+                            "ttft_ms": prow.get("latency_ms"),
+                            "success": bool(
+                                prow.get("passed") is not False
+                                and prow.get("failure_type") == "ok"
+                            ),
+                            "cache_status": "unknown",
+                            "error_category": (
+                                "none"
+                                if prow.get("failure_type") == "ok"
+                                else str(prow.get("failure_type") or "assertion_failed")
+                            ),
+                            "timeline_note": "Coordinated stress probe event",
+                        }
+                    )
+                if stress_events:
+                    self.store.save_bench_run_requests(
+                        saved_run["run_id"], stress_events
+                    )
+            except Exception:
+                logger.debug("Failed to persist stress request events", exc_info=True)
+
+        probe_metrics = out.get("probe_metrics") or {}
+        denoms = (probe_metrics.get("fault_counts") or {}).get("denominators") or {}
+        valid_att = int(denoms.get("valid_attempts") or 0)
+        passed_att = int(denoms.get("passed_attempts") or 0)
+        failed_att = int(denoms.get("assertion_failed_attempts") or 0)
+        req_errs = int(denoms.get("request_errors") or 0)
+        saved_eval = self.store.add_correctness_run(
+            session_id=session["session_id"],
+            eval_type="badcase",
+            suite_name=suite_name,
+            passed=out.get("passed"),
+            status=str(out.get("status") or "ok"),
+            incomplete_reason="; ".join(out.get("incomplete_reasons") or []) or None,
+            round_num=1,
+            correct_rate=(passed_att / valid_att) if valid_att > 0 else None,
+            wrong_rate=(failed_att / valid_att) if valid_att > 0 else None,
+            failed_rate=(
+                (req_errs / max(1, int(denoms.get("sent_attempts") or 0)))
+                if int(denoms.get("sent_attempts") or 0) > 0
+                else None
+            ),
+            config_snapshot=redact_secrets(
+                {
+                    "name": suite_name,
+                    "suite_id": suite_id,
+                    "specialty_groups": params.get("specialty_groups") or [],
+                    "max_concurrency": params.get("max_concurrency"),
+                    "qps": params.get("qps"),
+                    "allow_custom_checker": False,
+                }
+            ),
+            summary={
+                "stress_run_id": out.get("run_id"),
+                "name": suite_name,
+                "overlap_proof": out.get("overlap_proof"),
+                "tiers": out.get("tiers"),
+                "counters": out.get("counters"),
+                "probe_metrics": probe_metrics,
+                "expected_manifest": expected_manifest,
+            },
+            cases=probe_rows,
+            job_id=job_id,
+            t_start=t_start,
+            t_end=t_end,
+        )
+        self.events.publish("correctness_run_added", saved_eval)
+
+        return {
+            "status": str(out.get("status") or "ok"),
+            "passed": out.get("passed"),
+            "run_ids": run_ids,
+            "eval_ids": [saved_eval["eval_id"]],
+            "incomplete_reason": "; ".join(out.get("incomplete_reasons") or []) or None,
+        }
+
     async def _run_suite_job(
         self,
         job_id: str,
@@ -1964,6 +2563,14 @@ class PlatformRunner:
                 elif stype == "eval_dataset":
                     out = await self._run_eval_dataset_job(
                         job_id, session, sparams, secret_strings
+                    )
+                elif stype == "badcase":
+                    out = await self._run_badcase_job(
+                        job_id, session, sparams, secret_strings, suite_step_index=idx
+                    )
+                elif stype == "stress":
+                    out = await self._run_stress_job(
+                        job_id, session, sparams, secret_strings, suite_step_index=idx
                     )
                 elif stype == "bench":
                     out = await self._run_bench_job(

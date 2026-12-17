@@ -4,21 +4,37 @@ import {
   ArrowDownRight,
   ArrowRight,
   ArrowUpRight,
+  BookmarkPlus,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Download,
   Eye,
   Play,
+  Plus,
   ShieldCheck,
+  Trash2,
+  Upload,
   XCircle,
 } from "lucide-react";
 import type {
+  BadcaseDraftResponse,
+  BadcaseSuite,
   CompareResponse,
   CorrectnessComparisonItem,
   EvalCasesDoc,
   PlatformInfo,
 } from "../types";
-import { fetchEvalCases } from "../lib/api";
+import {
+  addCasesToBadcaseSuite,
+  buildBadcaseDraftFromCase,
+  buildBadcaseSuiteExportUrl,
+  createBadcaseSuite,
+  deleteBadcaseSuite,
+  fetchEvalCases,
+  listBadcaseSuites,
+  submitJobPayload,
+} from "../lib/api";
 import { cn, fmtPct, shortId } from "../lib/utils";
 import { Button } from "../components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
@@ -73,6 +89,143 @@ export function CorrectnessTab({
   // Logits state (supports both single-case and multi-case)
   const [selectedCaseName, setSelectedCaseName] = React.useState<string | null>(null);
   const [logitPosIdx, setLogitPosIdx] = React.useState(0);
+
+  // Badcase regression suites & "Add to Regression Set" draft flow
+  const [badcaseSuites, setBadcaseSuites] = React.useState<BadcaseSuite[]>([]);
+  const [loadingSuites, setLoadingSuites] = React.useState(false);
+  const [suiteActionMsg, setSuiteActionMsg] = React.useState<string | null>(null);
+  const [suiteActionErr, setSuiteActionErr] = React.useState<string | null>(null);
+  const [importOpen, setImportOpen] = React.useState(false);
+  const [importName, setImportName] = React.useState("studio-regression");
+  const [importYaml, setImportYaml] = React.useState(
+    "version: 1\ncases:\n  - case_id: sample-01\n    priority: P0\n    payload:\n      messages:\n        - role: user\n          content: \"只输出 42\"\n      temperature: 0\n    assert:\n      exact: \"42\"\n"
+  );
+  const [draftOpen, setDraftOpen] = React.useState(false);
+  const [draftLoading, setDraftLoading] = React.useState(false);
+  const [draftInfo, setDraftInfo] = React.useState<BadcaseDraftResponse | null>(null);
+  const [draftJsonText, setDraftJsonText] = React.useState("");
+  const [targetSuiteId, setTargetSuiteId] = React.useState<string>("__new__");
+  const [newSuiteName, setNewSuiteName] = React.useState("dataset-badcases");
+  const [draftSaveErr, setDraftSaveErr] = React.useState<string | null>(null);
+  const [draftSaving, setDraftSaving] = React.useState(false);
+
+  const reloadBadcaseSuites = React.useCallback(async () => {
+    setLoadingSuites(true);
+    try {
+      const res = await listBadcaseSuites();
+      setBadcaseSuites(res.suites || []);
+    } catch (err: any) {
+      setSuiteActionErr(err?.message || "加载回归集失败");
+    } finally {
+      setLoadingSuites(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    reloadBadcaseSuites();
+  }, [reloadBadcaseSuites]);
+
+  async function openAddToRegressionDraft(sample: any) {
+    setDraftOpen(true);
+    setDraftLoading(true);
+    setDraftSaveErr(null);
+    setSuiteActionMsg(null);
+    try {
+      const candSide = sample?.candidate;
+      const baseSide = sample?.baseline;
+      const rawCase: Record<string, unknown> = {
+        case_id: sample?.case_id || sample?.question_id || `sample-${sample?.index ?? 0}`,
+        prompt: sample?.prompt ?? sample?.question ?? null,
+        payload: sample?.payload ?? null,
+        gold: sample?.gold ?? sample?.reference ?? null,
+        baseline_prediction: baseSide?.answer_text ?? sample?.baseline_prediction ?? null,
+        prediction: candSide?.answer_text ?? sample?.prediction ?? null,
+      };
+      const res = await buildBadcaseDraftFromCase({
+        eval_id: activeCandEvalId || evalDoc?.eval_id || null,
+        case_id: String(rawCase.case_id),
+        raw_case: rawCase,
+      });
+      setDraftInfo(res);
+      setDraftJsonText(JSON.stringify(res.draft, null, 2));
+      if (badcaseSuites.length > 0 && targetSuiteId === "__new__") {
+        setTargetSuiteId(badcaseSuites[0].suite_id);
+      }
+    } catch (err: any) {
+      setDraftSaveErr(err?.message || "生成 Badcase 草稿失败");
+    } finally {
+      setDraftLoading(false);
+    }
+  }
+
+  async function handleSaveDraftToSuite() {
+    setDraftSaving(true);
+    setDraftSaveErr(null);
+    try {
+      const parsed = JSON.parse(draftJsonText);
+      if (targetSuiteId === "__new__") {
+        const created = await createBadcaseSuite({
+          name: newSuiteName.trim() || "studio-regression",
+          cases: [parsed],
+        });
+        setTargetSuiteId(created.suite_id);
+        setSuiteActionMsg(`已新建回归集「${created.name}」并加入用例 ${parsed.case_id}`);
+      } else {
+        const res = await addCasesToBadcaseSuite(targetSuiteId, [parsed]);
+        setSuiteActionMsg(
+          `已写入回归集「${res.suite.name}」（新增 ${res.added_case_ids.length} / 更新 ${res.updated_case_ids.length}）`
+        );
+      }
+      setDraftOpen(false);
+      await reloadBadcaseSuites();
+    } catch (err: any) {
+      setDraftSaveErr(err?.message || "保存回归用例失败");
+    } finally {
+      setDraftSaving(false);
+    }
+  }
+
+  async function handleImportSuite() {
+    setSuiteActionErr(null);
+    setSuiteActionMsg(null);
+    try {
+      const created = await createBadcaseSuite({
+        name: importName.trim() || "imported-badcases",
+        badcase_yaml: importYaml,
+      });
+      setImportOpen(false);
+      setSuiteActionMsg(`已导入回归集「${created.name}」(${created.cases_count} 条用例)`);
+      await reloadBadcaseSuites();
+    } catch (err: any) {
+      setSuiteActionErr(err?.message || "导入失败");
+    }
+  }
+
+  async function handleRunBadcaseSuite(suite: BadcaseSuite) {
+    setSuiteActionErr(null);
+    setSuiteActionMsg(null);
+    const targetSessionId =
+      compareData.candidate_session_id || compareData.baseline_session_id;
+    if (!targetSessionId) {
+      setSuiteActionErr("当前无可用目标会话");
+      return;
+    }
+    try {
+      const job = await submitJobPayload({
+        job_type: "badcase",
+        session_id: targetSessionId,
+        params: {
+          suite_id: suite.suite_id,
+          name: suite.name,
+          repeat: 1,
+          max_concurrency: 1,
+        },
+      });
+      setSuiteActionMsg(`已提交 Badcase 回归任务 ${shortId(job.job_id)}，请在任务进度中查看执行结果。`);
+    } catch (err: any) {
+      setSuiteActionErr(err?.message || "提交回归任务失败");
+    }
+  }
 
   const reqSeqRef = React.useRef(0);
   const abortRef = React.useRef<AbortController | null>(null);
@@ -344,22 +497,145 @@ export function CorrectnessTab({
     return <Badge tone="neutral">未判定</Badge>;
   };
 
+  const renderRegressionSuitesSection = () => (
+    <div className="border border-[var(--border)] rounded-[12px] bg-[var(--surface)] overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-[var(--border)] bg-[var(--surface-subtle)]/50">
+        <div>
+          <h3 className="text-[13.5px] font-bold text-[var(--text)] m-0">
+            Badcase 回归集管理
+          </h3>
+          <p className="text-[12px] text-[var(--text-muted)] m-0 mt-0.5">
+            管理从退化样本沉淀或 YAML 导入的脱敏回归用例（共享 Studio 禁用自定义 Python checker）。
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button variant="secondary" size="sm" onClick={() => setImportOpen((v) => !v)}>
+            <Upload className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+            <span>导入 YAML</span>
+          </Button>
+        </div>
+      </div>
+
+      {suiteActionErr && (
+        <div role="alert" className="mx-4 mt-3 rounded-[8px] border border-[var(--crimson)] bg-[var(--crimson-soft)] px-3 py-2 text-xs text-[var(--crimson)]">
+          {suiteActionErr}
+        </div>
+      )}
+      {suiteActionMsg && (
+        <div className="mx-4 mt-3 rounded-[8px] border border-[var(--emerald)] bg-[var(--emerald-soft)] px-3 py-2 text-xs text-[var(--emerald)]">
+          {suiteActionMsg}
+        </div>
+      )}
+
+      {importOpen && (
+        <div className="p-4 border-b border-[var(--border)] bg-[var(--surface-subtle)]/40 flex flex-col gap-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="font-semibold text-[var(--text-sec)]" htmlFor="bc-import-name">
+              名称
+            </label>
+            <input
+              id="bc-import-name"
+              value={importName}
+              onChange={(e) => setImportName(e.target.value)}
+              className="px-2.5 py-1.5 rounded-[8px] border border-[var(--control-border)] bg-[var(--surface)] text-[var(--text)] text-xs"
+            />
+          </div>
+          <textarea
+            rows={7}
+            value={importYaml}
+            onChange={(e) => setImportYaml(e.target.value)}
+            className="w-full p-2.5 rounded-[8px] border border-[var(--control-border)] bg-[var(--surface)] text-[var(--text)] font-mono text-[11.5px]"
+          />
+          <div className="flex items-center justify-end gap-2">
+            <Button variant="secondary" size="sm" onClick={() => setImportOpen(false)}>
+              取消
+            </Button>
+            <Button variant="primary" size="sm" onClick={handleImportSuite}>
+              <Plus className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+              <span>确认导入</span>
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {loadingSuites ? (
+        <div className="p-4 text-xs text-[var(--text-muted)]">正在加载回归集...</div>
+      ) : badcaseSuites.length === 0 ? (
+        <div className="p-4 text-xs text-[var(--text-muted)]">
+          暂无已保存回归集；可点击上方「导入 YAML」或在样本明细点击「加入回归集」创建。
+        </div>
+      ) : (
+        <div className="divide-y divide-[var(--border)]">
+          {badcaseSuites.map((suite) => (
+            <div
+              key={suite.suite_id}
+              className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-[var(--surface-subtle)]/40"
+            >
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-bold text-[var(--text)]">{suite.name}</span>
+                  <span className="tabular-mono text-[11px] text-[var(--text-muted)]">
+                    {suite.suite_id}
+                  </span>
+                  <Badge tone="neutral" className="tabular-mono">
+                    {suite.cases_count} 用例
+                  </Badge>
+                  <Badge tone="brand" className="tabular-mono">
+                    必测: {(suite.required_priorities || ["P0"]).join(",")}
+                  </Badge>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <a
+                  href={buildBadcaseSuiteExportUrl(suite.suite_id)}
+                  download={`${suite.suite_id}.yaml`}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-[var(--control-border)] bg-[var(--surface)] text-[var(--text-sec)] hover:text-[var(--text)] text-[11.5px] font-medium no-underline"
+                >
+                  <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  <span>导出 YAML</span>
+                </a>
+                <Button variant="secondary" size="sm" onClick={() => handleRunBadcaseSuite(suite)}>
+                  <Play className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  <span>在当前会话复跑</span>
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={async () => {
+                    await deleteBadcaseSuite(suite.suite_id);
+                    await reloadBadcaseSuites();
+                  }}
+                >
+                  <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  <span>删除</span>
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
   if (!items.length) {
     return (
-      <div className="rounded-[12px] border border-dashed border-[var(--control-border)] bg-[var(--surface)] px-6 py-12 text-center">
-        <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-[10px] bg-[var(--surface-subtle)] text-[var(--brand)]">
-          <ShieldCheck className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
+      <div className="flex flex-col gap-5">
+        <div className="rounded-[12px] border border-dashed border-[var(--control-border)] bg-[var(--surface)] px-6 py-12 text-center">
+          <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-[10px] bg-[var(--surface-subtle)] text-[var(--brand)]">
+            <ShieldCheck className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
+          </div>
+          <h3 className="text-[15px] font-bold text-[var(--text)] m-0">
+            当前所选会话暂无正确性评测记录
+          </h3>
+          <p className="text-[13px] text-[var(--text-muted)] max-w-lg mx-auto mt-1.5 mb-4">
+            支持数据集精度评测（逐题对→错/错→对追踪）、Badcase 回归集门禁、Logits 逐位置对数概率对齐与 Hidden States 张量对比。
+          </p>
+          <Button variant="primary" size="sm" onClick={onJumpToLaunch}>
+            <Play className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+            <span>去发起正确性评测</span>
+          </Button>
         </div>
-        <h3 className="text-[15px] font-bold text-[var(--text)] m-0">
-          当前所选会话暂无正确性评测记录
-        </h3>
-        <p className="text-[13px] text-[var(--text-muted)] max-w-lg mx-auto mt-1.5 mb-4">
-          支持数据集精度评测（逐题对→错/错→对追踪）、Logits 逐位置对数概率对齐与 Hidden States 张量对比；单会话也可直接查看成绩与样本。
-        </p>
-        <Button variant="primary" size="sm" onClick={onJumpToLaunch}>
-          <Play className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-          <span>去发起正确性评测</span>
-        </Button>
+        {renderRegressionSuitesSection()}
       </div>
     );
   }
@@ -400,6 +676,7 @@ export function CorrectnessTab({
               {items.map((item, idx) => {
                 const targetEvalId = item.candidate_eval_id || item.baseline_eval_id;
                 const isDs = item.eval_type === "dataset";
+                const isBc = item.eval_type === "badcase";
                 const dpp = item.accuracy_delta_pp;
 
                 return (
@@ -434,7 +711,7 @@ export function CorrectnessTab({
                     </td>
 
                     <td className="py-3 px-2.5 text-right tabular-mono">
-                      {isDs ? (
+                      {isDs || isBc ? (
                         <div>
                           <div>{fmtPct(item.baseline_accuracy)}</div>
                           {item.baseline_total != null && (
@@ -449,7 +726,7 @@ export function CorrectnessTab({
                     </td>
 
                     <td className="py-3 px-2.5 text-right font-bold tabular-mono">
-                      {isDs ? (
+                      {isDs || isBc ? (
                         <div>
                           <div>{fmtPct(item.candidate_accuracy)}</div>
                           {item.candidate_total != null && (
@@ -466,7 +743,25 @@ export function CorrectnessTab({
                     </td>
 
                     <td className="py-3 px-2.5 text-right tabular-mono">
-                      {isDs ? (
+                      {isBc ? (
+                        item.baseline_accuracy != null && item.candidate_accuracy != null ? (
+                          <span
+                            className={cn(
+                              "font-semibold",
+                              item.candidate_accuracy - item.baseline_accuracy > 0
+                                ? "text-[var(--emerald)]"
+                                : item.candidate_accuracy - item.baseline_accuracy < 0
+                                ? "text-[var(--crimson)]"
+                                : "text-[var(--text-muted)]"
+                            )}
+                          >
+                            {item.candidate_accuracy - item.baseline_accuracy > 0 ? "+" : ""}
+                            {((item.candidate_accuracy - item.baseline_accuracy) * 100).toFixed(1)} pp
+                          </span>
+                        ) : (
+                          <span className="text-[var(--text-muted)]">—</span>
+                        )
+                      ) : isDs ? (
                         dpp != null ? (
                           <span
                             className={cn(
@@ -534,7 +829,22 @@ export function CorrectnessTab({
                     </td>
 
                     <td className="py-3 px-3">
-                      {isDs && targetEvalId ? (
+                      {isBc ? (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                          <Badge
+                            tone={(item.required_failures?.length || 0) > 0 ? "danger" : "success"}
+                            className="tabular-mono"
+                          >
+                            P0失败 {item.required_failures?.length || 0}
+                          </Badge>
+                          <Badge
+                            tone={(item.non_required_regressions?.length || 0) > 0 ? "warning" : "neutral"}
+                            className="tabular-mono"
+                          >
+                            非必测退化 {item.non_required_regressions?.length || 0}
+                          </Badge>
+                        </div>
+                      ) : isDs && targetEvalId ? (
                         item.coverage_scope === "summary_only" ? (
                           <Badge tone="neutral">仅汇总（无逐题明细）</Badge>
                         ) : item.coverage_scope === "missing_cases_artifact" ? (
@@ -699,6 +1009,8 @@ export function CorrectnessTab({
         </div>
       </div>
 
+      {renderRegressionSuitesSection()}
+
       {/* Right Slide-Over Drawer: Full Backend-Filtered Paginated Inspector */}
       <Sheet
         open={drawerOpen}
@@ -735,6 +1047,44 @@ export function CorrectnessTab({
               </div>
             ) : !evalDoc ? (
               <div className="py-12 text-center text-xs text-[var(--text-muted)]">未找到明细记录</div>
+            ) : evalDoc.eval_type === "badcase" ? (
+              <div className="flex flex-col gap-3">
+                <div className="rounded-[10px] border border-[var(--border)] bg-[var(--surface-subtle)] p-3 text-xs tabular-mono flex flex-wrap gap-4">
+                  <span><b>总尝试:</b> {evalDoc.summary?.counts?.total_attempts ?? evalDoc.total ?? 0}</span>
+                  <span><b>通过:</b> {evalDoc.summary?.counts?.passed_attempts ?? "—"}</span>
+                  <span><b>失败:</b> {evalDoc.summary?.counts?.failed_attempts ?? "—"}</span>
+                  <span><b>请求错:</b> {evalDoc.summary?.counts?.request_errors ?? 0}</span>
+                  <span><b>无法验证:</b> {evalDoc.summary?.counts?.unverifiable_attempts ?? 0}</span>
+                </div>
+                <div className="divide-y divide-[var(--border)] border border-[var(--border)] rounded-[10px]">
+                  {(evalDoc.cases || []).map((c: any, idx: number) => (
+                    <div key={`${c.case_id}-${c.round}-${c.attempt}-${idx}`} className="p-3 text-xs flex flex-col gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="font-bold tabular-mono text-[var(--text)]">{c.case_id}</span>
+                          <Badge tone="neutral" className="tabular-mono">{c.priority}</Badge>
+                          <Badge tone={c.passed === true ? "success" : c.passed === false ? "danger" : "warning"}>
+                            {c.passed === true ? "PASS" : c.passed === false ? c.failure_type || "FAIL" : c.failure_type || "UNVERIFIABLE"}
+                          </Badge>
+                        </div>
+                        <Button variant="secondary" size="sm" onClick={() => openAddToRegressionDraft(c)}>
+                          <BookmarkPlus className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          <span>加入回归集</span>
+                        </Button>
+                      </div>
+                      {Array.isArray(c.rules) && c.rules.length > 0 && (
+                        <div className="flex flex-col gap-1 pl-2 border-l-2 border-[var(--border)]">
+                          {c.rules.map((r: any, rIdx: number) => (
+                            <div key={rIdx} className="tabular-mono text-[11px] text-[var(--text-sec)]">
+                              <b>{r.rule}</b> [{r.passed === true ? "PASS" : r.passed === false ? "FAIL" : "N/A"}] · expected={String(r.expected)} · actual={String(r.actual)}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
             ) : evalDoc.eval_type === "hidden_states" ? (
               <div className="rounded-[10px] border border-[var(--border)] bg-[var(--surface-subtle)] p-4 text-xs tabular-mono flex flex-col gap-2">
                 <div>
@@ -1081,6 +1431,14 @@ export function CorrectnessTab({
                               {(bSide?.is_truncated || bSide?.finish_reason === "length") && (
                                 <Badge tone="warning">基线截断</Badge>
                               )}
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => openAddToRegressionDraft(c)}
+                              >
+                                <BookmarkPlus className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                <span>加入回归集</span>
+                              </Button>
                             </div>
                           </div>
 
@@ -1130,6 +1488,101 @@ export function CorrectnessTab({
                     })}
                   </div>
                 )}
+              </>
+            )}
+          </div>
+        </SheetContent>
+      </Sheet>
+
+      {/* Slide-Over Sheet: Edit & Redact Badcase Draft before Saving */}
+      <Sheet open={draftOpen} onOpenChange={setDraftOpen}>
+        <SheetContent side="right" className="max-w-2xl">
+          <SheetHeader>
+            <SheetTitle>加入回归集（脱敏预览与规则确认）</SheetTitle>
+            <SheetDescription>
+              保存前自动脱敏密钥与凭据；不会自动把基线输出设为预期正确答案，请确认 assert 规则后保存。
+            </SheetDescription>
+          </SheetHeader>
+          <div className="p-5 flex-1 overflow-y-auto flex flex-col gap-3 text-xs">
+            {draftLoading ? (
+              <div className="py-8 text-center text-[var(--text-muted)]">正在生成脱敏草稿...</div>
+            ) : (
+              <>
+                {draftInfo?.missing_request_body && (
+                  <div className="rounded-[8px] border border-[var(--amber)] bg-[var(--amber-soft)] px-3 py-2 text-[var(--amber)] flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    <span>{draftInfo.missing_request_warning || "历史数据缺少完整请求正文，请手动补充 payload 或关联原始文件。"}</span>
+                  </div>
+                )}
+                {draftInfo?.notice && (
+                  <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-2 text-[var(--text-sec)]">
+                    {draftInfo.notice}
+                  </div>
+                )}
+                {draftInfo?.baseline_output_preview && (
+                  <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface-subtle)]/50 px-3 py-2">
+                    <div className="font-semibold text-[var(--text-sec)] mb-1">
+                      基线参考输出（仅供查看，未写入 assert）
+                    </div>
+                    <div className="tabular-mono whitespace-pre-wrap break-words text-[var(--text-muted)]">
+                      {draftInfo.baseline_output_preview}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="font-semibold text-[var(--text-sec)]" htmlFor="bc-target-suite">
+                    目标回归集
+                  </label>
+                  <select
+                    id="bc-target-suite"
+                    value={targetSuiteId}
+                    onChange={(e) => setTargetSuiteId(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-[8px] border border-[var(--control-border)] bg-[var(--surface)] text-[var(--text)] text-xs"
+                  >
+                    <option value="__new__">+ 新建回归集</option>
+                    {badcaseSuites.map((s) => (
+                      <option key={s.suite_id} value={s.suite_id}>
+                        {s.name} ({s.cases_count} 用例)
+                      </option>
+                    ))}
+                  </select>
+                  {targetSuiteId === "__new__" && (
+                    <input
+                      value={newSuiteName}
+                      onChange={(e) => setNewSuiteName(e.target.value)}
+                      placeholder="新回归集名称"
+                      className="px-2.5 py-1.5 rounded-[8px] border border-[var(--control-border)] bg-[var(--surface)] text-[var(--text)] text-xs"
+                    />
+                  )}
+                </div>
+
+                <div>
+                  <div className="font-semibold text-[var(--text-sec)] mb-1">
+                    用例 JSON 草稿（可编辑）
+                  </div>
+                  <textarea
+                    rows={14}
+                    value={draftJsonText}
+                    onChange={(e) => setDraftJsonText(e.target.value)}
+                    className="w-full p-2.5 rounded-[8px] border border-[var(--control-border)] bg-[var(--surface)] text-[var(--text)] font-mono text-[11.5px]"
+                  />
+                </div>
+
+                {draftSaveErr && (
+                  <div role="alert" className="rounded-[8px] border border-[var(--crimson)] bg-[var(--crimson-soft)] px-3 py-2 text-[var(--crimson)]">
+                    {draftSaveErr}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <Button variant="secondary" size="sm" onClick={() => setDraftOpen(false)}>
+                    取消
+                  </Button>
+                  <Button variant="primary" size="sm" disabled={draftSaving} onClick={handleSaveDraftToSuite}>
+                    <span>{draftSaving ? "保存中..." : "保存到回归集"}</span>
+                  </Button>
+                </div>
               </>
             )}
           </div>

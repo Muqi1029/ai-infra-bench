@@ -616,6 +616,7 @@ export function LaunchView({
                   { id: "perf", label: "性能测试预设" },
                   { id: "correctness", label: "正确性评测预设" },
                   { id: "combined", label: "性能 + 正确性组合" },
+                  { id: "stress", label: "带压正确性预设" },
                 ] as Array<{ id: QuickPresetId; label: string }>
               ).map((item) => (
                 <button
@@ -691,6 +692,7 @@ export function LaunchView({
                   disabled: !hiddenStatesSupported,
                 },
                 { id: "sw-slo", label: "SLO 容量搜索", checked: form.enableSlo, key: "enableSlo" as const, disabled: false },
+                { id: "sw-stress", label: "带压正确性 (stress)", checked: form.enableStress, key: "enableStress" as const, disabled: false },
               ].map((item) => (
                 <label
                   key={item.id}
@@ -1400,6 +1402,106 @@ export function LaunchView({
                   className="tabular-mono"
                 />
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* Stress Coordinated Probes Card */}
+        {!form.yamlMode && !form.preservedStepMode && form.enableStress && (
+          <div className="p-5 flex flex-col gap-3">
+            <div>
+              <h3 className="text-[13.5px] font-bold m-0 text-[var(--text)]">
+                带压正确性探测配置 (stress · A04)
+              </h3>
+              <p className="text-xs text-[var(--text-muted)] m-0 mt-0.5">
+                在同一任务中协调背景压测与周期性正确性探测（自动拒绝需隔离清缓存的探测组）。
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="stress-concurrency">并发档位（空格分隔）</Label>
+                <Input
+                  id="stress-concurrency"
+                  value={form.stressConcurrency}
+                  onChange={(e) => setField("stressConcurrency", e.target.value)}
+                  className="tabular-mono"
+                />
+                {fieldErrors["stress-concurrency"] && (
+                  <span className="text-xs text-[var(--crimson)]">{fieldErrors["stress-concurrency"]}</span>
+                )}
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="stress-duration">单档持续时长</Label>
+                <Input
+                  id="stress-duration"
+                  value={form.stressDuration}
+                  onChange={(e) => setField("stressDuration", e.target.value)}
+                  className="tabular-mono"
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="stress-probe-interval">探测间隔</Label>
+                <Input
+                  id="stress-probe-interval"
+                  value={form.stressProbeInterval}
+                  onChange={(e) => setField("stressProbeInterval", e.target.value)}
+                  className="tabular-mono"
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="stress-probe-conc">探测并发上限</Label>
+                <Input
+                  id="stress-probe-conc"
+                  type="number"
+                  min={1}
+                  value={form.stressProbeConcurrency}
+                  onChange={(e) => setField("stressProbeConcurrency", e.target.value)}
+                  className="tabular-mono"
+                />
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-semibold text-[var(--text-sec)]">安全可插拨探测组:</span>
+              {["long_context_boundary", "streaming_thinking_tools", "tokenizer"].map((grp) => {
+                const active = form.stressSpecialtyGroups.includes(grp);
+                return (
+                  <button
+                    key={grp}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() =>
+                      onFormChange((prev) => ({
+                        ...prev,
+                        stressSpecialtyGroups: active
+                          ? prev.stressSpecialtyGroups.filter((g) => g !== grp)
+                          : [...prev.stressSpecialtyGroups, grp],
+                      }))
+                    }
+                    className={cn(
+                      "px-2.5 py-1 rounded-[7px] border tabular-mono cursor-pointer",
+                      active
+                        ? "border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)] font-semibold"
+                        : "border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text-sec)]"
+                    )}
+                  >
+                    {grp}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="stress-cases-yaml">可选：自定义 Badcase YAML（脱敏规则，禁止 custom_checker）</Label>
+              <textarea
+                id="stress-cases-yaml"
+                rows={4}
+                value={form.stressCasesYaml}
+                onChange={(e) => setField("stressCasesYaml", e.target.value)}
+                placeholder="留空则使用所选内置探测组..."
+                className="w-full rounded-[8px] border border-[var(--control-border)] bg-[var(--control-bg)] p-2.5 text-xs tabular-mono text-[var(--text)]"
+              />
+              {fieldErrors["stress-cases-yaml"] && (
+                <span className="text-xs text-[var(--crimson)]">{fieldErrors["stress-cases-yaml"]}</span>
+              )}
             </div>
           </div>
         )}

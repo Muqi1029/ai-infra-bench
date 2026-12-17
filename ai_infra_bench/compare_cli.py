@@ -513,6 +513,81 @@ def render_text_report(result: Mapping[str, Any], *, verbose: bool = False) -> s
         lines.append("")
         lines.append(_format_table("Hidden States Numerical Verification", hs_rows))
 
+    # Badcase Regression Gate
+    bc_items = result.get("badcases") or []
+    if bc_items:
+        bc_rows = [
+            [
+                "Workload",
+                "Base Acc",
+                "Cand Acc",
+                "Required Fail",
+                "Non-Req Regress",
+                "Verdict",
+            ]
+        ]
+        for item in bc_items:
+            ba = item.get("baseline_accuracy")
+            ca = item.get("candidate_accuracy")
+            ba_str = f"{ba * 100:.1f}%" if isinstance(ba, (int, float)) else "N/A"
+            ca_str = f"{ca * 100:.1f}%" if isinstance(ca, (int, float)) else "N/A"
+            req_f = len(item.get("required_failures") or [])
+            non_req = len(item.get("non_required_regressions") or [])
+            v_str = str(item.get("verdict") or "unknown").upper()
+            bc_rows.append(
+                [
+                    str(item.get("workload_label") or "badcases"),
+                    ba_str,
+                    ca_str,
+                    str(req_f),
+                    str(non_req),
+                    v_str,
+                ]
+            )
+        lines.append("")
+        lines.append(_format_table("Badcase Regression Gate", bc_rows))
+
+        for item in bc_items:
+            cases = item.get("cases") or []
+            interesting = [
+                c
+                for c in cases
+                if verbose
+                or c.get("change")
+                in {"regressed", "improved", "both_wrong", "incomplete"}
+                or (c.get("required") and c.get("candidate_passed") is False)
+            ]
+            if interesting:
+                c_rows = [["Case ID", "Priority", "Required", "Base", "Cand", "Change"]]
+                for c in interesting:
+                    b_s = (
+                        "PASS"
+                        if c.get("baseline_passed") is True
+                        else ("FAIL" if c.get("baseline_passed") is False else "N/A")
+                    )
+                    c_s = (
+                        "PASS"
+                        if c.get("candidate_passed") is True
+                        else ("FAIL" if c.get("candidate_passed") is False else "N/A")
+                    )
+                    c_rows.append(
+                        [
+                            str(c.get("case_id") or ""),
+                            str(c.get("priority") or ""),
+                            "YES" if c.get("required") else "NO",
+                            b_s,
+                            c_s,
+                            str(c.get("change") or ""),
+                        ]
+                    )
+                lines.append("")
+                lines.append(
+                    _format_table(
+                        f"Badcase Details: {item.get('workload_label') or 'badcases'}",
+                        c_rows,
+                    )
+                )
+
     # Rules summary
     rule_results = result.get("rule_results") or []
     if rule_results:

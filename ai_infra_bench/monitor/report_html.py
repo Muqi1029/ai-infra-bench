@@ -272,7 +272,36 @@ def render_offline_compare_html(compare_summary: Mapping[str, Any]) -> str:
 
     corr_rows: list[str] = []
     for c in correctness:
-        if c.get("eval_type") == "dataset":
+        if c.get("eval_type") == "badcase":
+            b_raw = c.get("baseline_accuracy")
+            c_raw = c.get("candidate_accuracy")
+            b_acc = f"{float(b_raw) * 100:.2f}%" if b_raw is not None else "—"
+            c_acc = f"{float(c_raw) * 100:.2f}%" if c_raw is not None else "—"
+            if b_raw is not None and c_raw is not None:
+                d_pp = (float(c_raw) - float(b_raw)) * 100.0
+                d_cls = "good" if d_pp >= 0 else "bad"
+                dpp_txt = f"{d_pp:+.1f} pp"
+            else:
+                d_cls = "neutral"
+                dpp_txt = "—"
+            p = c.get("passed")
+            p_txt = "通过" if p is True else ("未通过" if p is False else "未判定")
+            p_cls = "good" if p is True else ("bad" if p is False else "neutral")
+            req_f = c.get("required_failures") or []
+            non_req = c.get("non_required_regressions") or []
+            detail_txt = (
+                f"P0失败={len(req_f)}"
+                + (f" ({','.join(req_f)})" if req_f else "")
+                + f", 非必测退化={len(non_req)}"
+            )
+            corr_rows.append(
+                f"<tr><td>{_esc(c.get('suite_name'))}</td><td>badcase</td>"
+                f'<td class="num">{_esc(b_acc)}</td><td class="num">{_esc(c_acc)}</td>'
+                f'<td class="num delta-{d_cls}">{_esc(dpp_txt)}</td>'
+                f"<td>{_esc(detail_txt)}</td>"
+                f'<td><span class="badge {p_cls}">{_esc(p_txt)}</span></td></tr>'
+            )
+        elif c.get("eval_type") == "dataset":
             b_acc = (
                 f"{c['baseline_accuracy'] * 100:.2f}%"
                 if c.get("baseline_accuracy") is not None

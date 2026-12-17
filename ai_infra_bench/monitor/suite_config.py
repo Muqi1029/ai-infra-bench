@@ -40,6 +40,8 @@ SUPPORTED_JOB_TYPES = (
     "eval_dataset",
     "eval_logits",
     "eval_hidden_states",
+    "badcase",
+    "stress",
     "suite",
 )
 
@@ -710,6 +712,467 @@ def validate_eval_hidden_states_params(
     return out
 
 
+def assert_no_custom_checker(
+    raw_doc: Mapping[str, Any], *, prefix: str = "params"
+) -> None:
+    """Reject Python custom_checker usage anywhere in Studio configs (HTTP 400 custom_checker_forbidden)."""
+
+    def _scan(node: Any, path: str) -> None:
+        if isinstance(node, Mapping):
+            if node.get("allow_custom_checker") not in (None, False, ""):
+                raise JobValidationError(
+                    f"{path}.allow_custom_checker: 共享 Studio 禁用自定义 Python custom_checker，请使用内置断言",
+                    code="custom_checker_forbidden",
+                    field=f"{path}.allow_custom_checker",
+                )
+            if node.get("custom_checker") not in (None, "", False):
+                raise JobValidationError(
+                    f"{path}.custom_checker: 共享 Studio 禁用自定义 Python custom_checker，请使用内置断言",
+                    code="custom_checker_forbidden",
+                    field=f"{path}.custom_checker",
+                )
+            for key, val in node.items():
+                if key in {"allow_custom_checker", "custom_checker"}:
+                    continue
+                _scan(val, f"{path}.{key}")
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                _scan(item, f"{path}[{idx}]")
+
+    _scan(raw_doc, prefix)
+
+
+def _str_list_opt(raw: Any, field: str) -> list[str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        items = [s.strip() for s in raw.split(",") if s.strip()]
+        return items or None
+    if not isinstance(raw, list):
+        raise JobValidationError(
+            f"{field} 必须是字符串列表", code="invalid_param", field=field
+        )
+    out: list[str] = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, str) or not item.strip():
+            raise JobValidationError(
+                f"{field}[{i}] 必须是非空字符串",
+                code="invalid_param",
+                field=f"{field}[{i}]",
+            )
+        out.append(item.strip())
+    return out or None
+
+
+def validate_badcase_params(
+    params: Mapping[str, Any], *, prefix: str = "params"
+) -> dict[str, Any]:
+    """Validate Studio badcase regression job params and block custom_checker."""
+    from ai_infra_bench.badcase.schema import (
+        BadcaseConfigError,
+        load_badcase_file,
+        validate_badcase_spec,
+    )
+
+    assert_no_custom_checker(params, prefix=prefix)
+
+    suite_id = params.get("suite_id")
+    raw_yaml = params.get("badcase_yaml")
+    raw_cases = params.get("cases")
+    raw_path = params.get("path")
+
+    provided = sum(
+        1 for x in (suite_id, raw_yaml, raw_cases, raw_path) if x not in (None, "")
+    )
+    if provided == 0:
+        raise JobValidationError(
+            f"{prefix}: badcase 任务需要 suite_id、cases、badcase_yaml 或 path 之一",
+            code="missing_field",
+            field=f"{prefix}.suite_id",
+        )
+
+    case_ids = _str_list_opt(
+        params.get("case_ids") or params.get("case_id"), f"{prefix}.case_ids"
+    )
+    tags = _str_list_opt(params.get("tags") or params.get("tag"), f"{prefix}.tags")
+    req_prios = _str_list_opt(
+        params.get("required_priorities"), f"{prefix}.required_priorities"
+    )
+    req_cids = _str_list_opt(
+        params.get("required_case_ids"), f"{prefix}.required_case_ids"
+    )
+
+    repeat = _as_int(
+        params.get("repeat", 1),
+        field=f"{prefix}.repeat",
+        min_value=1,
+        default=1,
+    )
+    attempts = (
+        _as_int(params["attempts"], field=f"{prefix}.attempts", min_value=1)
+        if params.get("attempts") is not None
+        else None
+    )
+    max_conc = _as_int(
+        params.get("max_concurrency", 1),
+        field=f"{prefix}.max_concurrency",
+        min_value=1,
+        default=1,
+    )
+    req_timeout = _as_float(
+        params.get("request_timeout", 60.0),
+        field=f"{prefix}.request_timeout",
+        min_value=0.001,
+        default=60.0,
+    )
+    override_payload = _normalize_override_payload(
+        params.get("override_payload"), f"{prefix}.override_payload"
+    )
+
+    out: dict[str, Any] = {
+        "name": str(
+            params.get("name") or params.get("suite_name") or "badcases"
+        ).strip()
+        or "badcases",
+        "repeat": repeat,
+        "max_concurrency": max_conc,
+        "request_timeout": req_timeout,
+        "allow_custom_checker": False,
+    }
+    if suite_id not in (None, ""):
+        if not isinstance(suite_id, str) or not suite_id.strip():
+            raise JobValidationError(
+                f"{prefix}.suite_id 必须是非空字符串",
+                code="invalid_param",
+                field=f"{prefix}.suite_id",
+            )
+        out["suite_id"] = suite_id.strip()
+
+    parsed_doc: dict[str, Any] | None = None
+    if raw_yaml not in (None, ""):
+        if not isinstance(raw_yaml, str):
+            raise JobValidationError(
+                f"{prefix}.badcase_yaml 必须是 YAML 字符串",
+                code="invalid_param",
+                field=f"{prefix}.badcase_yaml",
+            )
+        try:
+            loaded = yaml.safe_load(raw_yaml)
+        except yaml.YAMLError as exc:
+            raise JobValidationError(
+                f"{prefix}.badcase_yaml YAML 解析失败: {exc}",
+                code="invalid_yaml",
+                field=f"{prefix}.badcase_yaml",
+            ) from exc
+        if not isinstance(loaded, Mapping):
+            raise JobValidationError(
+                f"{prefix}.badcase_yaml 根节点必须是映射",
+                code="invalid_param",
+                field=f"{prefix}.badcase_yaml",
+            )
+        assert_no_custom_checker(loaded, prefix=f"{prefix}.badcase_yaml")
+        parsed_doc = dict(loaded)
+    elif raw_cases is not None:
+        if not isinstance(raw_cases, list) or not raw_cases:
+            raise JobValidationError(
+                f"{prefix}.cases 必须是非空数组",
+                code="invalid_param",
+                field=f"{prefix}.cases",
+            )
+        parsed_doc = {"version": 1, "cases": raw_cases}
+        if req_prios is not None:
+            parsed_doc["required_priorities"] = req_prios
+        if req_cids is not None:
+            parsed_doc["required_case_ids"] = req_cids
+
+    if parsed_doc is not None:
+        try:
+            validated_spec = validate_badcase_spec(
+                parsed_doc,
+                case_ids=case_ids,
+                tags=tags,
+                required_priorities=req_prios,
+                required_case_ids=req_cids,
+            )
+        except BadcaseConfigError as exc:
+            raise JobValidationError(
+                f"{prefix}: {exc}", code="invalid_param", field=prefix
+            ) from exc
+        out["cases"] = [dict(c) for c in (parsed_doc.get("cases") or [])]
+        if req_prios is None:
+            req_prios = list(validated_spec.required_priorities)
+        if req_cids is None:
+            req_cids = list(validated_spec.required_case_ids)
+    elif raw_path not in (None, ""):
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise JobValidationError(
+                f"{prefix}.path 必须是非空字符串",
+                code="invalid_param",
+                field=f"{prefix}.path",
+            )
+        try:
+            spec = load_badcase_file(
+                raw_path.strip(),
+                case_ids=case_ids,
+                tags=tags,
+                required_priorities=req_prios,
+                required_case_ids=req_cids,
+            )
+        except BadcaseConfigError as exc:
+            raise JobValidationError(
+                f"{prefix}.path: {exc}", code="invalid_param", field=f"{prefix}.path"
+            ) from exc
+        if any(c.custom_checker for c in spec.cases):
+            raise JobValidationError(
+                f"{prefix}.path: 共享 Studio 禁用自定义 Python custom_checker",
+                code="custom_checker_forbidden",
+                field=f"{prefix}.path",
+            )
+        out["path"] = str(Path(raw_path.strip()).resolve())
+        if req_prios is None:
+            req_prios = list(spec.required_priorities)
+        if req_cids is None:
+            req_cids = list(spec.required_case_ids)
+
+    if case_ids is not None:
+        out["case_ids"] = case_ids
+    if tags is not None:
+        out["tags"] = tags
+    if req_prios is not None:
+        out["required_priorities"] = req_prios
+    if req_cids is not None:
+        out["required_case_ids"] = req_cids
+    if attempts is not None:
+        out["attempts"] = attempts
+    if override_payload is not None:
+        out["override_payload"] = override_payload
+    for opt_key in ("model", "api_key"):
+        if params.get(opt_key) not in (None, ""):
+            out[opt_key] = params[opt_key]
+    return out
+
+
+def validate_stress_params(
+    params: Mapping[str, Any], *, prefix: str = "params"
+) -> dict[str, Any]:
+    """Validate coordinated background stress + correctness probe parameters for Studio."""
+    from ai_infra_bench.specialty.generators import ISOLATED_ONLY_GROUPS, resolve_groups
+    from ai_infra_bench.stress.runner import StressConfigError, parse_duration_seconds
+
+    assert_no_custom_checker(params, prefix=prefix)
+
+    suite_id = params.get("suite_id")
+    raw_yaml = params.get("badcase_yaml")
+    raw_cases = params.get("cases")
+    raw_path = params.get("path") or params.get("cases_path")
+    spec_groups = params.get("specialty_groups")
+
+    if not any(
+        x not in (None, "", [])
+        for x in (suite_id, raw_yaml, raw_cases, raw_path, spec_groups)
+    ):
+        raise JobValidationError(
+            f"{prefix}: stress 任务至少需要 suite_id、cases、badcase_yaml、cases_path 或 specialty_groups 之一",
+            code="missing_field",
+            field=f"{prefix}.suite_id",
+        )
+
+    resolved_groups: list[str] = []
+    if spec_groups not in (None, "", []):
+        try:
+            resolved_groups = list(resolve_groups(spec_groups))
+        except Exception as exc:
+            raise JobValidationError(
+                f"{prefix}.specialty_groups: {exc}",
+                code="invalid_param",
+                field=f"{prefix}.specialty_groups",
+            ) from exc
+        allow_isolated = _as_bool(
+            params.get("allow_isolated_specialty"),
+            field=f"{prefix}.allow_isolated_specialty",
+            default=False,
+        )
+        if not allow_isolated:
+            bad_iso = [g for g in resolved_groups if g in set(ISOLATED_ONLY_GROUPS)]
+            if bad_iso:
+                raise JobValidationError(
+                    f"{prefix}.specialty_groups: {', '.join(bad_iso)} 属于隔离独占场景，不能与带压探测并发混跑",
+                    code="invalid_param",
+                    field=f"{prefix}.specialty_groups",
+                )
+
+    raw_mc = params.get("max_concurrency")
+    mc_list: list[int] | None = None
+    if raw_mc not in (None, "", []):
+        if isinstance(raw_mc, (int, str)):
+            items = [int(x) for x in str(raw_mc).replace(",", " ").split() if x.strip()]
+        elif isinstance(raw_mc, list):
+            items = [int(x) for x in raw_mc]
+        else:
+            raise JobValidationError(
+                f"{prefix}.max_concurrency 必须是整数或列表",
+                code="invalid_param",
+                field=f"{prefix}.max_concurrency",
+            )
+        if not items or any(c < 1 for c in items):
+            raise JobValidationError(
+                f"{prefix}.max_concurrency 每一项必须 >= 1",
+                code="invalid_param",
+                field=f"{prefix}.max_concurrency",
+            )
+        mc_list = items
+
+    raw_qps = params.get("qps")
+    qps_list: list[float] | None = None
+    if raw_qps not in (None, "", []):
+        try:
+            if isinstance(raw_qps, (int, float, str)):
+                q_items = [
+                    float(x)
+                    for x in str(raw_qps).replace(",", " ").split()
+                    if x.strip()
+                ]
+            elif isinstance(raw_qps, list):
+                q_items = [float(x) for x in raw_qps]
+            else:
+                raise ValueError("invalid qps")
+        except (TypeError, ValueError) as exc:
+            raise JobValidationError(
+                f"{prefix}.qps 必须是正数或列表",
+                code="invalid_param",
+                field=f"{prefix}.qps",
+            ) from exc
+        if not q_items or any(q <= 0.0 for q in q_items):
+            raise JobValidationError(
+                f"{prefix}.qps 每一项必须 > 0",
+                code="invalid_param",
+                field=f"{prefix}.qps",
+            )
+        qps_list = q_items
+
+    if mc_list is None and qps_list is None:
+        mc_list = [1, 8]
+
+    try:
+        duration_s = parse_duration_seconds(
+            params.get("duration_s", params.get("duration", 10.0)),
+            field_name=f"{prefix}.duration_s",
+        )
+        probe_interval_s = parse_duration_seconds(
+            params.get("probe_interval_s", params.get("probe_interval", 2.0)),
+            field_name=f"{prefix}.probe_interval_s",
+        )
+    except StressConfigError as exc:
+        raise JobValidationError(str(exc), code="invalid_param", field=prefix) from exc
+
+    probe_conc = _as_int(
+        params.get("probe_concurrency", 1),
+        field=f"{prefix}.probe_concurrency",
+        min_value=1,
+        default=1,
+    )
+    total_cap = (
+        _as_int(
+            params["total_inflight_cap"],
+            field=f"{prefix}.total_inflight_cap",
+            min_value=1,
+        )
+        if params.get("total_inflight_cap") is not None
+        else None
+    )
+    warmup_requests = _as_int(
+        params.get("warmup_requests", 0),
+        field=f"{prefix}.warmup_requests",
+        min_value=0,
+        default=0,
+    )
+    input_len = _as_int(
+        params.get("input_len", 64),
+        field=f"{prefix}.input_len",
+        min_value=1,
+        default=64,
+    )
+    output_len = _as_int(
+        params.get("output_len", 16),
+        field=f"{prefix}.output_len",
+        min_value=1,
+        default=16,
+    )
+    override_payload = _normalize_override_payload(
+        params.get("override_payload"), f"{prefix}.override_payload"
+    )
+
+    out: dict[str, Any] = {
+        "name": str(params.get("name") or "stress-check").strip() or "stress-check",
+        "duration_s": float(duration_s),
+        "probe_interval_s": float(probe_interval_s),
+        "probe_concurrency": int(probe_conc),
+        "warmup_requests": int(warmup_requests),
+        "input_len": int(input_len),
+        "output_len": int(output_len),
+        "allow_custom_checker": False,
+    }
+    if mc_list is not None:
+        out["max_concurrency"] = mc_list
+    if qps_list is not None:
+        out["qps"] = qps_list
+    if total_cap is not None:
+        out["total_inflight_cap"] = total_cap
+    if resolved_groups:
+        out["specialty_groups"] = resolved_groups
+
+    # Reuse validate_badcase_params validation when cases/yaml/path/suite_id supplied
+    if any(x not in (None, "") for x in (suite_id, raw_yaml, raw_cases, raw_path)):
+        bc_sub = {
+            k: params[k]
+            for k in (
+                "name",
+                "suite_id",
+                "badcase_yaml",
+                "cases",
+                "required_priorities",
+                "required_case_ids",
+                "case_ids",
+                "tags",
+            )
+            if k in params and params[k] is not None
+        }
+        if raw_path not in (None, ""):
+            bc_sub["path"] = raw_path
+        validated_bc = validate_badcase_params(bc_sub, prefix=prefix)
+        for copy_key in (
+            "suite_id",
+            "cases",
+            "path",
+            "required_priorities",
+            "required_case_ids",
+            "case_ids",
+            "tags",
+        ):
+            if copy_key in validated_bc:
+                out[copy_key] = validated_bc[copy_key]
+
+    if params.get("workload_requests") is not None:
+        if (
+            not isinstance(params["workload_requests"], list)
+            or not params["workload_requests"]
+        ):
+            raise JobValidationError(
+                f"{prefix}.workload_requests 必须是非空列表",
+                code="invalid_param",
+                field=f"{prefix}.workload_requests",
+            )
+        out["workload_requests"] = list(params["workload_requests"])
+    if params.get("workload_path") not in (None, ""):
+        out["workload_path"] = str(params["workload_path"])
+    if override_payload is not None:
+        out["override_payload"] = override_payload
+    for opt_key in ("model", "api_key"):
+        if params.get(opt_key) not in (None, ""):
+            out[opt_key] = params[opt_key]
+    return out
+
+
 _STUDIO_UNSUPPORTED_PERF_KEYS = frozenset({"tokenizer"})
 _STUDIO_ALLOWED_PERF_KEYS = frozenset(
     {
@@ -1161,9 +1624,49 @@ def yaml_suite_to_steps(
                     p["override_payload"] = default_override
                 validated = validate_eval_hidden_states_params(p, prefix=sub_fp)
                 steps.append({"type": "eval_hidden_states", "params": validated})
+            elif "badcases" in item:
+                extra_outer = sorted(
+                    set(str(k) for k in item.keys()) - {"badcases", "name"}
+                )
+                if extra_outer:
+                    raise JobValidationError(
+                        f"{fp}.{extra_outer[0]}: badcases 步骤存在未知外层字段 ({', '.join(extra_outer)})",
+                        code="unknown_field",
+                        field=f"{fp}.{extra_outer[0]}",
+                    )
+                raw_cfg = item["badcases"]
+                if not isinstance(raw_cfg, Mapping):
+                    raise JobValidationError(
+                        f"{fp}.badcases 必须是对象",
+                        code="invalid_param",
+                        field=f"{fp}.badcases",
+                    )
+                sub_fp = f"{fp}.badcases"
+                p = dict(raw_cfg)
+                if "name" not in p and item.get("name"):
+                    p["name"] = item["name"]
+                if p.get("path") is not None:
+                    try:
+                        p["path"] = resolve_suite_local_path(
+                            str(p["path"]),
+                            resolved_base_dir,
+                            f"{sub_fp}.path",
+                            require_exists=True,
+                        )
+                    except SuiteConfigError as exc:
+                        raise JobValidationError(
+                            str(exc), code="file_not_found", field=f"{sub_fp}.path"
+                        ) from exc
+                p["model"] = inherit_suite_value(p, "model", default_model)
+                if default_override is not None and (
+                    "override_payload" not in p or p["override_payload"] is None
+                ):
+                    p["override_payload"] = default_override
+                validated = validate_badcase_params(p, prefix=sub_fp)
+                steps.append({"type": "badcase", "params": validated})
             else:
                 raise JobValidationError(
-                    f"{fp} 必须包含 dataset、logits 或 hidden_states",
+                    f"{fp} 必须包含 dataset、logits、hidden_states 或 badcases",
                     code="invalid_param",
                     field=fp,
                 )
@@ -1217,6 +1720,10 @@ def validate_and_normalize_job(
         return "eval_logits", validate_eval_logits_params(params)
     if job_type == "eval_hidden_states":
         return "eval_hidden_states", validate_eval_hidden_states_params(params)
+    if job_type == "badcase":
+        return "badcase", validate_badcase_params(params)
+    if job_type == "stress":
+        return "stress", validate_stress_params(params)
 
     # Suite job: either explicit steps or yaml_config / suite_config
     if params.get("yaml_config") is not None:
@@ -1262,6 +1769,8 @@ def validate_and_normalize_job(
             "eval_dataset",
             "eval_logits",
             "eval_hidden_states",
+            "badcase",
+            "stress",
         }:
             raise JobValidationError(
                 f"不支持的套件步骤类型 {stype!r}",
@@ -1351,6 +1860,31 @@ def build_job_preview(job_type: str, safe_params: Mapping[str, Any]) -> dict[str
             )
             if stype == "eval_logits":
                 item["top_logprobs"] = sp.get("top_logprobs")
+        elif stype == "badcase":
+            item.update(
+                {
+                    "name": sp.get("name"),
+                    "suite_id": sp.get("suite_id"),
+                    "path": sp.get("path"),
+                    "case_count": len(sp.get("cases") or []),
+                    "required_priorities": sp.get("required_priorities") or ["P0"],
+                    "repeat": sp.get("repeat", 1),
+                    "max_concurrency": sp.get("max_concurrency", 1),
+                }
+            )
+        elif stype == "stress":
+            item.update(
+                {
+                    "name": sp.get("name"),
+                    "suite_id": sp.get("suite_id"),
+                    "max_concurrency": sp.get("max_concurrency"),
+                    "qps": sp.get("qps"),
+                    "duration_s": sp.get("duration_s"),
+                    "probe_interval_s": sp.get("probe_interval_s"),
+                    "probe_concurrency": sp.get("probe_concurrency", 1),
+                    "specialty_groups": sp.get("specialty_groups") or [],
+                }
+            )
         elif stype == "slo":
             item.update(
                 {

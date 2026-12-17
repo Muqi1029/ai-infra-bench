@@ -1,0 +1,31 @@
+version: 1
+name: stress-example-probes
+description: Synthetic correctness probes injected periodically during stress load.
+required_priorities:
+  - P0
+cases:
+  - case_id: probe-math-42
+    priority: P0
+    tags: [arithmetic, deterministic]
+    payload:
+      messages:
+        - role: user
+          content: "Reply with 42."
+      temperature: 0
+      max_tokens: 16
+    assert:
+      contains: "42"
+      not_empty: true
+      no_repetition: true
+  - case_id: probe-nonempty-ok
+    priority: P1
+    tags: [sanity]
+    payload:
+      messages:
+        - role: user
+          content: "Confirm service readiness."
+      temperature: 0
+      max_tokens: 16
+    assert:
+      not_empty: true
+      finish_reason: stop

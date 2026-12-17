@@ -1,0 +1,88 @@
+# Example configuration search for `aib tune` (Task A11).
+# Preview combinations & budget without sending requests or starting servers:
+#   python -m ai_infra_bench.tune.cli examples/tune/search.yaml --dry-run
+#
+# Run against a local launcher or deployed endpoints (see examples/tune/README.md):
+#   python -m ai_infra_bench.tune.cli examples/tune/search.yaml --output-dir /tmp/aib-tune-demo
+
+model: demo-model
+seed: 42
+repeats: 1
+mode: same_load
+verify_config: true
+
+parameter_grid:
+  tp_size: [1, 2]
+  enable_cuda_graph: [true, false]
+  chunked_prefill_size: [2048, 4096]
+  max_running_requests: [64, 128]
+
+# Exclude known invalid combinations from the search space
+invalid_combinations:
+  - tp_size: 1
+    max_running_requests: 128
+
+# Explicit local launcher command template (only child processes spawned by this run are managed)
+launcher:
+  host: "127.0.0.1"
+  startup_timeout_s: 30
+  ready_interval_s: 0.2
+  health_paths: ["/health", "/v1/models", "/get_server_info"]
+  cmd:
+    - python
+    - -m
+    - sglang.launch_server
+    - --host
+    - "{host}"
+    - --port
+    - "{port}"
+    - --tp-size
+    - "{tp_size}"
+    - --chunked-prefill-size
+    - "{chunked_prefill_size}"
+    - --max-running-requests
+    - "{max_running_requests}"
+
+# Fixed workload & per-request Goodput SLO thresholds
+performance:
+  name: short_load
+  dataset: random
+  input_len: 128
+  output_len: 16
+  num_requests: 20
+  num_warmup_requests: 2
+  disable_flush_cache: true
+  concurrency: [4]
+  goodput:
+    ttft: 200
+    tpot: 50
+
+# Correctness gate (checked via ai_infra_bench.compare against fixed baseline if provided)
+correctness:
+  - badcases:
+      name: critical_badcases
+      path: ../badcases/cases.yaml
+      required_priorities: ["P0"]
+      repeat: 1
+
+# SLO & correctness constraints
+constraints:
+  max_p99_ttft_ms: 200
+  max_p99_tpot_ms: 50
+  max_failure_rate: 0.01
+  max_accuracy_drop_pp: 1.0
+  required_priorities: ["P0"]
+
+objective: max_goodput
+tie_break_order:
+  - p99_ttft_ms
+  - p99_tpot_ms
+  - tp_size
+  - max_running_requests
+  - config_id
+
+budget:
+  max_candidates: 8
+  max_requests: 240
+  max_seconds: 600
+  max_concurrency: 8

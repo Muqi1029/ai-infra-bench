@@ -120,6 +120,25 @@ _LOGITS_ITEM_KEYS = frozenset(
     }
 )
 
+_BADCASE_ITEM_KEYS = frozenset(
+    {
+        "name",
+        "path",
+        "cases",
+        "case_id",
+        "case_ids",
+        "tag",
+        "tags",
+        "required_priorities",
+        "required_case_ids",
+        "max_concurrency",
+        "repeat",
+        "attempts",
+        "allow_custom_checker",
+        "override_payload",
+    }
+)
+
 _PERF_DATASETS = frozenset({"random", "gsm8k", "gpqa", "sharegpt"})
 _EVAL_DATASETS = frozenset({"gsm8k", "aime25", "gpqa", "hle", "constrained_decoding"})
 
@@ -195,6 +214,34 @@ class LogitsWorkloadSpec:
 
 
 @dataclass
+class BadcaseWorkloadSpec:
+    name: str
+    path: str | None
+    inline_doc: Dict[str, Any] | None
+    case_ids: List[str] | None
+    tags: List[str] | None
+    required_priorities: List[str]
+    required_case_ids: List[str]
+    repeat: int
+    attempts: int | None
+    max_concurrency: int
+    allow_custom_checker: bool
+    override_payload: str | None
+    validated_suite: Any = None
+
+
+@dataclass
+class SpecialtyWorkloadSpec:
+    name: str
+    groups: List[str]
+    options: Dict[str, Any]
+    repeat: int
+    override_payload: str | None
+    seed: int
+    request_timeout: float
+
+
+@dataclass
 class SuiteConfig:
     config_path: Path
     model: str | None
@@ -205,6 +252,8 @@ class SuiteConfig:
     performance: List[PerfWorkloadSpec] = field(default_factory=list)
     correctness_datasets: List[DatasetWorkloadSpec] = field(default_factory=list)
     correctness_logits: List[LogitsWorkloadSpec] = field(default_factory=list)
+    correctness_badcases: List[BadcaseWorkloadSpec] = field(default_factory=list)
+    correctness_specialty: List[SpecialtyWorkloadSpec] = field(default_factory=list)
 
 
 def _check_unknown_keys(
@@ -347,6 +396,7 @@ def extract_suite_root_defaults(
     default_override = _normalize_override(
         raw_doc.get("override_payload"), "override_payload"
     )
+
     return {
         "model": model,
         "seed": seed,
@@ -681,6 +731,8 @@ def load_and_validate_suite(
     raw_corr = raw_doc.get("correctness")
     ds_specs: List[DatasetWorkloadSpec] = []
     lg_specs: List[LogitsWorkloadSpec] = []
+    bc_specs: List[BadcaseWorkloadSpec] = []
+    sp_specs: List[SpecialtyWorkloadSpec] = []
     if raw_corr is not None:
         if not isinstance(raw_corr, list):
             raise SuiteConfigError("correctness must be a list of check mappings")
@@ -911,12 +963,241 @@ def load_and_validate_suite(
                         override_payload=ds_override,
                     )
                 )
-            else:
-                raise SuiteConfigError(
-                    f"{fp}: correctness entry must define either 'dataset' or 'logits'"
+            elif "badcases" in item or item.get("type") == "badcases":
+                from ai_infra_bench.badcase.schema import (
+                    BadcaseConfigError,
+                    load_badcase_file,
+                    validate_badcase_spec,
                 )
 
-    if not perf_specs and not ds_specs and not lg_specs:
+                if "badcases" in item:
+                    extra_outer = set(str(k) for k in item.keys()) - {
+                        "badcases",
+                        "name",
+                    }
+                    if extra_outer:
+                        raise SuiteConfigError(
+                            f"{fp}: unknown key(s) alongside 'badcases': {', '.join(sorted(extra_outer))}"
+                        )
+                    bc_raw = item["badcases"]
+                    if not isinstance(bc_raw, Mapping):
+                        raise SuiteConfigError(f"{fp}.badcases must be a mapping")
+                    bc_map: Mapping[str, Any] = bc_raw
+                    sub_fp = f"{fp}.badcases"
+                else:
+                    bc_map = {k: v for k, v in item.items() if k != "type"}
+                    sub_fp = fp
+
+                _check_unknown_keys(bc_map, _BADCASE_ITEM_KEYS, sub_fp)
+                raw_bc_path = bc_map.get("path")
+                raw_bc_cases = bc_map.get("cases")
+                if raw_bc_path is not None and raw_bc_cases is not None:
+                    raise SuiteConfigError(
+                        f"{sub_fp}: cannot specify both 'path' and inline 'cases'"
+                    )
+                if raw_bc_path is None and raw_bc_cases is None:
+                    raise SuiteConfigError(
+                        f"{sub_fp}: must specify 'path' or inline 'cases'"
+                    )
+
+                def _str_list_opt(val: Any, fpath: str) -> List[str] | None:
+                    if val is None:
+                        return None
+                    if isinstance(val, str):
+                        return [val.strip()] if val.strip() else []
+                    if isinstance(val, Sequence) and not isinstance(
+                        val, (bytes, bytearray)
+                    ):
+                        return [str(x).strip() for x in val if str(x).strip()]
+                    raise SuiteConfigError(f"{fpath} must be a list of strings")
+
+                bc_case_ids = _str_list_opt(
+                    bc_map.get("case_ids") or bc_map.get("case_id"),
+                    f"{sub_fp}.case_ids",
+                )
+                bc_tags = _str_list_opt(
+                    bc_map.get("tags") or bc_map.get("tag"), f"{sub_fp}.tags"
+                )
+                req_prios = _str_list_opt(
+                    bc_map.get("required_priorities"), f"{sub_fp}.required_priorities"
+                )
+                req_cids = _str_list_opt(
+                    bc_map.get("required_case_ids"), f"{sub_fp}.required_case_ids"
+                )
+                bc_repeat = _as_int(
+                    bc_map.get("repeat", 1), f"{sub_fp}.repeat", min_val=1
+                )
+                bc_attempts = (
+                    _as_int(bc_map["attempts"], f"{sub_fp}.attempts", min_val=1)
+                    if bc_map.get("attempts") is not None
+                    else None
+                )
+                bc_conc = _as_int(
+                    bc_map.get("max_concurrency", 1),
+                    f"{sub_fp}.max_concurrency",
+                    min_val=1,
+                )
+                bc_allow_custom = _as_bool(
+                    bc_map.get("allow_custom_checker", False),
+                    f"{sub_fp}.allow_custom_checker",
+                )
+                bc_override = _normalize_override(
+                    inherit_suite_value(bc_map, "override_payload", default_override),
+                    f"{sub_fp}.override_payload",
+                )
+                bc_name = str(
+                    bc_map.get("name")
+                    or item.get("name")
+                    or f"badcases_{len(bc_specs)}"
+                )
+                resolved_bc_path: str | None = None
+                inline_doc: Dict[str, Any] | None = None
+                try:
+                    if raw_bc_path is not None:
+                        resolved_bc_path = _resolve_local_path(
+                            str(raw_bc_path),
+                            base_dir,
+                            f"{sub_fp}.path",
+                            require_exists=True,
+                        )
+                        validated_bc = load_badcase_file(
+                            resolved_bc_path,
+                            case_ids=bc_case_ids,
+                            tags=bc_tags,
+                            required_priorities=req_prios,
+                            required_case_ids=req_cids,
+                        )
+                    else:
+                        inline_doc = {
+                            "version": 1,
+                            "cases": list(raw_bc_cases or []),
+                            **(
+                                {"required_priorities": req_prios}
+                                if req_prios is not None
+                                else {}
+                            ),
+                            **(
+                                {"required_case_ids": req_cids}
+                                if req_cids is not None
+                                else {}
+                            ),
+                        }
+                        validated_bc = validate_badcase_spec(
+                            inline_doc,
+                            base_dir=base_dir,
+                            case_ids=bc_case_ids,
+                            tags=bc_tags,
+                            required_priorities=req_prios,
+                            required_case_ids=req_cids,
+                        )
+                except BadcaseConfigError as exc:
+                    raise SuiteConfigError(f"{sub_fp}: {exc}") from exc
+
+                bc_specs.append(
+                    BadcaseWorkloadSpec(
+                        name=bc_name,
+                        path=resolved_bc_path,
+                        inline_doc=inline_doc,
+                        case_ids=bc_case_ids,
+                        tags=bc_tags,
+                        required_priorities=list(validated_bc.required_priorities),
+                        required_case_ids=list(validated_bc.required_case_ids),
+                        repeat=bc_repeat,
+                        attempts=bc_attempts,
+                        max_concurrency=bc_conc,
+                        allow_custom_checker=bc_allow_custom,
+                        override_payload=bc_override,
+                        validated_suite=validated_bc,
+                    )
+                )
+            elif "specialty" in item or item.get("type") == "specialty":
+                from ai_infra_bench.specialty.generators import resolve_groups
+                from ai_infra_bench.specialty.runner import SpecialtyConfigError
+
+                if "specialty" in item:
+                    extra_outer = set(str(k) for k in item.keys()) - {
+                        "specialty",
+                        "name",
+                    }
+                    if extra_outer:
+                        raise SuiteConfigError(
+                            f"{fp}: unknown key(s) alongside 'specialty': {', '.join(sorted(extra_outer))}"
+                        )
+                    sp_raw = item["specialty"]
+                    if not isinstance(sp_raw, Mapping):
+                        raise SuiteConfigError(f"{fp}.specialty must be a mapping")
+                    sub_fp = f"{fp}.specialty"
+                    sp_map: Dict[str, Any] = dict(sp_raw)
+                else:
+                    sub_fp = fp
+                    sp_map = {k: v for k, v in item.items() if k != "type"}
+
+                raw_groups = sp_map.get("groups") or sp_map.get("group")
+                try:
+                    resolved_groups = list(resolve_groups(raw_groups))
+                except (ValueError, SpecialtyConfigError) as exc:
+                    raise SuiteConfigError(f"{sub_fp}.groups: {exc}") from exc
+
+                sp_name = (
+                    _as_optional_str(
+                        item.get("name") or sp_map.get("name"), f"{sub_fp}.name"
+                    )
+                    or f"specialty_{len(sp_specs)}"
+                )
+                sp_repeat = _as_int(
+                    inherit_suite_value(sp_map, "repeat", 1),
+                    f"{sub_fp}.repeat",
+                    min_val=1,
+                )
+                sp_seed = _as_int(
+                    inherit_suite_value(sp_map, "seed", seed), f"{sub_fp}.seed"
+                )
+                sp_timeout = _as_float(
+                    inherit_suite_value(sp_map, "request_timeout", default_timeout),
+                    f"{sub_fp}.request_timeout",
+                    strictly_positive=True,
+                )
+                sp_override = _normalize_override(
+                    sp_map.get("override_payload", default_override),
+                    f"{sub_fp}.override_payload",
+                )
+                opts = {
+                    k: v
+                    for k, v in sp_map.items()
+                    if k
+                    not in {
+                        "name",
+                        "groups",
+                        "group",
+                        "repeat",
+                        "seed",
+                        "request_timeout",
+                        "override_payload",
+                    }
+                }
+                sp_specs.append(
+                    SpecialtyWorkloadSpec(
+                        name=sp_name,
+                        groups=resolved_groups,
+                        options=opts,
+                        repeat=sp_repeat,
+                        override_payload=sp_override,
+                        seed=sp_seed,
+                        request_timeout=sp_timeout,
+                    )
+                )
+            else:
+                raise SuiteConfigError(
+                    f"{fp}: correctness entry must define 'dataset', 'logits', 'badcases', or 'specialty'"
+                )
+
+    if (
+        not perf_specs
+        and not ds_specs
+        and not lg_specs
+        and not bc_specs
+        and not sp_specs
+    ):
         raise SuiteConfigError(
             "suite config must define at least one 'performance' or 'correctness' workload"
         )
@@ -931,6 +1212,8 @@ def load_and_validate_suite(
         performance=perf_specs,
         correctness_datasets=ds_specs,
         correctness_logits=lg_specs,
+        correctness_badcases=bc_specs,
+        correctness_specialty=sp_specs,
     )
 
 
@@ -1002,6 +1285,36 @@ def _sanitized_effective_config(
                     "ref_file": lg.ref_file,
                     "teacher_forcing": lg.teacher_forcing,
                     "override_params": sanitize_sampling_params(lg.override_payload),
+                }
+            }
+        )
+
+    for bc in suite.correctness_badcases:
+        corr_list.append(
+            {
+                "badcases": {
+                    "name": bc.name,
+                    "path": bc.path,
+                    "case_ids": bc.case_ids,
+                    "tags": bc.tags,
+                    "required_priorities": bc.required_priorities,
+                    "required_case_ids": bc.required_case_ids,
+                    "repeat": bc.repeat,
+                    "attempts": bc.attempts,
+                    "max_concurrency": bc.max_concurrency,
+                    "override_params": sanitize_sampling_params(bc.override_payload),
+                }
+            }
+        )
+    for sp in suite.correctness_specialty:
+        corr_list.append(
+            {
+                "specialty": {
+                    "name": sp.name,
+                    "groups": list(sp.groups),
+                    "repeat": sp.repeat,
+                    "seed": sp.seed,
+                    "override_params": sanitize_sampling_params(sp.override_payload),
                 }
             }
         )
@@ -1112,9 +1425,11 @@ async def execute_suite(
     from ai_infra_bench.performance.bench_utils import parse_goodput, set_seed
     from ai_infra_bench.result import (
         append_result_record,
+        build_badcase_result_record,
         build_eval_dataset_result_records,
         build_eval_logits_result_record,
         build_performance_result_record,
+        build_specialty_result_record,
     )
 
     normalized_url = sanitize_url(base_url)
@@ -1473,6 +1788,139 @@ async def execute_suite(
                     model=suite.model,
                     revision=revision,
                     workload={"name": lg_spec.name},
+                    round_index=1,
+                    error_message=f"{type(exc).__name__}: {exc}",
+                ),
+            )
+
+    # 4. Execute badcase correctness workloads
+    for bc_idx, bc_spec in enumerate(suite.correctness_badcases, start=1):
+        from ai_infra_bench.badcase.runner import execute_badcases
+
+        safe_bc_name = (
+            "".join(
+                ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in bc_spec.name
+            ).strip("_")
+            or f"bc_{bc_idx}"
+        )
+        bc_details_dir = output_dir / "details" / f"badcase_{bc_idx}_{safe_bc_name}"
+        try:
+            for r_idx in range(1, bc_spec.repeat + 1):
+                bc_out = await execute_badcases(
+                    bc_spec.validated_suite,
+                    base_url=normalized_url,
+                    api_key=api_key,
+                    model=suite.model,
+                    details_dir=bc_details_dir,
+                    round_index=r_idx,
+                    rounds=bc_spec.repeat,
+                    max_concurrency=bc_spec.max_concurrency,
+                    allow_custom_checker=bc_spec.allow_custom_checker,
+                    attempts_override=bc_spec.attempts,
+                    override_payload=bc_spec.override_payload,
+                )
+                # Normalize details/expected paths relative to output_dir (parent of correctness.jsonl).
+                rel_base = f"details/{bc_details_dir.name}"
+                bc_out["details_path"] = f"{rel_base}/cases.jsonl"
+                bc_out["expected_path"] = f"{rel_base}/expected.json"
+                rec = build_badcase_result_record(
+                    badcase_outcome=bc_out,
+                    workload_name=bc_spec.name,
+                    model=suite.model,
+                    label=label,
+                    max_concurrency=bc_spec.max_concurrency,
+                    required_priorities=bc_spec.required_priorities,
+                    required_case_ids=bc_spec.required_case_ids,
+                    revision=revision,
+                )
+                append_result_record(corr_jsonl, rec)
+                if bc_out.get("status") != "ok":
+                    had_error = True
+                if (
+                    bc_out.get("passed") is False
+                    or bc_out.get("required_passed") is False
+                ):
+                    had_rule_fail = True
+                elif bc_out.get("passed") is None and (
+                    bc_spec.required_priorities or bc_spec.required_case_ids
+                ):
+                    had_error = True
+        except Exception as exc:
+            had_error = True
+            logger.error("Badcase workload %s failed: %s", bc_spec.name, exc)
+            append_result_record(
+                corr_jsonl,
+                _error_record(
+                    kind="badcase",
+                    label=label,
+                    model=suite.model,
+                    revision=revision,
+                    workload={"name": bc_spec.name},
+                    round_index=1,
+                    error_message=f"{type(exc).__name__}: {exc}",
+                ),
+            )
+
+    if had_error:
+        return 2
+    for sp_idx, sp_spec in enumerate(suite.correctness_specialty, start=1):
+        from ai_infra_bench.specialty.runner import (
+            SpecialtyRunConfig,
+            compute_specialty_exit_code,
+            execute_specialty_suite,
+        )
+
+        safe_sp_name = (
+            "".join(
+                ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in sp_spec.name
+            ).strip("_")
+            or f"sp_{sp_idx}"
+        )
+        sp_details_dir = output_dir / "details" / f"specialty_{sp_idx}_{safe_sp_name}"
+        try:
+            for r_idx in range(1, sp_spec.repeat + 1):
+                sp_cfg = SpecialtyRunConfig(
+                    groups=sp_spec.groups,
+                    base_url=normalized_url,
+                    api_key=api_key,
+                    model=suite.model,
+                    override_payload=sp_spec.override_payload,
+                    seed=sp_spec.seed,
+                    request_timeout_s=sp_spec.request_timeout,
+                    **sp_spec.options,
+                )
+                sp_out = await execute_specialty_suite(
+                    sp_cfg,
+                    details_dir=sp_details_dir,
+                )
+                rel_base = f"details/{sp_details_dir.name}"
+                sp_out["details_path"] = f"{rel_base}/cases.jsonl"
+                sp_out["expected_path"] = f"{rel_base}/expected.json"
+                rec = build_specialty_result_record(
+                    specialty_outcome=sp_out,
+                    workload_name=sp_spec.name,
+                    model=suite.model,
+                    label=label,
+                    round_num=r_idx,
+                    revision=revision,
+                )
+                append_result_record(corr_jsonl, rec)
+                rc_sp = compute_specialty_exit_code(sp_out)
+                if rc_sp == 2 or sp_out.get("status") != "ok":
+                    had_error = True
+                elif rc_sp == 1 or sp_out.get("passed") is False:
+                    had_rule_fail = True
+        except Exception as exc:
+            had_error = True
+            logger.error("Specialty workload %s failed: %s", sp_spec.name, exc)
+            append_result_record(
+                corr_jsonl,
+                _error_record(
+                    kind="specialty",
+                    label=label,
+                    model=suite.model,
+                    revision=revision,
+                    workload={"name": sp_spec.name, "groups": list(sp_spec.groups)},
                     round_index=1,
                     error_message=f"{type(exc).__name__}: {exc}",
                 ),

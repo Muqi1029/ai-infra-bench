@@ -5,7 +5,7 @@ import logging
 import time
 from contextlib import nullcontext
 from copy import deepcopy
-from typing import TYPE_CHECKING, AsyncIterator, Dict, Mapping, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, Mapping, Optional
 
 import aiohttp
 
@@ -120,22 +120,59 @@ async def request_func(
     render_content: bool = False,
     sem: Optional[asyncio.Semaphore] = None,
     pbar: "Optional[tqdm]" = None,
+    *,
+    preserve_stream_mode: bool = False,
+    on_request_event: Any = None,
+    event_meta: Mapping[str, Any] | None = None,
 ) -> OutputMetric:
     render_content = render_content and not raw
     output = OutputMetric(payload=payload)
+    if event_meta:
+        output._event_meta = dict(event_meta)
     st = 0.0
 
     try:
         async with sem or nullcontext():
             payload = deepcopy(payload)
             payload.pop("return_meta_info", None)
-            payload.update(STREAM_RETURN_PAYLOAD)
+            wants_non_stream = preserve_stream_mode and payload.get("stream") is False
+            if not wants_non_stream:
+                payload.update(STREAM_RETURN_PAYLOAD)
+            output._is_streaming = not wants_non_stream
             output.payload = payload
             st = time.perf_counter()
+            output._t_sent_mono = time.monotonic()
+            output._ts_sent_unix = time.time()
             async with session.post(
                 url=request_url, headers=headers, json=payload
             ) as response:
-                if response.status == 200:
+                output._http_status = response.status
+                if response.status == 200 and wants_non_stream:
+                    raw_text = await response.text()
+                    data = json.loads(raw_text) if raw_text else {}
+                    if not isinstance(data, Mapping):
+                        return _fail_stream_output(
+                            output,
+                            st,
+                            request_url,
+                            f"Invalid non-streaming JSON payload: {raw_text[:200]}",
+                        )
+                    if err_msg := extract_error_message(data):
+                        return _fail_stream_output(output, st, request_url, err_msg)
+                    output.update_non_stream_response(
+                        data, render_content=render_content
+                    )
+                    if is_failed_finish_reason(output.finish_reason):
+                        return _fail_stream_output(
+                            output,
+                            st,
+                            request_url,
+                            f"Generation aborted (finish_reason={output.finish_reason})",
+                        )
+                    output.latency_ms = (time.perf_counter() - st) * 1000
+                    output.ttft_ms = output.latency_ms
+                    output.success = True
+                elif response.status == 200:
                     saw_sse_data = False
                     saw_done = False
                     saw_choices = False
@@ -260,6 +297,13 @@ async def request_func(
             output.latency_ms = (time.perf_counter() - st) * 1000
         output.success = False
     finally:
+        output._t_end_mono = time.monotonic()
+        output._ts_end_unix = time.time()
+        if callable(on_request_event):
+            try:
+                on_request_event(output)
+            except Exception:
+                logger.debug("on_request_event callback failed", exc_info=True)
         if pbar:
             pbar.update(1)
 

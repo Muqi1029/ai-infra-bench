@@ -1,6 +1,10 @@
-import sys
+from __future__ import annotations
 
-import aiohttp
+import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import aiohttp
 
 BENCH_AIOHTTP_TIMEOUT_SECONDS = 6 * 60 * 60  # 6 hours
 BENCH_AIOHTTP_READ_BUFSIZE_BYTES = 10 * 1024**2  # 10 MB
@@ -11,6 +15,8 @@ def _create_bench_client_session(
     api_key: str | None = "EMPTY",
     request_timeout: float = BENCH_AIOHTTP_TIMEOUT_SECONDS,
 ) -> aiohttp.ClientSession:
+    import aiohttp
+
     # In open-loop QPS mode (max_concurrency=None), pass 0 to disable aiohttp's
     # default 100-connection ceiling so arrivals are never client-throttled.
     conn_limit = 0 if max_concurrency is None else max_concurrency

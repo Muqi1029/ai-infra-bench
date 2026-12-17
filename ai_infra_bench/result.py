@@ -27,7 +27,18 @@ from ai_infra_bench.version import __version__
 SCHEMA_VERSION = 1
 SUPPORTED_SCHEMA_VERSIONS = frozenset({1})
 KNOWN_KINDS = frozenset(
-    {"performance", "eval_dataset", "eval_logits", "eval_hidden_states"}
+    {
+        "performance",
+        "eval_dataset",
+        "eval_logits",
+        "eval_hidden_states",
+        "badcase",
+        "specialty",
+        "flaky",
+        "stress",
+        "replay",
+        "soak",
+    }
 )
 UNKNOWN = "unknown"
 SUPPORTED_RESULT_SUFFIXES = frozenset({".jsonl", ".json", ".yaml", ".yml"})
@@ -1484,6 +1495,361 @@ def _convert_legacy_logits_record(
     )
 
 
+def build_badcase_result_record(
+    *,
+    badcase_outcome: Mapping[str, Any],
+    workload_name: str = "badcases",
+    model: str | None = None,
+    label: str = "default",
+    max_concurrency: int = 1,
+    required_priorities: Sequence[str] = ("P0",),
+    required_case_ids: Sequence[str] = (),
+    suite_digest: str | None = None,
+    revision: Mapping[str, Any] | None = None,
+    timestamp: str | None = None,
+) -> Dict[str, Any]:
+    """Build a schema v1 JSONL summary record for custom badcase regression runs."""
+    ts_iso = timestamp or _utc_now_iso()
+    service_version = (
+        revision.get("service_version") if isinstance(revision, Mapping) else None
+    )
+    rev_obj = (
+        _build_revision(
+            service_version=service_version,
+            engine=revision.get("engine"),
+            hardware=revision.get("hardware"),
+            quantization=revision.get("quantization"),
+            parallel=revision.get("parallel"),
+            server_args=revision.get("server_args"),
+        )
+        if isinstance(revision, Mapping)
+        else _build_revision(service_version=service_version)
+    )
+    counts = dict(badcase_outcome.get("counts") or {})
+    cases = list(badcase_outcome.get("cases") or [])
+    round_num = int(badcase_outcome.get("round") or 1)
+    rounds = int(badcase_outcome.get("rounds") or 1)
+    workload: Dict[str, Any] = {
+        "name": workload_name,
+        "suite_digest": suite_digest or badcase_outcome.get("expected_digest"),
+        "required_priorities": list(required_priorities),
+        "required_case_ids": list(required_case_ids),
+        "case_ids": [str(c.get("case_id")) for c in cases if c.get("case_id")],
+        "max_concurrency": int(max_concurrency),
+        "repeat": rounds,
+    }
+    summary: Dict[str, Any] = {
+        "run_id": badcase_outcome.get("run_id"),
+        "total_cases": counts.get("total_cases", len(cases)),
+        "total_attempts": counts.get("total_attempts", 0),
+        "passed_attempts": counts.get("passed_attempts", 0),
+        "failed_attempts": counts.get("failed_attempts", 0),
+        "request_errors": counts.get("request_errors", 0),
+        "checker_errors": counts.get("checker_errors", 0),
+        "unverifiable_attempts": counts.get("unverifiable_attempts", 0),
+        "observed_only_attempts": counts.get("observed_only_attempts", 0),
+        "skipped_turns": counts.get("skipped_turns", 0),
+        "required_passed": badcase_outcome.get("required_passed"),
+        "counts": counts,
+        "details_path": badcase_outcome.get("details_path"),
+        "details_digest": badcase_outcome.get("details_digest"),
+        "expected_path": badcase_outcome.get("expected_path"),
+        "expected_digest": badcase_outcome.get("expected_digest"),
+        "cases": cases,
+    }
+    metrics: Dict[str, Any] = {
+        "total_cases": counts.get("total_cases", len(cases)),
+        "passed_attempts": counts.get("passed_attempts", 0),
+        "failed_attempts": counts.get("failed_attempts", 0),
+    }
+    return sanitize_json_value(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "aib_version": __version__,
+            "service_version": rev_obj["service_version"],
+            "timestamp": ts_iso,
+            "label": str(label or "default"),
+            "kind": "badcase",
+            "model": model,
+            "revision": rev_obj,
+            "workload": workload,
+            "round": round_num,
+            "status": str(badcase_outcome.get("status") or "ok"),
+            "passed": badcase_outcome.get("passed"),
+            "summary": summary,
+            "metrics": metrics,
+            "legacy": False,
+        }
+    )
+
+
+def build_specialty_result_record(
+    *,
+    specialty_outcome: Mapping[str, Any],
+    workload_name: str = "specialty",
+    model: str | None = None,
+    label: str = "default",
+    round_num: int = 1,
+    revision: Optional[Mapping[str, Any]] = None,
+    service_version: str | None = None,
+    timestamp: str | None = None,
+) -> Dict[str, Any]:
+    """Build a schema v1 record for ``kind == 'specialty'``."""
+    ts_iso = timestamp or _utc_now_iso()
+    rev_obj = (
+        dict(revision)
+        if isinstance(revision, Mapping)
+        else _build_revision(service_version=service_version)
+    )
+    groups = list(specialty_outcome.get("groups") or [])
+    counts = dict(specialty_outcome.get("counts") or {})
+    return sanitize_json_value(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "aib_version": __version__,
+            "service_version": rev_obj["service_version"],
+            "timestamp": ts_iso,
+            "label": str(label or "default"),
+            "kind": "specialty",
+            "model": model,
+            "revision": rev_obj,
+            "workload": {
+                "name": workload_name,
+                "groups": groups,
+            },
+            "round": int(round_num),
+            "status": str(specialty_outcome.get("status") or "ok"),
+            "passed": specialty_outcome.get("passed"),
+            "summary": {
+                "run_id": specialty_outcome.get("run_id"),
+                "groups": groups,
+                "counts": counts,
+                "details_path": specialty_outcome.get("details_path"),
+                "expected_path": specialty_outcome.get("expected_path"),
+            },
+            "metrics": counts,
+            "legacy": False,
+        }
+    )
+
+
+def build_flaky_result_record(
+    *,
+    flaky_outcome: Mapping[str, Any],
+    workload_name: str = "flaky",
+    model: str | None = None,
+    label: str = "default",
+    round_num: int = 1,
+    revision: Optional[Mapping[str, Any]] = None,
+    service_version: str | None = None,
+    timestamp: str | None = None,
+) -> Dict[str, Any]:
+    """Build a schema v1 record for ``kind == 'flaky'``."""
+    ts_iso = timestamp or _utc_now_iso()
+    rev_obj = (
+        dict(revision)
+        if isinstance(revision, Mapping)
+        else _build_revision(service_version=service_version)
+    )
+    return sanitize_json_value(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "aib_version": __version__,
+            "service_version": rev_obj["service_version"],
+            "timestamp": ts_iso,
+            "label": str(label or "default"),
+            "kind": "flaky",
+            "model": model,
+            "revision": rev_obj,
+            "workload": {
+                "name": workload_name,
+                "concurrency_levels": list(
+                    flaky_outcome.get("concurrency_levels") or []
+                ),
+            },
+            "round": int(round_num),
+            "status": str(flaky_outcome.get("status") or "ok"),
+            "passed": flaky_outcome.get("passed"),
+            "summary": dict(flaky_outcome),
+            "metrics": dict(
+                flaky_outcome.get("counts") or flaky_outcome.get("denominators") or {}
+            ),
+            "legacy": False,
+        }
+    )
+
+
+def build_stress_result_record(
+    *,
+    stress_outcome: Mapping[str, Any],
+    workload_name: str = "stress",
+    model: str | None = None,
+    label: str = "default",
+    round_num: int = 1,
+    revision: Optional[Mapping[str, Any]] = None,
+    service_version: str | None = None,
+    timestamp: str | None = None,
+) -> Dict[str, Any]:
+    """Build a schema v1 record for ``kind == 'stress'``."""
+    ts_iso = timestamp or _utc_now_iso()
+    rev_obj = (
+        dict(revision)
+        if isinstance(revision, Mapping)
+        else _build_revision(service_version=service_version)
+    )
+    counters = dict(stress_outcome.get("counters") or {})
+    bg_metrics = dict(stress_outcome.get("background_metrics") or {})
+    probe_metrics = dict(stress_outcome.get("probe_metrics") or {})
+    fault_counts = dict(probe_metrics.get("fault_counts") or {})
+    return sanitize_json_value(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "aib_version": __version__,
+            "service_version": rev_obj["service_version"],
+            "timestamp": ts_iso,
+            "label": str(label or "default"),
+            "kind": "stress",
+            "model": model,
+            "revision": rev_obj,
+            "workload": {
+                "name": workload_name,
+                "tiers": [
+                    t.get("tier_label")
+                    for t in (stress_outcome.get("tiers") or [])
+                    if isinstance(t, Mapping)
+                ],
+                "specialty_groups": list(stress_outcome.get("specialty_groups") or []),
+            },
+            "round": int(round_num),
+            "status": str(stress_outcome.get("status") or "ok"),
+            "passed": stress_outcome.get("passed"),
+            "summary": {
+                "run_id": stress_outcome.get("run_id"),
+                "counters": counters,
+                "overlap_proof": stress_outcome.get("overlap_proof"),
+                "tiers": stress_outcome.get("tiers"),
+                "probe_metrics": probe_metrics,
+                "background_metrics": bg_metrics,
+                "details_path": stress_outcome.get("details_path"),
+                "expected_path": stress_outcome.get("expected_path"),
+            },
+            "metrics": {
+                "background": bg_metrics,
+                "probes": fault_counts.get("denominators") or {},
+            },
+            "legacy": False,
+        }
+    )
+
+
+def build_replay_result_record(
+    *,
+    replay_summary: Mapping[str, Any],
+    workload_name: str = "replay",
+    model: str | None = None,
+    label: str = "default",
+    round_num: int = 1,
+    revision: Optional[Mapping[str, Any]] = None,
+    service_version: str | None = None,
+    timestamp: str | None = None,
+) -> Dict[str, Any]:
+    """Build a schema v1 record for ``kind == 'replay'``."""
+    ts_iso = timestamp or _utc_now_iso()
+    rev_obj = (
+        dict(revision)
+        if isinstance(revision, Mapping)
+        else _build_revision(service_version=service_version)
+    )
+    return sanitize_json_value(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "aib_version": __version__,
+            "service_version": rev_obj["service_version"],
+            "timestamp": ts_iso,
+            "label": str(label or "default"),
+            "kind": "replay",
+            "model": model or replay_summary.get("model"),
+            "revision": rev_obj,
+            "workload": {
+                "name": workload_name,
+                "trace_digest": replay_summary.get("trace_digest"),
+                "speed": replay_summary.get("speed"),
+                "max_concurrency": replay_summary.get("max_concurrency"),
+                "sampling": replay_summary.get("sampling"),
+                "preserve_stream_mode": replay_summary.get("preserve_stream_mode"),
+            },
+            "round": int(round_num),
+            "status": str(replay_summary.get("status") or "ok"),
+            "passed": replay_summary.get("passed"),
+            "summary": dict(replay_summary),
+            "metrics": {
+                "total_requests": replay_summary.get("total_requests", 0),
+                "successful_requests": replay_summary.get("successful_requests", 0),
+                "failed_requests": replay_summary.get("failed_requests", 0),
+                "ttft_ms": replay_summary.get("ttft_ms") or {},
+                "e2e_ms": replay_summary.get("e2e_ms") or {},
+                "schedule_lag_ms": replay_summary.get("schedule_lag_ms") or {},
+            },
+            "legacy": False,
+        }
+    )
+
+
+def build_soak_result_record(
+    *,
+    soak_summary: Mapping[str, Any],
+    workload_name: str = "soak",
+    model: str | None = None,
+    label: str = "default",
+    round_num: int = 1,
+    revision: Optional[Mapping[str, Any]] = None,
+    service_version: str | None = None,
+    timestamp: str | None = None,
+) -> Dict[str, Any]:
+    """Build a schema v1 record for ``kind == 'soak'``."""
+    ts_iso = timestamp or str(soak_summary.get("timestamp") or _utc_now_iso())
+    rev_obj = (
+        dict(revision)
+        if isinstance(revision, Mapping)
+        else _build_revision(
+            service_version=service_version or soak_summary.get("service_version")
+        )
+    )
+    reconciliation = dict(soak_summary.get("reconciliation") or {})
+    return sanitize_json_value(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "aib_version": __version__,
+            "service_version": rev_obj["service_version"],
+            "timestamp": ts_iso,
+            "label": str(label or soak_summary.get("label") or "default"),
+            "kind": "soak",
+            "model": model or soak_summary.get("model"),
+            "revision": rev_obj,
+            "workload": dict(soak_summary.get("workload") or {"name": workload_name}),
+            "round": int(round_num),
+            "status": str(soak_summary.get("status") or "ok"),
+            "passed": soak_summary.get("passed"),
+            "summary": dict(soak_summary),
+            "metrics": {
+                "window_count": soak_summary.get("window_count", 0),
+                "arrived": reconciliation.get(
+                    "arrived_requests", reconciliation.get("arrived", 0)
+                ),
+                "completed_success": reconciliation.get("completed_success", 0),
+                "completed_failed": reconciliation.get("completed_failed", 0),
+                "incomplete": reconciliation.get(
+                    "incomplete_requests", reconciliation.get("incomplete", 0)
+                ),
+                "anomalies": list(soak_summary.get("anomalies") or []),
+                "violations": list(soak_summary.get("violations") or []),
+                "leak_assessment": dict(soak_summary.get("leak_assessment") or {}),
+            },
+            "legacy": False,
+        }
+    )
+
+
 def normalize_record(
     raw: Any, *, location: str = "<memory>", index: int = 1
 ) -> List[Dict[str, Any]]:
@@ -1582,6 +1948,17 @@ def load_result_file(path: str | Path) -> List[Dict[str, Any]]:
         raise ResultFormatError(
             "file contains no usable result records", location=str(source_path)
         )
+    source_dir = str(source_path.parent.resolve())
+    for rec in records:
+        if rec.get("kind") in {
+            "badcase",
+            "specialty",
+            "flaky",
+            "stress",
+            "replay",
+            "soak",
+        }:
+            rec.setdefault("_source_dir", source_dir)
     return records
 
 
@@ -1631,9 +2008,12 @@ def load_results(
                 continue
             if p.resolve() in seen:
                 continue
-            if p.name in {"config.yaml", "config.yml"} or p.name.startswith(
-                "logits_ref"
-            ):
+            if p.name in {
+                "config.yaml",
+                "config.yml",
+                "expected.json",
+                "summary.json",
+            } or p.name.startswith("logits_ref"):
                 continue
             if p.suffix.lower() in SUPPORTED_RESULT_SUFFIXES:
                 files.append(p)
