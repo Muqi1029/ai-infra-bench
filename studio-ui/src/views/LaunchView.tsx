@@ -10,13 +10,15 @@ import {
   Play,
   Radar,
   RefreshCw,
+  ShieldCheck,
   SlidersHorizontal,
   Terminal,
+  Upload,
   XCircle,
   Zap,
 } from "lucide-react";
-import type { JobRecord, LiveTarget, PlatformInfo, ServiceSession } from "../types";
-import { probeBackend, submitJobPayload, validateJobPayload } from "../lib/api";
+import type { BadcaseSuite, JobRecord, LiveTarget, PlatformInfo, ServiceSession } from "../types";
+import { listBadcaseSuites, probeBackend, submitJobPayload, validateJobPayload } from "../lib/api";
 import {
   applyQuickPreset,
   buildJobSubmission,
@@ -30,9 +32,10 @@ import {
   type LaunchTargetPreset,
   type PreservedSuiteStep,
   type QuickPresetId,
+  type ThinkingMode,
 } from "../lib/launchForm";
 import { BackendAuthHeadersEditor } from "../components/BackendAuthHeadersEditor";
-import { ApiError, cn, fmtNum } from "../lib/utils";
+import { ApiError, cn, copyTextWithFallback, fmtNum } from "../lib/utils";
 import { Button } from "../components/ui/button";
 import { CardDescription, CardHeader, CardTitle, cardClass } from "../components/ui/card";
 import { Input, Label } from "../components/ui/input";
@@ -60,6 +63,7 @@ interface LaunchViewProps {
   onRetryRefreshAfterSubmit: () => Promise<{ refreshError?: string }>;
   onOpenJobConsole: (jobId: string) => void;
   onOpenHistory: () => void;
+  onOpenImportResults?: () => void;
   onOpenSessionInCompare: (sessionId: string, jobId?: string, tab?: "perf" | "correctness") => void;
 }
 
@@ -78,8 +82,42 @@ export function LaunchView({
   onRetryRefreshAfterSubmit,
   onOpenJobConsole,
   onOpenHistory,
+  onOpenImportResults,
   onOpenSessionInCompare,
 }: LaunchViewProps) {
+  const yamlFileInputId = React.useId();
+  const bcFileInputId = React.useId();
+  const [badcaseSuites, setBadcaseSuites] = React.useState<BadcaseSuite[]>([]);
+  const [badcaseSuitesLoading, setBadcaseSuitesLoading] = React.useState(false);
+
+  const loadSavedBadcaseSuites = React.useCallback(async () => {
+    setBadcaseSuitesLoading(true);
+    try {
+      const res = await listBadcaseSuites();
+      setBadcaseSuites(res.suites || []);
+    } catch {
+      // Optional; ignore when unauthorized before unlock
+    } finally {
+      setBadcaseSuitesLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void loadSavedBadcaseSuites();
+  }, [loadSavedBadcaseSuites]);
+
+  const handleLoadYamlFile = (
+    fileList: FileList | null,
+    targetField: "yamlText" | "bcYaml"
+  ) => {
+    const file = fileList?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setField(targetField, String(reader.result || ""));
+    };
+    reader.readAsText(file, "utf-8");
+  };
   const [probeBusy, setProbeBusy] = React.useState(false);
   const [probeInfo, setProbeInfo] = React.useState<any | null>(null);
   const [probeError, setProbeError] = React.useState<string | null>(null);
@@ -352,9 +390,11 @@ export function LaunchView({
       kind === "cli"
         ? buildRedactedCliSnippet(liveBuild.payload, window.location.origin)
         : buildRedactedCurlSnippet(liveBuild.payload, window.location.origin);
-    navigator.clipboard?.writeText(text);
-    setCopiedKind(kind);
-    setTimeout(() => setCopiedKind(null), 1500);
+    void copyTextWithFallback(text).then((ok) => {
+      if (!ok) return;
+      setCopiedKind(kind);
+      setTimeout(() => setCopiedKind(null), 1500);
+    });
   };
 
   const errId = (id: string) => `${id}-error`;
@@ -426,7 +466,8 @@ export function LaunchView({
                     liveSubmittedJob.job_id,
                     liveSubmittedJob.job_type === "eval_dataset" ||
                       liveSubmittedJob.job_type === "eval_logits" ||
-                      liveSubmittedJob.job_type === "eval_hidden_states"
+                      liveSubmittedJob.job_type === "eval_hidden_states" ||
+                      liveSubmittedJob.job_type === "badcase"
                       ? "correctness"
                       : "perf"
                   )
@@ -436,6 +477,60 @@ export function LaunchView({
                 <span>进入对比页</span>
               </Button>
             </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <progress
+              className="studio-progress"
+              aria-label="当前任务执行进度"
+              max={100}
+              value={
+                liveSubmittedJob.status === "succeeded"
+                  ? 100
+                  : liveSubmittedJob.progress?.pct ?? 0
+              }
+              data-tone={
+                liveSubmittedJob.status === "failed"
+                  ? "danger"
+                  : liveSubmittedJob.status === "succeeded"
+                  ? "success"
+                  : "brand"
+              }
+            />
+            {Array.isArray(liveSubmittedJob.progress?.steps) &&
+              liveSubmittedJob.progress.steps.length > 0 && (
+                <ol className="m-0 p-0 list-none flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {liveSubmittedJob.progress.steps.map((st: any, idx: number) => (
+                    <li
+                      key={`${st.type || "step"}-${idx}`}
+                      aria-current={st.status === "running" ? "step" : undefined}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 tabular-mono font-medium",
+                        st.status === "succeeded"
+                          ? "border-[var(--emerald)]/40 bg-[var(--surface)] text-[var(--emerald)]"
+                          : st.status === "failed"
+                          ? "border-[var(--crimson)]/40 bg-[var(--crimson-soft)] text-[var(--crimson)]"
+                          : st.status === "running"
+                          ? "border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)] font-semibold"
+                          : "border-[var(--border)] bg-[var(--surface)]/70 text-[var(--text-muted)]"
+                      )}
+                    >
+                      <span>
+                        {idx + 1}. {st.type}
+                      </span>
+                      <span>
+                        {st.status === "succeeded"
+                          ? "✓"
+                          : st.status === "failed"
+                          ? "✕"
+                          : st.status === "running"
+                          ? "…"
+                          : "待执行"}
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+              )}
           </div>
 
           {refreshWarning && (
@@ -468,7 +563,13 @@ export function LaunchView({
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="secondary" size="sm" onClick={() => setAdvOpen(true)}>
+            {onOpenImportResults && (
+              <Button type="button" variant="secondary" size="sm" onClick={onOpenImportResults}>
+                <Upload className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span>导入离线结果</span>
+              </Button>
+            )}
+            <Button type="button" variant="secondary" size="sm" onClick={() => setAdvOpen(true)}>
               <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
               <span>高级参数与 YAML</span>
               {advCustomizedCount > 0 && <Badge tone="brand">{advCustomizedCount}</Badge>}
@@ -668,6 +769,7 @@ export function LaunchView({
                   { id: "perf", label: "性能测试预设" },
                   { id: "correctness", label: "正确性评测预设" },
                   { id: "combined", label: "性能 + 正确性组合" },
+                  { id: "release", label: "上线前全量校验" },
                   { id: "stress", label: "带压正确性预设" },
                 ] as Array<{ id: QuickPresetId; label: string }>
               ).map((item) => (
@@ -736,6 +838,7 @@ export function LaunchView({
                 { id: "sw-bench", label: "性能压测 (bench)", checked: form.enableBench, key: "enableBench" as const, disabled: false },
                 { id: "sw-eval-ds", label: "数据集评测 (eval-dataset)", checked: form.enableEvalDs, key: "enableEvalDs" as const, disabled: false },
                 { id: "sw-logits", label: "Logits 数值对齐", checked: form.enableLogits, key: "enableLogits" as const, disabled: false },
+                { id: "sw-badcase", label: "Badcase 回归集", checked: form.enableBadcase, key: "enableBadcase" as const, disabled: false },
                 {
                   id: "sw-hidden",
                   label: hiddenStatesSupported ? "Hidden States 对齐" : "Hidden States (缺 numpy)",
@@ -776,7 +879,25 @@ export function LaunchView({
         {/* YAML Suite Editor Mode (S09) */}
         {form.yamlMode && (
           <div className="p-5 flex flex-col gap-2">
-            <Label htmlFor="job-yaml-config">YAML 测试套件配置（与 aib run 共享格式）</Label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="job-yaml-config">YAML 测试套件配置（与 aib run 共享格式）</Label>
+              <div>
+                <input
+                  id={yamlFileInputId}
+                  type="file"
+                  accept=".yaml,.yml"
+                  className="sr-only"
+                  onChange={(e) => handleLoadYamlFile(e.target.files, "yamlText")}
+                />
+                <label
+                  htmlFor={yamlFileInputId}
+                  className="inline-flex items-center gap-1.5 rounded-[7px] border border-[var(--control-border)] bg-[var(--control-bg)] px-2.5 py-1 text-xs font-semibold text-[var(--text-sec)] hover:border-[var(--brand)] cursor-pointer transition-colors"
+                >
+                  <Upload className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  <span>上传本地 suite.yaml</span>
+                </label>
+              </div>
+            </div>
             <textarea
               id="job-yaml-config"
               rows={11}
@@ -1418,6 +1539,136 @@ export function LaunchView({
                 )}
               </div>
             </div>
+            {form.enableLogits && (
+              <fieldset className="m-0 border-0 p-0 flex flex-wrap items-center gap-2 text-xs">
+                <legend className="text-xs font-semibold text-[var(--text-sec)] mb-1.5">
+                  SGLang Thinking 模式（针对推理模型如 Qwen3 / DeepSeek-R1）
+                </legend>
+                {(
+                  [
+                    { val: "default", label: "跟随模型默认" },
+                    { val: "enable", label: "强制开启 (enable_thinking)" },
+                    { val: "disable", label: "强制关闭 (disable_thinking)" },
+                  ] as Array<{ val: ThinkingMode; label: string }>
+                ).map((opt) => (
+                  <label
+                    key={opt.val}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-[7px] border px-2.5 py-1.5 cursor-pointer transition-colors",
+                      form.elThinkingMode === opt.val
+                        ? "border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)] font-semibold"
+                        : "border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text-sec)]"
+                    )}
+                  >
+                    <input
+                      type="radio"
+                      name="el-thinking-mode"
+                      value={opt.val}
+                      checked={form.elThinkingMode === opt.val}
+                      onChange={() => setField("elThinkingMode", opt.val)}
+                      className="accent-[var(--brand)]"
+                    />
+                    <span>{opt.label}</span>
+                  </label>
+                ))}
+              </fieldset>
+            )}
+          </div>
+        )}
+
+        {/* Zone 5b: Badcase Regression Suite */}
+        {!form.yamlMode && !form.preservedStepMode && form.enableBadcase && (
+          <div className="p-5 flex flex-col gap-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-[13.5px] font-bold m-0 text-[var(--text)] inline-flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-[var(--brand)]" strokeWidth={1.75} aria-hidden="true" />
+                <span>Badcase 回归集门禁（A01）</span>
+              </h3>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                loading={badcaseSuitesLoading}
+                onClick={() => void loadSavedBadcaseSuites()}
+              >
+                <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span>刷新回归集</span>
+              </Button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="bc-suite-trigger">回归集来源</Label>
+                <Select value={form.bcSuiteId} onValueChange={(v) => setField("bcSuiteId", v)}>
+                  <SelectTrigger id="bc-suite-trigger" className="tabular-mono">
+                    <SelectValue placeholder="选择已保存回归集或使用 YAML" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__yaml__">直接粘贴 / 上传 Badcase YAML</SelectItem>
+                    {badcaseSuites.map((s) => (
+                      <SelectItem key={s.suite_id} value={s.suite_id} className="tabular-mono">
+                        {s.name} ({s.cases_count} 题 · {s.suite_id.slice(0, 10)})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="bc-conc">并发度</Label>
+                <Input
+                  id="bc-conc"
+                  type="number"
+                  min={1}
+                  value={form.bcConc}
+                  onChange={(e) => setField("bcConc", e.target.value)}
+                  className="tabular-mono"
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="bc-repeat">重复轮数</Label>
+                <Input
+                  id="bc-repeat"
+                  type="number"
+                  min={1}
+                  value={form.bcRepeat}
+                  onChange={(e) => setField("bcRepeat", e.target.value)}
+                  className="tabular-mono"
+                />
+              </div>
+            </div>
+            {form.bcSuiteId === "__yaml__" && (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label htmlFor="bc-yaml">Badcase YAML v1（禁止 custom_checker）</Label>
+                  <div>
+                    <input
+                      id={bcFileInputId}
+                      type="file"
+                      accept=".yaml,.yml"
+                      className="sr-only"
+                      onChange={(e) => handleLoadYamlFile(e.target.files, "bcYaml")}
+                    />
+                    <label
+                      htmlFor={bcFileInputId}
+                      className="inline-flex items-center gap-1.5 rounded-[7px] border border-[var(--control-border)] bg-[var(--control-bg)] px-2.5 py-1 text-xs font-semibold text-[var(--text-sec)] hover:border-[var(--brand)] cursor-pointer transition-colors"
+                    >
+                      <Upload className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      <span>上传 badcases.yaml</span>
+                    </label>
+                  </div>
+                </div>
+                <textarea
+                  id="bc-yaml"
+                  rows={6}
+                  value={form.bcYaml}
+                  onChange={(e) => setField("bcYaml", e.target.value)}
+                  placeholder={`version: 1\nrequired_priorities: [P0]\ncases:\n  - case_id: math-01\n    priority: P0\n    payload:\n      messages: [{ role: user, content: "Reply 42" }]\n      temperature: 0\n    assert:\n      exact: "42"`}
+                  className="w-full rounded-[8px] border border-[var(--control-border)] bg-[var(--control-bg)] p-2.5 text-xs tabular-mono text-[var(--text)]"
+                />
+                {fieldErrors["bc-yaml"] && (
+                  <span className="text-xs text-[var(--crimson)]">{fieldErrors["bc-yaml"]}</span>
+                )}
+              </div>
+            )}
           </div>
         )}
 

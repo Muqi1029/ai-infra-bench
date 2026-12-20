@@ -51,11 +51,13 @@ curl -sS "$studio/api/platform/info"
     "stress": true,
     "request_drilldown": true,
     "trend": true,
+    "suite_ingest": true,
     "prometheus": false,
     "grafana": false,
     "auth_enabled": false,
     "auth_scopes": ["read", "execute", "admin"]
-  }
+  },
+  "auth_scope": "admin"
 }
 ```
 
@@ -96,7 +98,7 @@ HTTP `200`（以及示例脚本 `--json` 输出中的 `"ok": true` 和退出码 
   - `AIB_STUDIO_READ_TOKEN`：只读查询（`GET /api/*`、`POST /api/probe`、`POST /api/jobs/validate`、`POST /api/jobs` 且 `validate_only=true`）
   - `AIB_STUDIO_EXEC_TOKEN`：任务提交、取消与结果写入（`POST /api/jobs`、`POST /api/jobs/{id}/cancel`、`POST /api/ingest`）
   - `AIB_STUDIO_ADMIN_TOKEN`：目标注册/注销、会话创建/修改/固定基线/删除
-  - 请求头传 `Authorization: Bearer <token>` 或 `X-AIB-Token: <token>`。
+  - 请求头传 `Authorization: Bearer <token>` 或 `X-AIB-Token: <token>`；浏览器 Web UI 可调用 `POST /api/auth/session`（传入 `{"token": "..."}`）换取 `HttpOnly; SameSite=Strict` 会话 Cookie，或调用 `DELETE /api/auth/session` 清除。CLI 工具也会自动读取 `AIB_STUDIO_TOKEN` / `AIB_STUDIO_ADMIN_TOKEN` / `AIB_STUDIO_EXEC_TOKEN` / `AIB_STUDIO_READ_TOKEN`。
 
 ## 3. 分页与错误响应格式
 
@@ -188,7 +190,8 @@ HTTP `200`（以及示例脚本 `--json` 输出中的 `"ok": true` 和退出码 
 | `POST /api/jobs/validate` | 仅校验参数并返回生效配置与预计负载点预览，不入队 | 等价于 `POST /api/jobs` 且 `validate_only: true`；支持 `params.headers` 与 CR/LF 合法性检查 |
 | `POST /api/jobs` | 校验并提交异步任务（支持 `bench`, `slo`, `eval_dataset`, `eval_logits`, `eval_hidden_states`, `badcase`, `stress`, `suite` 及 `yaml_config`） | 支持请求头 `Idempotency-Key`（或请求体 `idempotency_key`）：相同键+相同请求体返回原任务（`idempotent_replay: true`）；相同键+不同请求体返回 `409 idempotency_conflict`。支持可选 `name`、`notes` 及 `params.headers`（大小写不敏感的 `Authorization` 优先于 `api_key`，敏感 Header 仅在内存中透传，不落盘、不记日志、不在 SSE/API 回显） |
 | `POST /api/jobs/{job_id}/cancel` | 取消 `queued` 或 `running` 状态的任务 | 对已 `cancelled` 任务幂等返回 `200`；对 `succeeded` / `failed` 任务返回 `409 job_already_terminal` 且不覆盖终态 |
-| `POST /api/ingest` | 写入离线 CLI 结果（`bench` / `slo` / `eval_dataset` / `eval_logits` / `eval_hidden_states`） | 支持显式 `session_id`、`revision`、`model`、`force_new_session` |
+| `POST /api/auth/session` / `DELETE /api/auth/session` | 浏览器会话令牌登录 / 登出 | 校验 `token` 并写入 `HttpOnly; SameSite=Strict; Path=/` 会话 Cookie（使 `fetch`、SSE `/api/events` 与导出下载自动带权）；`DELETE` 清除 Cookie |
+| `POST /api/ingest` | 写入离线 CLI 结果（`bench` / `slo` / `eval_dataset` / `eval_logits` / `eval_hidden_states` / `badcase` / `suite`） | 支持显式 `session_id`、`revision`、`model`、`force_new_session` 与 `offline://` 会话；`kind="suite"` 支持直接上传 `bench_runs`、`correctness_runs` 或原始 schema v1 `records` 并自动创建关联 `jobs` 记录（配套 CLI：`aib run ... --report-to <studio_url>` 与 `aib monitor --import-dir <dir> --server <studio_url>`） |
 
 ### 实时事件流（SSE）
 

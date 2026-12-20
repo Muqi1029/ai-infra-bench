@@ -53,7 +53,7 @@ import {
   fetchSessions,
 } from "../lib/api";
 import { PagedListController } from "../lib/pagedQuery";
-import { cn, fmtNum, fmtPct, fmtTimestamp, formatDirectionLabel, shortId } from "../lib/utils";
+import { cn, copyTextWithFallback, fmtNum, fmtPct, fmtTimestamp, formatDirectionLabel, shortId } from "../lib/utils";
 import { Button } from "../components/ui/button";
 import { Card, CardHeader, CardTitle } from "../components/ui/card";
 import { EmptyState } from "../components/ui/empty-state";
@@ -70,6 +70,7 @@ import {
 } from "../components/ui/sheet";
 import { CorrectnessTab } from "./CorrectnessTab";
 import { PlotMetricsFrame } from "../components/PlotMetricsFrame";
+import { ReleaseReadinessCard } from "../components/ReleaseReadinessCard";
 
 const AUTO_JOB_VALUE = "__auto__";
 const NO_CAND_VALUE = "__none__";
@@ -566,9 +567,12 @@ export function CompareView({
   };
 
   const handleCopyShareLink = () => {
-    navigator.clipboard?.writeText(window.location.href);
-    setCopiedLink(true);
-    setTimeout(() => setCopiedLink(false), 1500);
+    void copyTextWithFallback(window.location.href).then((ok) => {
+      if (ok) {
+        setCopiedLink(true);
+        setTimeout(() => setCopiedLink(false), 1500);
+      }
+    });
   };
 
   const formatSessionOption = (s: ServiceSession) => {
@@ -1192,6 +1196,20 @@ export function CompareView({
             </div>
           );
         })()}
+
+        {/* Pre-release Readiness Summary, Gate Presets & Markdown Export */}
+        {compareData && (
+          <ReleaseReadinessCard
+            compareData={compareData}
+            statKey={statKey}
+            rules={rules}
+            singleExecution={singleExecution}
+            onApplyRules={onRulesChange}
+            onSwitchTab={onTabChange}
+            onToggleConfigDiffs={() => setShowConfigDiffs((p) => !p)}
+            onToggleRulesEditor={() => setShowRulesPanel((p) => !p)}
+          />
+        )}
 
         {/* Collapsible Regression Rules Editor (collapsed by default — R07) */}
         {showRulesPanel && (

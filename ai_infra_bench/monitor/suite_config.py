@@ -738,6 +738,22 @@ def validate_eval_logits_params(
     override_payload = _normalize_override_payload(
         params.get("override_payload"), f"{prefix}.override_payload"
     )
+    enable_thinking = _as_bool(
+        params.get("enable_thinking"),
+        field=f"{prefix}.enable_thinking",
+        default=False,
+    )
+    disable_thinking = _as_bool(
+        params.get("disable_thinking"),
+        field=f"{prefix}.disable_thinking",
+        default=False,
+    )
+    if enable_thinking and disable_thinking:
+        raise JobValidationError(
+            f"{prefix}: enable_thinking 与 disable_thinking 不能同时为 true",
+            code="invalid_param",
+            field=f"{prefix}.enable_thinking",
+        )
     raw_ref = params.get("ref_base_url")
     ref_url = (
         str(raw_ref).strip() if isinstance(raw_ref, str) and raw_ref.strip() else None
@@ -750,6 +766,10 @@ def validate_eval_logits_params(
         "top_logprobs": top_k,
         "reference_mode": reference_mode,
     }
+    if enable_thinking:
+        out["enable_thinking"] = True
+    if disable_thinking:
+        out["disable_thinking"] = True
     if seed is not None:
         out["seed"] = seed
     if ref_url is not None:
@@ -1359,8 +1379,6 @@ _STUDIO_UNSUPPORTED_LOGITS_KEYS = frozenset(
         "save_ref",
         "teacher_forcing",
         "completion",
-        "enable_thinking",
-        "disable_thinking",
     }
 )
 _STUDIO_ALLOWED_LOGITS_KEYS = frozenset(
@@ -1374,6 +1392,8 @@ _STUDIO_ALLOWED_LOGITS_KEYS = frozenset(
         "rtol",
         "atol",
         "seed",
+        "enable_thinking",
+        "disable_thinking",
         "ref_base_url",
         "ref_session_id",
         "ref_revision",

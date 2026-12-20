@@ -1,6 +1,6 @@
 import { COMPARE_RULE_KEYS, type CompareRuleKey, type CompareRules, type CompareStat } from "../types";
 
-export type ViewId = "monitor" | "launch" | "history" | "compare";
+export type ViewId = "monitor" | "launch" | "history" | "compare" | "trend";
 export type CompareTabId = "perf" | "correctness";
 export type HistoryTabId = "jobs" | "sessions";
 
@@ -60,6 +60,7 @@ export function parseStudioUrl(search: string = window.location.search): StudioU
     rawView === "launch" ||
     rawView === "history" ||
     rawView === "compare" ||
+    rawView === "trend" ||
     rawView === "monitor"
   ) {
     view = rawView;

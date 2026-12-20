@@ -152,6 +152,37 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         metavar="MONITOR_URL",
         help="Continuously push local --base-urls /metrics to a remote aib monitor registry",
     )
+    mode_group.add_argument(
+        "--import-dir",
+        type=Path,
+        metavar="RESULT_PATH",
+        help="Import an offline aib run/bench/eval result directory or JSONL file into a running Studio (--server)",
+    )
+    parser.add_argument(
+        "--revision",
+        default=None,
+        help="Optional revision tag used with --import-dir",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Optional model name override used with --import-dir",
+    )
+    parser.add_argument(
+        "--session-name",
+        default=None,
+        help="Optional session name override used with --import-dir",
+    )
+    parser.add_argument(
+        "--force-new-session",
+        action="store_true",
+        help="Always create a new session when importing with --import-dir",
+    )
+    parser.add_argument(
+        "--studio-token",
+        default=None,
+        help="Optional Studio auth token (defaults to $AIB_STUDIO_TOKEN / $AIB_STUDIO_EXEC_TOKEN)",
+    )
     parser.add_argument(
         "--runtime",
         choices=["auto", "system", "download"],
@@ -382,6 +413,41 @@ def run(args: argparse.Namespace) -> int:
             metrics_path=args.metric_path,
             scrape_interval=args.scrape_interval,
         )
+
+    if args.import_dir:
+        monitor_url = (
+            args.server
+            or os.environ.get("AIB_MONITOR_URL", "").strip()
+            or os.environ.get("AIB_REPORT_URL", "").strip()
+        )
+        if not monitor_url:
+            raise ConfigurationError(
+                "--import-dir requires --server STUDIO_URL or $AIB_MONITOR_URL"
+            )
+        from ai_infra_bench.monitor.ingest import upload_result_dir_to_studio
+
+        res = upload_result_dir_to_studio(
+            args.import_dir,
+            monitor_url,
+            base_url=args.base_urls[0] if args.base_urls else None,
+            model=args.model,
+            revision=args.revision,
+            session_name=args.session_name,
+            force_new_session=bool(args.force_new_session),
+            labels=dict(labels),
+            token=args.studio_token,
+        )
+        if not res or not res.get("session_id"):
+            raise ProcessError(
+                f"failed to import {args.import_dir} into Studio {monitor_url}"
+            )
+        print(
+            f"Imported {args.import_dir} -> Studio {monitor_url}\n"
+            f"  session_id: {res['session_id']}\n"
+            f"  job_id:     {res.get('job_id') or '-'}\n"
+            f"  runs:       {len(res.get('runs') or [])} bench, {len(res.get('evals') or [])} eval"
+        )
+        return 0
 
     if args.register:
         return _run_register_mode(args, labels)

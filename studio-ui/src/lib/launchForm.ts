@@ -3,7 +3,8 @@
 export const MANUAL_TARGET_VALUE = "__manual__";
 
 export type LoadMode = "concurrency" | "qps";
-export type QuickPresetId = "perf" | "correctness" | "combined" | "stress" | "custom";
+export type QuickPresetId = "perf" | "correctness" | "combined" | "release" | "stress" | "custom";
+export type ThinkingMode = "default" | "enable" | "disable";
 
 export interface LaunchTargetPreset {
   onlineTarget: string;
@@ -31,6 +32,7 @@ export interface LaunchFormState {
   enableEvalDs: boolean;
   enableLogits: boolean;
   enableHidden: boolean;
+  enableBadcase: boolean;
   enableSlo: boolean;
   enableStress: boolean;
   // Bench
@@ -67,6 +69,12 @@ export interface LaunchFormState {
   elRtol: string;
   elMaxTok: string;
   elTopk: string;
+  elThinkingMode: ThinkingMode;
+  // Badcase regression suite
+  bcSuiteId: string;
+  bcYaml: string;
+  bcRepeat: string;
+  bcConc: string;
   // SLO
   sloParam: string;
   sloMin: string;
@@ -101,6 +109,7 @@ export function createDefaultLaunchForm(): LaunchFormState {
     enableEvalDs: false,
     enableLogits: false,
     enableHidden: false,
+    enableBadcase: false,
     enableSlo: false,
     enableStress: false,
     loadMode: "concurrency",
@@ -134,6 +143,11 @@ export function createDefaultLaunchForm(): LaunchFormState {
     elRtol: "0",
     elMaxTok: "8",
     elTopk: "3",
+    elThinkingMode: "default",
+    bcSuiteId: "__yaml__",
+    bcYaml: "",
+    bcRepeat: "1",
+    bcConc: "1",
     sloParam: "qps",
     sloMin: "1",
     sloMax: "32",
@@ -176,6 +190,7 @@ export function applyQuickPreset(
       enableEvalDs: false,
       enableLogits: false,
       enableHidden: false,
+      enableBadcase: false,
       enableSlo: false,
       enableStress: false,
     };
@@ -190,6 +205,7 @@ export function applyQuickPreset(
       enableEvalDs: true,
       enableLogits: false,
       enableHidden: false,
+      enableBadcase: false,
       enableSlo: false,
       enableStress: false,
     };
@@ -203,6 +219,21 @@ export function applyQuickPreset(
       enableEvalDs: true,
       enableLogits: false,
       enableHidden: false,
+      enableBadcase: false,
+      enableSlo: false,
+      enableStress: false,
+    };
+  }
+  if (preset === "release") {
+    return {
+      ...prev,
+      ...clearPreserved,
+      yamlMode: false,
+      enableBench: true,
+      enableEvalDs: true,
+      enableLogits: true,
+      enableHidden: false,
+      enableBadcase: prev.bcSuiteId !== "__yaml__" || Boolean(prev.bcYaml.trim()),
       enableSlo: false,
       enableStress: false,
     };
@@ -216,6 +247,7 @@ export function applyQuickPreset(
       enableEvalDs: false,
       enableLogits: false,
       enableHidden: false,
+      enableBadcase: false,
       enableSlo: false,
       enableStress: true,
     };
@@ -230,6 +262,7 @@ export function detectActivePreset(form: LaunchFormState): QuickPresetId {
     !form.enableEvalDs &&
     !form.enableLogits &&
     !form.enableHidden &&
+    !form.enableBadcase &&
     !form.enableSlo &&
     !form.enableStress
   ) {
@@ -240,6 +273,7 @@ export function detectActivePreset(form: LaunchFormState): QuickPresetId {
     form.enableEvalDs &&
     !form.enableLogits &&
     !form.enableHidden &&
+    !form.enableBadcase &&
     !form.enableSlo &&
     !form.enableStress
   ) {
@@ -250,16 +284,28 @@ export function detectActivePreset(form: LaunchFormState): QuickPresetId {
     form.enableEvalDs &&
     !form.enableLogits &&
     !form.enableHidden &&
+    !form.enableBadcase &&
     !form.enableSlo &&
     !form.enableStress
   ) {
     return "combined";
   }
   if (
+    form.enableBench &&
+    form.enableEvalDs &&
+    form.enableLogits &&
+    !form.enableHidden &&
+    !form.enableSlo &&
+    !form.enableStress
+  ) {
+    return "release";
+  }
+  if (
     !form.enableBench &&
     !form.enableEvalDs &&
     !form.enableLogits &&
     !form.enableHidden &&
+    !form.enableBadcase &&
     !form.enableSlo &&
     form.enableStress
   ) {
@@ -407,6 +453,10 @@ export function formatPreservedStepSummary(step: PreservedSuiteStep, index: numb
     const modeTxt = p.ref_base_url ? `Ref=${p.ref_base_url}` : "缺参考地址";
     const tolTxt = `atol=${p.atol ?? 0.01} · rtol=${p.rtol ?? 0.01}`;
     return `${labelPrefix}Hidden States${nameTxt} · ${modeTxt} · max_tokens=${p.max_tokens ?? 1} · ${tolTxt}`;
+  }
+  if (step.type === "badcase") {
+    const src = p.suite_id ? `suite=${p.suite_id}` : "自定义 YAML/用例";
+    return `${labelPrefix}Badcase 回归 (${p.name || src}) · 轮次=${p.repeat ?? 1} · 并发=${p.max_concurrency ?? 1}`;
   }
   if (step.type === "slo") {
     return `${labelPrefix}SLO 搜索 · ${p.parameter || "qps"} [${p.min ?? "?"}..${p.max ?? "?"}]`;
@@ -616,14 +666,22 @@ export function buildJobSubmission(
           max_tokens: maxTok.value,
           top_logprobs: topk.value,
           prompt: form.elPrompt,
+          ...(form.elThinkingMode === "enable" ? { enable_thinking: true } : {}),
+          ...(form.elThinkingMode === "disable" ? { disable_thinking: true } : {}),
           ...(form.apiKey.trim() ? { api_key: form.apiKey.trim() } : {}),
           ...(extraHeadersObj ? { headers: extraHeadersObj } : {}),
         },
       });
+      const thinkTag =
+        form.elThinkingMode === "enable"
+          ? " · enable_thinking"
+          : form.elThinkingMode === "disable"
+          ? " · disable_thinking"
+          : "";
       previewLines.push(
         refUrl
-          ? `Logits 对齐 · Ref=${refUrl} · max_tokens=${maxTok.value} · top_k=${topk.value} · atol=${atol.value} · rtol=${rtol.value}`
-          : `Logits 仅采集 (capture) · max_tokens=${maxTok.value} · top_k=${topk.value} · atol=${atol.value} · rtol=${rtol.value}`
+          ? `Logits 对齐 · Ref=${refUrl} · max_tokens=${maxTok.value} · top_k=${topk.value} · atol=${atol.value} · rtol=${rtol.value}${thinkTag}`
+          : `Logits 仅采集 (capture) · max_tokens=${maxTok.value} · top_k=${topk.value} · atol=${atol.value} · rtol=${rtol.value}${thinkTag}`
       );
     }
   }
@@ -690,6 +748,34 @@ export function buildJobSubmission(
       });
       previewLines.push(
         `正确性评测 · 数据集=${form.dsSelected.join(", ")} · 题数=${numQ.value ?? "全量"} · shots=${numShots.value} · 并发=${conc.value} · 轮次=${rep.value}`
+      );
+    }
+  }
+
+  if (form.enableBadcase) {
+    const rep = parseStrictInt(form.bcRepeat, { min: 1 });
+    if (!rep.ok) addError("bc-repeat", rep.error);
+    const conc = parseStrictInt(form.bcConc, { min: 1 });
+    if (!conc.ok) addError("bc-conc", conc.error);
+    const useSaved = form.bcSuiteId && form.bcSuiteId !== "__yaml__";
+    const yamlText = form.bcYaml.trim();
+    if (!useSaved && !yamlText) {
+      addError("bc-yaml", "请选择已保存的 Badcase 回归集，或粘贴/上传 Badcase YAML");
+    }
+    if (rep.ok && conc.ok && (useSaved || yamlText)) {
+      steps.push({
+        type: "badcase",
+        params: {
+          model,
+          ...(useSaved ? { suite_id: form.bcSuiteId } : { badcase_yaml: yamlText }),
+          repeat: rep.value,
+          max_concurrency: conc.value,
+          ...(form.apiKey.trim() ? { api_key: form.apiKey.trim() } : {}),
+          ...(extraHeadersObj ? { headers: extraHeadersObj } : {}),
+        },
+      });
+      previewLines.push(
+        `Badcase 回归 · ${useSaved ? `回归集 ${form.bcSuiteId}` : "自定义 YAML"} · 并发=${conc.value} · 轮次=${rep.value}`
       );
     }
   }
@@ -910,6 +996,7 @@ export function buildJobSubmission(
     !form.enableEvalDs &&
     !form.enableLogits &&
     !form.enableHidden &&
+    !form.enableBadcase &&
     !form.enableSlo &&
     !form.enableStress
   ) {
@@ -951,7 +1038,15 @@ export function buildJobSubmission(
   };
 }
 
-const SIMPLE_FORM_STEP_ORDER = ["eval_logits", "eval_hidden_states", "eval_dataset", "bench", "slo", "stress"];
+const SIMPLE_FORM_STEP_ORDER = [
+  "eval_logits",
+  "eval_hidden_states",
+  "eval_dataset",
+  "badcase",
+  "bench",
+  "slo",
+  "stress",
+];
 const SIMPLE_BENCH_DATASETS = new Set(["random", "gsm8k", "gpqa", "sharegpt"]);
 const SIMPLE_EVAL_DATASETS = new Set(["gsm8k", "gpqa", "aime25", "constrained_decoding"]);
 
@@ -1172,6 +1267,16 @@ export function hydrateFormFromJob(
       if (p.rtol !== undefined && p.rtol !== null) base.elRtol = String(p.rtol);
       if (p.max_tokens !== undefined && p.max_tokens !== null) base.elMaxTok = String(p.max_tokens);
       if (p.top_logprobs !== undefined && p.top_logprobs !== null) base.elTopk = String(p.top_logprobs);
+      if (p.enable_thinking === true) base.elThinkingMode = "enable";
+      else if (p.disable_thinking === true) base.elThinkingMode = "disable";
+    } else if (step.type === "badcase") {
+      base.enableBadcase = true;
+      if (p.suite_id) base.bcSuiteId = String(p.suite_id);
+      if (typeof p.badcase_yaml === "string") base.bcYaml = p.badcase_yaml;
+      if (p.repeat !== undefined && p.repeat !== null) base.bcRepeat = String(p.repeat);
+      if (p.max_concurrency !== undefined && p.max_concurrency !== null) {
+        base.bcConc = String(p.max_concurrency);
+      }
     } else if (step.type === "eval_hidden_states") {
       base.enableHidden = true;
       if (p.ref_base_url) base.elRefUrl = String(p.ref_base_url);

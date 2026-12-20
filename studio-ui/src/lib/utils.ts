@@ -29,6 +29,7 @@ export class ApiError extends Error {
 
 export async function api<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
   const res = await fetch(path, {
+    credentials: "same-origin",
     ...opts,
     headers: {
       "Content-Type": "application/json",
@@ -37,6 +38,9 @@ export async function api<T = any>(path: string, opts: RequestInit = {}): Promis
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401 && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("aib:unauthorized", { detail: { path, data } }));
+    }
     throw new ApiError(
       data.error || `HTTP ${res.status}`,
       res.status,
@@ -46,6 +50,36 @@ export async function api<T = any>(path: string, opts: RequestInit = {}): Promis
     );
   }
   return data as T;
+}
+
+function legacyCopyText(text: string): boolean {
+  const previousFocus = document.activeElement as HTMLElement | null;
+  const field = Object.assign(document.createElement("textarea"), { value: text });
+  field.setAttribute("readonly", "");
+  field.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
+  document.body.append(field);
+  field.select();
+  try {
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    previousFocus?.focus?.({ preventScroll: true });
+  }
+}
+
+export async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback for non-HTTPS internal cluster / SSH tunnel origins
+  }
+  return legacyCopyText(text);
 }
 
 export function fmtNum(val: unknown, digits = 2): string {

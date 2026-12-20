@@ -171,15 +171,37 @@ CREATE INDEX IF NOT EXISTS idx_badcase_suites_name ON badcase_suites(name, updat
 _KEY_DEPLOYMENT_CONFIG_KEYS = (
     "quant",
     "quantization",
+    "dtype",
     "tp_size",
     "dp_size",
     "ep_size",
     "pp_size",
     "kv_cache_dtype",
+    "fp8_gemm_backend",
     "enable_cp_attn",
     "enable_dp_attention",
+    "enable_two_batch_overlap",
+    "enable_torch_compile",
+    "enable_hierarchical_cache",
+    "enable_deepep_moe",
     "speculative_algorithm",
     "attention_backend",
+    "mla_attention_backend",
+    "moe_a2a_backend",
+    "moe_runner_backend",
+    "page_size",
+    "schedule_policy",
+    "schedule_conservativeness",
+    "chunked_prefill_size",
+    "cuda_graph_max_bs",
+    "disable_cuda_graph",
+    "disable_radix_cache",
+    "context_length",
+    "mem_fraction_static",
+    "reasoning_parser",
+    "tool_call_parser",
+    "disaggregation_mode",
+    "disaggregation_transfer_backend",
 )
 
 
@@ -742,7 +764,9 @@ class PlatformStore:
         force_new: bool = False,
     ) -> dict[str, Any]:
         normalized_url = (
-            base_url if base_url.startswith("push://") else sanitize_url(base_url)
+            base_url
+            if base_url.startswith(("push://", "offline://"))
+            else sanitize_url(base_url)
         )
         now = time.time()
         lbl_dict = redact_secrets({str(k): str(v) for k, v in (labels or {}).items()})
@@ -756,9 +780,12 @@ class PlatformStore:
         if resolved_model is not None and "model" not in lbl_dict:
             lbl_dict["model"] = resolved_model
 
+        is_offline_mode = mode == "offline" or normalized_url.startswith("offline://")
+        target_status = "offline" if is_offline_mode else "online"
+
         with self._lock:
             existing_row = None
-            if target_label:
+            if target_label and not is_offline_mode:
                 existing_row = self._conn.execute(
                     "SELECT * FROM service_sessions "
                     "WHERE target_label=? AND status='online' AND COALESCE(archived, 0) = 0 "
@@ -768,9 +795,9 @@ class PlatformStore:
             if existing_row is None:
                 existing_row = self._conn.execute(
                     "SELECT * FROM service_sessions "
-                    "WHERE base_url=? AND status='online' AND COALESCE(archived, 0) = 0 "
+                    "WHERE base_url=? AND status=? AND COALESCE(archived, 0) = 0 "
                     "ORDER BY started_at DESC LIMIT 1",
-                    (normalized_url,),
+                    (normalized_url, target_status),
                 ).fetchone()
 
             if existing_row is not None and not force_new:
@@ -850,7 +877,7 @@ class PlatformStore:
                 "session_id, target_label, name, base_url, metrics_url, mode, "
                 "status, is_baseline, model, revision, labels_json, server_info_json, "
                 "hardware_info_json, notes, started_at, last_seen_at, stopped_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, 'online', 0, ?, ?, ?, ?, ?, '', ?, ?, NULL)",
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, '', ?, ?, ?)",
                 (
                     session_id,
                     target_label,
@@ -858,6 +885,7 @@ class PlatformStore:
                     normalized_url,
                     metrics_url,
                     mode,
+                    target_status,
                     resolved_model,
                     resolved_revision,
                     _json_dumps(lbl_dict),
@@ -865,6 +893,7 @@ class PlatformStore:
                     _json_dumps(hw_dict),
                     now,
                     now,
+                    now if is_offline_mode else None,
                 ),
             )
             self._conn.commit()
@@ -916,7 +945,9 @@ class PlatformStore:
         self, base_url: str, *, exclude_session_id: str | None = None
     ) -> dict[str, Any] | None:
         normalized_url = (
-            base_url if base_url.startswith("push://") else sanitize_url(base_url)
+            base_url
+            if base_url.startswith(("push://", "offline://"))
+            else sanitize_url(base_url)
         )
         with self._lock:
             if exclude_session_id:
@@ -1187,6 +1218,7 @@ class PlatformStore:
         revision: Any = _UNSET,
         is_baseline: bool | None = None,
         archived: bool | None = None,
+        status: str | None = None,
     ) -> dict[str, Any] | None:
         with self._lock:
             cur = self.get_session(session_id)
@@ -1241,10 +1273,20 @@ class PlatformStore:
                 if archived is not None
                 else int(bool(cur.get("archived")))
             )
+            new_status = (
+                status
+                if status in {"online", "offline"}
+                else str(cur.get("status") or "online")
+            )
+            new_stopped_at = cur.get("stopped_at")
+            if new_status == "offline" and new_stopped_at is None:
+                new_stopped_at = time.time()
+            elif new_status == "online":
+                new_stopped_at = None
             self._conn.execute(
                 "UPDATE service_sessions SET name=?, notes=?, model=?, revision=?, "
                 "labels_json=?, server_info_json=?, hardware_info_json=?, is_baseline=?, "
-                "archived=? WHERE session_id=?",
+                "archived=?, status=?, stopped_at=? WHERE session_id=?",
                 (
                     new_name,
                     new_notes,
@@ -1255,6 +1297,8 @@ class PlatformStore:
                     _json_dumps(new_hw),
                     new_base,
                     new_archived,
+                    new_status,
+                    new_stopped_at,
                     session_id,
                 ),
             )

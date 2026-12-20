@@ -644,9 +644,33 @@ export function MonitorView({
 
                           <td className="py-2.5 px-2.5 text-right tabular-mono">
                             {hasSample && (lt.running_reqs != null || lt.waiting_reqs != null) ? (
-                              <span className={cn(isStale && "text-[var(--amber)]")}>
-                                {lt.running_reqs ?? 0} / {lt.waiting_reqs ?? 0}
-                              </span>
+                              <div className="flex flex-col items-end gap-1">
+                                <span className={cn(isStale && "text-[var(--amber)]")}>
+                                  {lt.running_reqs ?? 0} / {lt.waiting_reqs ?? 0}
+                                </span>
+                                {((lt.retracted_reqs ?? 0) > 0 || (lt.paused_reqs ?? 0) > 0) && (
+                                  <div className="flex items-center justify-end gap-1 flex-wrap">
+                                    {(lt.retracted_reqs ?? 0) > 0 && (
+                                      <Badge
+                                        tone="danger"
+                                        className="text-[10px] px-1.5 py-0"
+                                        title="SGLang KV Cache 发生请求驱逐 (sglang:num_retracted_reqs)"
+                                      >
+                                        驱逐 {lt.retracted_reqs}
+                                      </Badge>
+                                    )}
+                                    {(lt.paused_reqs ?? 0) > 0 && (
+                                      <Badge
+                                        tone="warning"
+                                        className="text-[10px] px-1.5 py-0"
+                                        title="SGLang 队列请求暂停 (sglang:num_paused_reqs)"
+                                      >
+                                        暂停 {lt.paused_reqs}
+                                      </Badge>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
                             ) : (
                               <span className="text-[var(--text-muted)]">—</span>
                             )}

@@ -450,3 +450,55 @@
   inset-inline-end: 1rem;
   z-index: 60;
 }
+
+/* Native semantic <progress> bar styling (separate vendor pseudo-elements per spec) */
+progress.studio-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  --progress-bar-radius: 999px;
+  --progress-bar-fill: var(--brand);
+  border-radius: var(--progress-bar-radius);
+  background: var(--surface-subtle);
+  inline-size: 100%;
+  block-size: 6px;
+  vertical-align: middle;
+}
+
+progress.studio-progress[data-tone="success"] {
+  --progress-bar-fill: var(--emerald);
+}
+
+progress.studio-progress[data-tone="danger"] {
+  --progress-bar-fill: var(--crimson);
+}
+
+progress.studio-progress[data-tone="warning"] {
+  --progress-bar-fill: var(--amber);
+}
+
+progress.studio-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.studio-progress::-webkit-progress-value {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease;
+}
+
+progress.studio-progress::-moz-progress-bar {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  progress.studio-progress::-webkit-progress-value {
+    transition: none;
+  }
+
+  progress.studio-progress::-moz-progress-bar {
+    transition: none;
+  }
+}

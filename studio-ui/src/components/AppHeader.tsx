@@ -1,5 +1,5 @@
 import * as React from "react";
-import { ExternalLink, Gauge, Moon, RefreshCw, Sun, Terminal } from "lucide-react";
+import { ExternalLink, Gauge, KeyRound, Moon, RefreshCw, ShieldCheck, Sun, Terminal } from "lucide-react";
 import type { JobRecord } from "../types";
 import type { ViewId } from "../lib/urlState";
 import { cn, fmtNum } from "../lib/utils";
@@ -19,6 +19,9 @@ interface AppHeaderProps {
   jobs: JobRecord[];
   grafanaBaseUrl: string | null;
   renderedDark: boolean;
+  authEnabled?: boolean;
+  authScope?: "read" | "execute" | "admin" | null;
+  onOpenAuth?: () => void;
   onNavigate: (id: ViewId) => void;
   onOpenJob: (jobId: string) => void;
   onRefresh: () => void;
@@ -36,6 +39,9 @@ export function AppHeader({
   jobs,
   grafanaBaseUrl,
   renderedDark,
+  authEnabled,
+  authScope,
+  onOpenAuth,
   onNavigate,
   onOpenJob,
   onRefresh,
@@ -153,6 +159,29 @@ export function AppHeader({
               <span className="hidden md:inline">最近任务</span>
             </button>
           ) : null}
+
+          {authEnabled && onOpenAuth && (
+            <button
+              type="button"
+              onClick={onOpenAuth}
+              title={authScope ? `已解锁权限 (${authScope})，点击管理令牌` : "输入 Studio 访问令牌以解锁操作"}
+              className={cn(
+                "inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] border px-2 py-1 text-xs font-medium transition-colors",
+                authScope
+                  ? "border-[var(--emerald)]/35 bg-[var(--emerald-soft)] text-[var(--emerald)]"
+                  : "border-[var(--amber)]/50 bg-[var(--amber-soft)] text-[var(--amber)]"
+              )}
+            >
+              {authScope ? (
+                <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              ) : (
+                <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              )}
+              <span className="hidden sm:inline">
+                {authScope ? `已解锁 (${authScope})` : "令牌解锁"}
+              </span>
+            </button>
+          )}
 
           {grafanaBaseUrl && (
             <a

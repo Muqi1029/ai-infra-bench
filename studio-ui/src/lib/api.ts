@@ -432,6 +432,8 @@ export function fetchTrend(
     stat?: CompareStat;
     max_throughput_drop_pct?: number | null;
     max_ttft_increase_pct?: number | null;
+    max_tpot_increase_pct?: number | null;
+    max_failure_rate_increase_pp?: number | null;
     max_accuracy_drop_pp?: number | null;
     gpu_price_per_hour?: number | null;
     currency?: string | null;
@@ -450,6 +452,12 @@ export function fetchTrend(
   if (params.max_ttft_increase_pct != null) {
     sp.set("max_ttft_increase_pct", String(params.max_ttft_increase_pct));
   }
+  if (params.max_tpot_increase_pct != null) {
+    sp.set("max_tpot_increase_pct", String(params.max_tpot_increase_pct));
+  }
+  if (params.max_failure_rate_increase_pp != null) {
+    sp.set("max_failure_rate_increase_pp", String(params.max_failure_rate_increase_pp));
+  }
   if (params.max_accuracy_drop_pp != null) {
     sp.set("max_accuracy_drop_pp", String(params.max_accuracy_drop_pp));
   }
@@ -458,4 +466,47 @@ export function fetchTrend(
   }
   if (params.currency) sp.set("currency", params.currency);
   return api<TrendResponse>(`/api/trend?${sp.toString()}`, { signal });
+}
+
+export function setStudioAuthSession(token: string): Promise<{
+  status: string;
+  auth_enabled: boolean;
+  auth_scope: "read" | "execute" | "admin" | null;
+}> {
+  return api("/api/auth/session", {
+    method: "POST",
+    body: JSON.stringify({ token }),
+  });
+}
+
+export function clearStudioAuthSession(): Promise<{
+  status: string;
+  auth_enabled: boolean;
+  auth_scope: "read" | "execute" | "admin" | null;
+}> {
+  return api("/api/auth/session", { method: "DELETE" });
+}
+
+export function ingestSuitePayload(body: {
+  base_url?: string;
+  session_id?: string;
+  session_name?: string;
+  job_name?: string;
+  model?: string;
+  revision?: string;
+  notes?: string;
+  force_new_session?: boolean;
+  records?: Array<Record<string, unknown>>;
+}): Promise<{
+  status: string;
+  session_id: string;
+  job_id?: string;
+  job?: JobRecord;
+  runs?: Array<Record<string, unknown>>;
+  evals?: Array<Record<string, unknown>>;
+}> {
+  return api("/api/ingest", {
+    method: "POST",
+    body: JSON.stringify({ kind: "suite", ...body }),
+  });
 }

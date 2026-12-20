@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import functools
+import hmac
+import http.cookies
 import importlib.util
 import ipaddress
 import json
@@ -50,6 +52,7 @@ from ai_infra_bench.monitor.telemetry import (
     parse_prometheus_text,
     probe_service_info,
     query_prometheus_range,
+    resolve_studio_auth_token,
     scrape_metrics_point,
 )
 from ai_infra_bench.utils.req import sanitize_url
@@ -87,6 +90,42 @@ _COMPARE_RULE_PARAMS = (
     "max_accuracy_drop_pp",
     "max_failure_rate_increase_pp",
 )
+
+
+_AUTH_COOKIE_NAME = "aib_studio_token"
+
+
+def _extract_provided_token(headers: Mapping[str, Any]) -> str:
+    auth_hdr = str(headers.get("Authorization") or "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        return auth_hdr[7:].strip()
+    if headers.get("X-AIB-Token"):
+        return str(headers.get("X-AIB-Token")).strip()
+    raw_cookie = str(headers.get("Cookie") or "").strip()
+    if raw_cookie:
+        jar: http.cookies.SimpleCookie = http.cookies.SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except http.cookies.CookieError:
+            return ""
+        morsel = jar.get(_AUTH_COOKIE_NAME)
+        if morsel is not None and morsel.value:
+            return str(morsel.value).strip()
+    return ""
+
+
+def _resolve_token_scope(
+    auth_tokens: Mapping[str, str], provided: str
+) -> str | None:
+    if not auth_tokens:
+        return "admin"
+    if not provided:
+        return None
+    for scope in ("admin", "execute", "read"):
+        expected = auth_tokens.get(scope)
+        if expected and hmac.compare_digest(provided, expected):
+            return scope
+    return None
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -406,35 +445,44 @@ class RegistryServer:
         required = self._auth_tokens.get(scope)
         if not required:
             return True
-        auth_hdr = str(headers.get("Authorization") or "").strip()
-        provided = ""
-        if auth_hdr.lower().startswith("bearer "):
-            provided = auth_hdr[7:].strip()
-        elif headers.get("X-AIB-Token"):
-            provided = str(headers.get("X-AIB-Token")).strip()
+        provided = _extract_provided_token(headers)
         if not provided:
             return False
         # Admin token supersedes execute & read; execute supersedes read.
-        allowed = {required}
+        allowed = [required]
         if scope == "read":
             for k in ("execute", "admin"):
                 if tok := self._auth_tokens.get(k):
-                    allowed.add(tok)
+                    allowed.append(tok)
         elif scope == "execute":
             if tok := self._auth_tokens.get("admin"):
-                allowed.add(tok)
-        return provided in allowed
+                allowed.append(tok)
+        return any(hmac.compare_digest(provided, tok) for tok in allowed)
+
+    def _request_auth_scope(self, headers: Mapping[str, Any]) -> str | None:
+        if not self._auth_tokens:
+            return "admin"
+        return _resolve_token_scope(self._auth_tokens, _extract_provided_token(headers))
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
-            def _send_json(self, status: int, payload: Any) -> None:
+            def _send_json(
+                self,
+                status: int,
+                payload: Any,
+                *,
+                extra_headers: Mapping[str, str] | None = None,
+            ) -> None:
                 safe = sanitize_json_value(redact_secrets(payload))
                 body = (json.dumps(safe, ensure_ascii=False) + "\n").encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -880,11 +928,13 @@ class RegistryServer:
                                     "stress": True,
                                     "request_drilldown": True,
                                     "trend": True,
+                                    "suite_ingest": True,
                                     "prometheus": outer.prometheus_port is not None,
                                     "grafana": outer.grafana_port is not None,
                                     "auth_enabled": bool(outer._auth_tokens),
                                     "auth_scopes": ["read", "execute", "admin"],
                                 },
+                                "auth_scope": outer._request_auth_scope(self.headers),
                             },
                         )
                         return
@@ -1271,6 +1321,48 @@ class RegistryServer:
                 parsed = urllib.parse.urlsplit(self.path)
                 route = parsed.path.rstrip("/") or "/"
                 try:
+                    if route == "/api/auth/session":
+                        body = self._read_json_object()
+                        raw_tok = str(body.get("token") or "").strip()
+                        if not outer._auth_tokens:
+                            self._send_json(
+                                200,
+                                {
+                                    "status": "ok",
+                                    "auth_enabled": False,
+                                    "auth_scope": "admin",
+                                },
+                            )
+                            return
+                        if "\r" in raw_tok or "\n" in raw_tok or ";" in raw_tok:
+                            self._send_error_json(
+                                400,
+                                "Token 包含非法字符",
+                                code="invalid_param",
+                                field="token",
+                            )
+                            return
+                        granted = _resolve_token_scope(outer._auth_tokens, raw_tok)
+                        if not granted:
+                            self._send_error_json(
+                                401,
+                                "Token 无效或权限不匹配",
+                                code="unauthorized",
+                                field="token",
+                            )
+                            return
+                        self._send_json(
+                            200,
+                            {
+                                "status": "ok",
+                                "auth_enabled": True,
+                                "auth_scope": granted,
+                            },
+                            extra_headers={
+                                "Set-Cookie": f"{_AUTH_COOKIE_NAME}={raw_tok}; HttpOnly; SameSite=Strict; Path=/"
+                            },
+                        )
+                        return
                     if route == "/api/probe":
                         if not self._require_scope("read"):
                             return
@@ -1499,6 +1591,21 @@ class RegistryServer:
                 parsed = urllib.parse.urlsplit(self.path)
                 route = parsed.path.rstrip("/") or "/"
                 try:
+                    if route == "/api/auth/session":
+                        self._send_json(
+                            200,
+                            {
+                                "status": "ok",
+                                "auth_enabled": bool(outer._auth_tokens),
+                                "auth_scope": (
+                                    "admin" if not outer._auth_tokens else None
+                                ),
+                            },
+                            extra_headers={
+                                "Set-Cookie": f"{_AUTH_COOKIE_NAME}=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"
+                            },
+                        )
+                        return
                     if match := _BADCASE_SUITE_DETAIL_ROUTE.fullmatch(route):
                         if not self._require_scope("execute"):
                             return
@@ -2626,6 +2733,47 @@ class RegistryServer:
                 if revision:
                     extra_labels["revision"] = revision
 
+                suite_bench_items: list[Any] = []
+                suite_corr_items: list[Any] = []
+                inferred_srv_info: dict[str, Any] | None = None
+                inferred_hw_info: dict[str, Any] | None = None
+                if kind == "suite":
+                    from ai_infra_bench.monitor.ingest import (
+                        convert_schema_v1_records_to_ingest_items,
+                    )
+
+                    suite_bench_items = list(body.get("bench_runs") or [])
+                    suite_corr_items = list(body.get("correctness_runs") or [])
+                    raw_records = body.get("records")
+                    if isinstance(raw_records, list) and raw_records:
+                        converted = convert_schema_v1_records_to_ingest_items(
+                            raw_records
+                        )
+                        suite_bench_items.extend(converted["bench_runs"])
+                        suite_corr_items.extend(converted["correctness_runs"])
+                        if converted.get("server_info"):
+                            inferred_srv_info = converted["server_info"]
+                        if converted.get("hardware_info"):
+                            inferred_hw_info = converted["hardware_info"]
+                        if not model and converted.get("model"):
+                            model = converted["model"]
+                            extra_labels.setdefault("model", model)
+                        if not revision and converted.get("revision"):
+                            revision = converted["revision"]
+                            extra_labels["revision"] = revision
+                        if not session_name and converted.get("label"):
+                            session_name = converted["label"]
+
+                    if not suite_bench_items and not suite_corr_items:
+                        raise JobValidationError(
+                            "suite 上报至少需要 1 条 bench_runs、correctness_runs 或 schema v1 records",
+                            code="missing_field",
+                            field="records",
+                        )
+
+                    if not explicit_sid and not raw_url:
+                        raw_url = f"offline://{session_name or revision or model or 'import'}"
+
                 if explicit_sid:
                     sess = outer.store.get_session(str(explicit_sid))
                     if sess is None:
@@ -2642,17 +2790,218 @@ class RegistryServer:
                             code="missing_field",
                             field="base_url",
                         )
-                    info = probe_service_info(raw_url, timeout=1.5)
+                    provided_srv_info = (
+                        dict(body["server_info"])
+                        if isinstance(body.get("server_info"), Mapping)
+                        else inferred_srv_info
+                    )
+                    provided_hw_info = (
+                        dict(body["hardware_info"])
+                        if isinstance(body.get("hardware_info"), Mapping)
+                        else inferred_hw_info
+                    )
+                    info = None
+                    if provided_srv_info:
+                        info = provided_srv_info
+                    elif not raw_url.startswith(("offline://", "push://")):
+                        probed = probe_service_info(raw_url, timeout=1.5)
+                        if probed.get("reachable"):
+                            info = probed
                     sess = outer.store.upsert_online_session(
                         base_url=raw_url,
                         labels=extra_labels or None,
-                        server_info=info if info.get("reachable") else None,
+                        server_info=info,
+                        hardware_info=provided_hw_info,
                         name=session_name,
                         model=model,
                         revision=revision,
                         force_new=force_new,
+                        mode=(
+                            "offline"
+                            if raw_url.startswith("offline://")
+                            else "pull"
+                        ),
                     )
                     sid = sess["session_id"]
+
+                if kind == "suite":
+                    bench_items = suite_bench_items
+                    corr_items = suite_corr_items
+
+                    job_name = (
+                        str(body.get("job_name") or "").strip()
+                        or session_name
+                        or f"CLI Import ({revision or model or sid})"
+                    )
+                    job_notes = str(body.get("notes") or "").strip()
+                    step_types: list[str] = []
+                    if bench_items:
+                        step_types.append("bench")
+                    for ci in corr_items:
+                        et = str((ci or {}).get("eval_type") or "dataset")
+                        mapped = (
+                            f"eval_{et}"
+                            if et in {"dataset", "logits", "hidden_states"}
+                            else et
+                        )
+                        if mapped not in step_types:
+                            step_types.append(mapped)
+
+                    created_job = outer.store.create_job(
+                        sid,
+                        "suite",
+                        {
+                            "source": "ingest",
+                            "steps": [{"type": st, "params": {}} for st in step_types],
+                            "model": model,
+                            "revision": revision,
+                        },
+                        name=job_name,
+                        notes=job_notes,
+                    )
+                    jid = created_job["job_id"]
+
+                    saved_runs: list[dict[str, Any]] = []
+                    saved_evals: list[dict[str, Any]] = []
+                    statuses: list[str] = []
+                    passed_flags: list[bool] = []
+
+                    for b_item in bench_items:
+                        if not isinstance(b_item, Mapping):
+                            continue
+                        rec = dict(b_item.get("record") or {})
+                        cfg_snap = dict(
+                            b_item.get("config_snapshot")
+                            or rec.get("workload_config")
+                            or {}
+                        )
+                        if model and "model" not in cfg_snap:
+                            cfg_snap["model"] = model
+                        if revision and "revision" not in cfg_snap:
+                            cfg_snap["revision"] = revision
+                        saved_b = outer.store.add_bench_run(
+                            session_id=sid,
+                            job_id=jid,
+                            subcommand=str(b_item.get("subcommand") or "bench"),
+                            workload=str(b_item.get("workload") or ""),
+                            yaml_record=rec,
+                            config_snapshot=cfg_snap,
+                            status=b_item.get("status"),
+                            incomplete_reason=b_item.get("incomplete_reason"),
+                            round_num=int(b_item.get("round") or 1),
+                            t_start=b_item.get("t_start"),
+                            t_end=b_item.get("t_end"),
+                        )
+                        saved_runs.append(saved_b)
+                        statuses.append(str(saved_b.get("status") or "ok"))
+                        outer.runner.events.publish("bench_run_added", saved_b)
+
+                    for c_item in corr_items:
+                        if not isinstance(c_item, Mapping):
+                            continue
+                        raw_p = c_item.get("passed")
+                        p_val = None if raw_p is None else bool(raw_p)
+                        saved_e = outer.store.add_correctness_run(
+                            session_id=sid,
+                            job_id=jid,
+                            eval_type=str(c_item.get("eval_type") or "dataset"),
+                            suite_name=str(c_item.get("suite_name") or "dataset"),
+                            status=str(c_item.get("status") or "ok"),
+                            passed=p_val,
+                            incomplete_reason=c_item.get("incomplete_reason"),
+                            round_num=int(c_item.get("round") or 1),
+                            dataset_version=c_item.get("dataset_version"),
+                            config_snapshot=c_item.get("config_snapshot") or {},
+                            correct_rate=c_item.get("correct_rate"),
+                            wrong_rate=c_item.get("wrong_rate"),
+                            failed_rate=c_item.get("failed_rate"),
+                            truncated_rate=c_item.get("truncated_rate"),
+                            ref_base_url=c_item.get("ref_base_url"),
+                            summary=c_item.get("summary") or {},
+                            cases=c_item.get("cases"),
+                            t_start=c_item.get("t_start"),
+                            t_end=c_item.get("t_end"),
+                        )
+                        saved_evals.append(saved_e)
+                        statuses.append(str(saved_e.get("status") or "ok"))
+                        if isinstance(p_val, bool):
+                            passed_flags.append(p_val)
+                        outer.runner.events.publish("correctness_run_added", saved_e)
+
+                    agg_result_status = (
+                        "error"
+                        if any(st == "error" for st in statuses)
+                        else (
+                            "partial"
+                            if any(st == "partial" for st in statuses)
+                            else "ok"
+                        )
+                    )
+                    agg_passed = (
+                        (all(passed_flags) and agg_result_status == "ok")
+                        if passed_flags
+                        else None
+                    )
+                    final_job = outer.store.update_job(
+                        jid,
+                        status="succeeded" if agg_result_status != "error" else "failed",
+                        result_status=agg_result_status,
+                        result_passed=agg_passed,
+                        progress={
+                            "pct": 100,
+                            "stage": f"Imported {len(saved_runs)} bench / {len(saved_evals)} eval",
+                            "total_steps": len(step_types),
+                            "completed_steps": len(step_types),
+                        },
+                        append_log=(
+                            f"Ingested CLI suite: {len(saved_runs)} bench run(s), "
+                            f"{len(saved_evals)} correctness eval(s)."
+                        ),
+                    )
+                    if final_job:
+                        outer.runner.events.publish(
+                            "job_updated", _job_sse_snapshot(final_job)
+                        )
+                    updated_sess = outer.store.get_session(sid)
+                    if updated_sess:
+                        outer.runner.events.publish("session_updated", updated_sess)
+                    self._send_json(
+                        200,
+                        {
+                            "status": "ok",
+                            "session_id": sid,
+                            "job_id": jid,
+                            "job": final_job,
+                            "runs": saved_runs,
+                            "evals": saved_evals,
+                        },
+                    )
+                    return
+
+                if kind == "badcase":
+                    raw_passed = body.get("passed")
+                    saved = outer.store.add_correctness_run(
+                        session_id=sid,
+                        eval_type="badcase",
+                        suite_name=str(body.get("suite_name") or "badcases"),
+                        status=str(body.get("status") or "ok"),
+                        passed=None if raw_passed is None else bool(raw_passed),
+                        incomplete_reason=body.get("incomplete_reason"),
+                        round_num=int(body.get("round") or 1),
+                        config_snapshot=body.get("config_snapshot") or {},
+                        correct_rate=body.get("correct_rate"),
+                        wrong_rate=body.get("wrong_rate"),
+                        failed_rate=body.get("failed_rate"),
+                        summary=body.get("summary") or {},
+                        cases=body.get("cases"),
+                        t_start=body.get("t_start"),
+                        t_end=body.get("t_end"),
+                    )
+                    outer.runner.events.publish("correctness_run_added", saved)
+                    self._send_json(
+                        200, {"status": "ok", "session_id": sid, "eval": saved}
+                    )
+                    return
 
                 if kind == "bench":
                     record = dict(body.get("record") or {})
@@ -2790,16 +3139,25 @@ class RegistryServer:
         return Handler
 
 
-def _post_json(url: str, payload: Mapping[str, Any], timeout: float) -> dict[str, Any]:
+def _post_json(
+    url: str,
+    payload: Mapping[str, Any],
+    timeout: float,
+    *,
+    token: str | None = None,
+) -> dict[str, Any]:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req_headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "User-Agent": "ai-infra-bench-monitoring",
+    }
+    if resolved_token := resolve_studio_auth_token(token):
+        req_headers["Authorization"] = f"Bearer {resolved_token}"
     request = urllib.request.Request(
         url,
         data=data,
         method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "ai-infra-bench-monitoring",
-        },
+        headers=req_headers,
     )
     try:
         with _opener_for_url(url).open(request, timeout=timeout) as response:

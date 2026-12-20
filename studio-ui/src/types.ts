@@ -8,6 +8,9 @@ export interface PlatformCapabilities {
   eval_hidden_states?: boolean;
   badcase?: boolean;
   stress?: boolean;
+  request_drilldown?: boolean;
+  trend?: boolean;
+  suite_ingest?: boolean;
   prometheus?: boolean;
   grafana?: boolean;
   auth_enabled?: boolean;
@@ -25,6 +28,7 @@ export interface PlatformInfo {
   grafana_port?: number | null;
   supported_job_types?: string[];
   capabilities?: PlatformCapabilities;
+  auth_scope?: "read" | "execute" | "admin" | null;
 }
 
 export interface TelemetryPoint {
@@ -34,6 +38,8 @@ export interface TelemetryPoint {
   cache_hit_pct?: number | null;
   running_reqs?: number | null;
   waiting_reqs?: number | null;
+  retracted_reqs?: number | null;
+  paused_reqs?: number | null;
 }
 
 export interface LiveTarget {
@@ -98,6 +104,8 @@ export interface BenchRun {
       kv_cache_peak_pct?: number;
       max_waiting_reqs?: number;
       max_running_reqs?: number;
+      max_retracted_reqs?: number;
+      max_paused_reqs?: number;
     };
   };
   created_at?: number;

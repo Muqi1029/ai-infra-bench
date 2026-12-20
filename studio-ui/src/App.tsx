@@ -4,6 +4,7 @@ import {
   GitCompareArrows,
   History,
   Play,
+  TrendingUp,
 } from "lucide-react";
 import type {
   JobRecord,
@@ -51,14 +52,27 @@ import { Button } from "./components/ui/button";
 import { ConfirmDialog } from "./components/ui/sheet";
 import { AppHeader } from "./components/AppHeader";
 import { CliSheet } from "./components/CliSheet";
+import { ImportResultsSheet } from "./components/ImportResultsSheet";
 import { JobConsoleSheet } from "./components/JobConsoleSheet";
+import { GATE_PRESETS, loadSavedDefaultGatePreset } from "./components/ReleaseReadinessCard";
+import { StudioAuthSheet } from "./components/StudioAuthSheet";
 import { MonitorView } from "./views/MonitorView";
 import { LaunchView } from "./views/LaunchView";
 import { HistoryView } from "./views/HistoryView";
 import { CompareView } from "./views/CompareView";
+import { TrendView } from "./views/TrendView";
 
 export function App() {
-  const initialUrl = React.useMemo(() => parseStudioUrl(), []);
+  const initialUrl = React.useMemo(() => {
+    const parsed = parseStudioUrl();
+    if (Object.keys(parsed.rules || {}).length === 0) {
+      const savedPreset = loadSavedDefaultGatePreset();
+      if (savedPreset && savedPreset !== "observe") {
+        return { ...parsed, rules: { ...GATE_PRESETS[savedPreset].rules } };
+      }
+    }
+    return parsed;
+  }, []);
 
   const [view, setView] = React.useState<ViewId>(initialUrl.view);
   const [compareTab, setCompareTab] = React.useState<CompareTabId>(initialUrl.compareTab);
@@ -126,6 +140,9 @@ export function App() {
 
   // Drawers & Dialogs
   const [cliSheetOpen, setCliSheetOpen] = React.useState(false);
+  const [authSheetOpen, setAuthSheetOpen] = React.useState(false);
+  const [importSheetOpen, setImportSheetOpen] = React.useState(false);
+  const [authRev, setAuthRev] = React.useState(0);
   const [jobConsoleOpen, setJobConsoleOpen] = React.useState(Boolean(initialUrl.job));
   const [selectedJobId, setSelectedJobId] = React.useState<string | null>(initialUrl.job);
   const [inspectedJobDetail, setInspectedJobDetail] = React.useState<JobRecord | null>(null);
@@ -542,6 +559,15 @@ export function App() {
     }, 300);
   }, [loadSessions]);
 
+  // Open StudioAuthSheet automatically whenever an API call reports 401 Unauthorized
+  React.useEffect(() => {
+    const onUnauthorized = () => {
+      setAuthSheetOpen(true);
+    };
+    window.addEventListener("aib:unauthorized", onUnauthorized);
+    return () => window.removeEventListener("aib:unauthorized", onUnauthorized);
+  }, []);
+
   // Boot & SSE live stream with reconnect snapshot recovery (S08, S12)
   React.useEffect(() => {
     loadPlatformInfo().catch(() => {});
@@ -658,6 +684,7 @@ export function App() {
       es.close();
     };
   }, [
+    authRev,
     loadPlatformInfo,
     loadLiveTargets,
     loadSessions,
@@ -807,6 +834,7 @@ export function App() {
     { id: "launch", label: "发起测试", icon: Play },
     { id: "history", label: "任务与历史", icon: History, count: jobs.length },
     { id: "compare", label: "版本对比", icon: GitCompareArrows, count: sessions.length },
+    { id: "trend", label: "优化进度", icon: TrendingUp },
   ];
 
   const sseLabel =
@@ -822,6 +850,9 @@ export function App() {
         jobs={jobs}
         grafanaBaseUrl={grafanaBaseUrl}
         renderedDark={renderedDark}
+        authEnabled={Boolean(info.capabilities?.auth_enabled)}
+        authScope={info.auth_scope ?? null}
+        onOpenAuth={() => setAuthSheetOpen(true)}
         onNavigate={(id) => setView(id)}
         onOpenJob={(jobId) => {
           setSelectedJobId(jobId);
@@ -906,6 +937,7 @@ export function App() {
               setJobConsoleOpen(true);
             }}
             onOpenHistory={() => setView("history")}
+            onOpenImportResults={() => setImportSheetOpen(true)}
             onOpenSessionInCompare={(sid, jid, tab) => {
               selectCandWithJob(sid, jid || null);
               if (tab) setCompareTab(tab);
@@ -1015,6 +1047,7 @@ export function App() {
               setView("compare");
             }}
             onJumpToLaunch={() => setView("launch")}
+            onOpenImportResults={() => setImportSheetOpen(true)}
           />
         )}
 
@@ -1066,7 +1099,56 @@ export function App() {
             onJumpToLaunch={() => setView("launch")}
           />
         )}
+
+        {view === "trend" && (
+          <TrendView
+            sessions={sessions}
+            sessionsLoading={sessionsLoading}
+            onJumpToComparePair={(baseSid, candSid, baseJobId, candJobId) => {
+              setBaseSessionId(baseSid);
+              setCandSessionId(candSid);
+              setBaselineJobId(baseJobId ?? null);
+              setCandidateJobId(candJobId ?? null);
+              setMissingRecordNotice(null);
+              setView("compare");
+            }}
+            onJumpToLaunch={() => setView("launch")}
+            onOpenImportResults={() => setImportSheetOpen(true)}
+          />
+        )}
       </main>
+
+      <StudioAuthSheet
+        open={authSheetOpen}
+        onOpenChange={setAuthSheetOpen}
+        authEnabled={Boolean(info.capabilities?.auth_enabled)}
+        authScope={info.auth_scope ?? null}
+        onAuthenticated={async () => {
+          setAuthRev((n) => n + 1);
+          await handleRefreshAll();
+        }}
+      />
+
+      <ImportResultsSheet
+        open={importSheetOpen}
+        onOpenChange={setImportSheetOpen}
+        onImported={async ({ sessionId }) => {
+          await Promise.allSettled([
+            loadSessions("refresh_head"),
+            loadJobs("refresh_head"),
+          ]);
+          if (sessionId) {
+            fetchSessionDetail(sessionId, "summary")
+              .then((detail) => rememberSession(detail))
+              .catch(() => {});
+          }
+        }}
+        onJumpToCompare={(sid, jid) => {
+          selectCandWithJob(sid, jid || null);
+          setImportSheetOpen(false);
+          setView("compare");
+        }}
+      />
 
       <CliSheet
         open={cliSheetOpen}

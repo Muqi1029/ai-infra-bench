@@ -112,15 +112,35 @@ def detect_advertise_host(monitor_url: str) -> str:
     return "127.0.0.1"
 
 
-def _local_metrics_ready(url: str, timeout: float = 1.5) -> bool:
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "ai-infra-bench-monitoring"}
-    )
+def _local_metrics_ready(
+    url: str, timeout: float = 1.5, *, api_key: str | None = None
+) -> bool:
+    headers = {"User-Agent": "ai-infra-bench-monitoring"}
+    if api_key and api_key != "EMPTY":
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, headers=headers)
     try:
         with _opener_for_url(url).open(req, timeout=timeout) as resp:
             return 200 <= resp.status < 300
     except (OSError, urllib.error.URLError):
         return False
+
+
+def _extract_command_api_key(command: Sequence[str] | None) -> str | None:
+    """Extract transient --api-key from a wrapped launch command for local probing only."""
+    if not command:
+        return None
+    tokens = list(command)
+    for idx, tok in enumerate(tokens):
+        key, eq, inline_val = tok.partition("=")
+        if key in {"--api-key", "--token"}:
+            if eq:
+                val = inline_val.strip()
+                return val or None
+            if idx + 1 < len(tokens):
+                val = tokens[idx + 1].strip()
+                return val or None
+    return None
 
 
 def _redact_command(command: Sequence[str] | None) -> list[str]:
@@ -176,11 +196,14 @@ def _collect_local_hardware() -> dict[str, Any]:
 
 
 def _collect_local_metadata(
-    port: int, command: Sequence[str] | None = None
+    port: int, command: Sequence[str] | None = None, *, api_key: str | None = None
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     from ai_infra_bench.monitor.telemetry import probe_service_info
 
-    srv_info = probe_service_info(f"http://127.0.0.1:{port}", timeout=1.5)
+    effective_key = api_key or _extract_command_api_key(command)
+    srv_info = probe_service_info(
+        f"http://127.0.0.1:{port}", api_key=effective_key, timeout=1.5
+    )
     srv_info["hostname"] = socket.gethostname()
     if command:
         srv_info["launch_command"] = " ".join(_redact_command(command))
@@ -233,10 +256,13 @@ def auto_register(
 
     def _worker() -> None:
         deadline = time.monotonic() + ready_timeout_s
+        local_api_key = _extract_command_api_key(command)
         while not stop_event.is_set():
             if should_abort is not None and should_abort():
                 return
-            if _local_metrics_ready(local_scrape_target.metrics_url):
+            if _local_metrics_ready(
+                local_scrape_target.metrics_url, api_key=local_api_key
+            ):
                 break
             if time.monotonic() >= deadline:
                 logger.warning(
@@ -249,7 +275,9 @@ def auto_register(
         if stop_event.is_set():
             return
 
-        local_srv_info, local_hw_info = _collect_local_metadata(port, command)
+        local_srv_info, local_hw_info = _collect_local_metadata(
+            port, command, api_key=local_api_key
+        )
 
         reg_endpoint = f"{sanitize_url(resolved_monitor)}/api/register"
         try:

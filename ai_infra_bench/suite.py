@@ -1993,6 +1993,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Skip best-effort /get_server_info and /version metadata probing",
     )
+    parser.add_argument(
+        "--report-to",
+        default=os.environ.get("AIB_REPORT_URL"),
+        help="Optional AIB Studio URL to upload the completed E2E suite results ($AIB_REPORT_URL)",
+    )
+    parser.add_argument(
+        "--studio-token",
+        default=None,
+        help="Optional Studio auth token (defaults to $AIB_STUDIO_TOKEN / $AIB_STUDIO_EXEC_TOKEN)",
+    )
     return parser.parse_args(argv)
 
 
@@ -2039,6 +2049,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     print(f"Suite results written to {output_dir}", file=sys.stderr)
+    if args.report_to:
+        try:
+            from ai_infra_bench.monitor.ingest import upload_result_dir_to_studio
+
+            uploaded = upload_result_dir_to_studio(
+                output_dir,
+                args.report_to,
+                base_url=args.base_url,
+                model=suite.model,
+                revision=args.service_version or suite.service_version or args.label,
+                session_name=args.label,
+                token=args.studio_token,
+            )
+            if uploaded and uploaded.get("session_id"):
+                print(
+                    f"Uploaded suite to Studio ({args.report_to}): "
+                    f"session_id={uploaded['session_id']} job_id={uploaded.get('job_id')}",
+                    file=sys.stderr,
+                )
+        except Exception as exc:
+            logger.warning("Failed to upload suite results to Studio: %s", exc)
     return rc
 
 

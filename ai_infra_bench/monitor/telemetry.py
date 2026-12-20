@@ -6,6 +6,7 @@ import ipaddress
 import json
 import logging
 import math
+import os
 import re
 import time
 import urllib.error
@@ -53,6 +54,8 @@ _CACHE_HIT_KEYS = (
 )
 _SPEC_ACCEPT_LEN_KEYS = ("sglang:spec_accept_length",)
 _SPEC_ACCEPT_RATE_KEYS = ("sglang:spec_accept_rate",)
+_RETRACTED_REQ_KEYS = ("sglang:num_retracted_reqs",)
+_PAUSED_REQ_KEYS = ("sglang:num_paused_reqs",)
 _GEN_TOKENS_COUNTER_KEYS = (
     "sglang:generation_tokens_total",
     "vllm:generation_tokens_total",
@@ -128,12 +131,16 @@ def parse_prometheus_text(metrics_text: str) -> dict[str, Any]:
     prompt_tps = first_sum(_PROMPT_THROUGHPUT_KEYS)
     spec_len = first_avg(_SPEC_ACCEPT_LEN_KEYS)
     spec_rate = _normalize_ratio_pct(first_avg(_SPEC_ACCEPT_RATE_KEYS))
+    retracted = first_sum(_RETRACTED_REQ_KEYS)
+    paused = first_sum(_PAUSED_REQ_KEYS)
     gen_tokens_total = first_sum(_GEN_TOKENS_COUNTER_KEYS)
 
     return {
         "kv_cache_pct": kv_pct,
         "running_reqs": int(round(running)) if running is not None else None,
         "waiting_reqs": int(round(waiting)) if waiting is not None else None,
+        "retracted_reqs": int(round(retracted)) if retracted is not None else None,
+        "paused_reqs": int(round(paused)) if paused is not None else None,
         "gen_throughput_tps": round(gen_tps, 2) if gen_tps is not None else None,
         "prompt_throughput_tps": (
             round(prompt_tps, 2) if prompt_tps is not None else None
@@ -242,7 +249,7 @@ def probe_service_info(
     if isinstance(sgl_info, Mapping):
         info["reachable"] = True
         info["engine"] = "sglang"
-        info["version"] = sgl_info.get("version")
+        info["version"] = sgl_info.get("version") or sgl_info.get("sglang_version")
         server_args = (
             sgl_info.get("server_args")
             if isinstance(sgl_info.get("server_args"), Mapping)
@@ -252,25 +259,55 @@ def probe_service_info(
         keep_keys = (
             "model_path",
             "served_model_name",
+            "dtype",
+            "load_format",
             "tp_size",
             "dp_size",
             "ep_size",
             "pp_size",
             "quantization",
             "kv_cache_dtype",
+            "fp8_gemm_backend",
             "attention_backend",
+            "mla_attention_backend",
+            "prefill_attention_backend",
+            "decode_attention_backend",
+            "moe_a2a_backend",
+            "moe_runner_backend",
+            "enable_deepep_moe",
+            "deepep_mode",
             "speculative_algorithm",
+            "speculative_draft_model_path",
             "speculative_num_steps",
             "speculative_eagle_topk",
             "speculative_num_draft_tokens",
+            "context_length",
+            "page_size",
             "max_running_requests",
             "max_total_tokens",
             "mem_fraction_static",
             "chunked_prefill_size",
+            "enable_mixed_chunk",
+            "schedule_policy",
+            "schedule_conservativeness",
             "cuda_graph_max_bs",
+            "disable_cuda_graph",
+            "enable_torch_compile",
+            "torch_compile_max_bs",
             "enable_dp_attention",
             "enable_cp_attn",
             "enable_cp_attn_decode_tp",
+            "enable_two_batch_overlap",
+            "enable_hierarchical_cache",
+            "hicache_ratio",
+            "hicache_size",
+            "hicache_storage_backend",
+            "reasoning_parser",
+            "tool_call_parser",
+            "grammar_backend",
+            "disaggregation_mode",
+            "disaggregation_transfer_backend",
+            "disaggregation_ib_device",
             "enable_metrics",
             "enable_cache_report",
             "disable_radix_cache",
@@ -346,6 +383,8 @@ def summarize_telemetry_points(points: Sequence[Mapping[str, Any]]) -> dict[str,
     kv_vals: list[float] = []
     run_vals: list[int] = []
     wait_vals: list[int] = []
+    retracted_vals: list[int] = []
+    paused_vals: list[int] = []
     hit_vals: list[float] = []
     tps_vals: list[float] = []
     spec_vals: list[float] = []
@@ -371,6 +410,8 @@ def summarize_telemetry_points(points: Sequence[Mapping[str, Any]]) -> dict[str,
         kv = pt.get("kv_cache_pct")
         run_r = pt.get("running_reqs")
         wait_r = pt.get("waiting_reqs")
+        retracted_r = pt.get("retracted_reqs")
+        paused_r = pt.get("paused_reqs")
         hit = pt.get("cache_hit_pct")
         spec_l = pt.get("spec_accept_length")
 
@@ -380,6 +421,10 @@ def summarize_telemetry_points(points: Sequence[Mapping[str, Any]]) -> dict[str,
             run_vals.append(int(run_r))
         if isinstance(wait_r, (int, float)):
             wait_vals.append(int(wait_r))
+        if isinstance(retracted_r, (int, float)):
+            retracted_vals.append(int(retracted_r))
+        if isinstance(paused_r, (int, float)):
+            paused_vals.append(int(paused_r))
         if isinstance(hit, (int, float)):
             hit_vals.append(float(hit))
         if isinstance(gen_tps, (int, float)):
@@ -387,16 +432,19 @@ def summarize_telemetry_points(points: Sequence[Mapping[str, Any]]) -> dict[str,
         if isinstance(spec_l, (int, float)):
             spec_vals.append(float(spec_l))
 
-        series.append(
-            {
-                "t_rel_s": round(max(0.0, ts - t0), 2),
-                "kv_cache_pct": kv,
-                "running_reqs": run_r,
-                "waiting_reqs": wait_r,
-                "gen_throughput_tps": gen_tps,
-                "cache_hit_pct": hit,
-            }
-        )
+        pt_row: dict[str, Any] = {
+            "t_rel_s": round(max(0.0, ts - t0), 2),
+            "kv_cache_pct": kv,
+            "running_reqs": run_r,
+            "waiting_reqs": wait_r,
+            "gen_throughput_tps": gen_tps,
+            "cache_hit_pct": hit,
+        }
+        if retracted_r is not None:
+            pt_row["retracted_reqs"] = retracted_r
+        if paused_r is not None:
+            pt_row["paused_reqs"] = paused_r
+        series.append(pt_row)
 
     summary: dict[str, Any] = {}
     if kv_vals:
@@ -406,6 +454,10 @@ def summarize_telemetry_points(points: Sequence[Mapping[str, Any]]) -> dict[str,
         summary["max_running_reqs"] = max(run_vals)
     if wait_vals:
         summary["max_waiting_reqs"] = max(wait_vals)
+    if retracted_vals:
+        summary["max_retracted_reqs"] = max(retracted_vals)
+    if paused_vals:
+        summary["max_paused_reqs"] = max(paused_vals)
     if hit_vals:
         summary["cache_hit_mean_pct"] = round(sum(hit_vals) / len(hit_vals), 2)
     if tps_vals:
@@ -505,25 +557,45 @@ def post_grafana_annotation(
         return False
 
 
+def resolve_studio_auth_token(explicit_token: str | None = None) -> str | None:
+    """Resolve optional Studio control-plane token from explicit value or env vars."""
+    if explicit_token and explicit_token.strip():
+        return explicit_token.strip()
+    for env_key in (
+        "AIB_STUDIO_TOKEN",
+        "AIB_STUDIO_ADMIN_TOKEN",
+        "AIB_STUDIO_EXEC_TOKEN",
+        "AIB_STUDIO_READ_TOKEN",
+    ):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            return raw
+    return None
+
+
 def report_to_platform(
     report_url: str | None,
     payload: Mapping[str, Any],
     *,
     timeout: float = 5.0,
+    token: str | None = None,
 ) -> dict[str, Any] | None:
     """Send a CLI benchmark or correctness record to a running AIB platform."""
     if not report_url:
         return None
     endpoint = f"{sanitize_url(report_url)}/api/ingest"
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req_headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "User-Agent": "ai-infra-bench-cli",
+    }
+    if resolved_token := resolve_studio_auth_token(token):
+        req_headers["Authorization"] = f"Bearer {resolved_token}"
     req = urllib.request.Request(
         endpoint,
         data=data,
         method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "ai-infra-bench-cli",
-        },
+        headers=req_headers,
     )
     try:
         with opener_for_url(endpoint).open(req, timeout=timeout) as resp:

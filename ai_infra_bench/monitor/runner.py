@@ -1711,6 +1711,8 @@ class PlatformRunner:
             seed=seed,
             rtol=rtol,
             atol=atol,
+            enable_thinking=bool(params.get("enable_thinking")),
+            disable_thinking=bool(params.get("disable_thinking")),
         )
         payload = logits.build_payload(ns)
         # F02: Extract effective output-affecting parameters from the ACTUAL outgoing payload!

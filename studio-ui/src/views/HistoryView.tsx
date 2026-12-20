@@ -20,6 +20,7 @@ import {
   Terminal,
   Trash2,
   TrendingUp,
+  Upload,
   X,
   XCircle,
   Zap,
@@ -120,6 +121,7 @@ interface HistoryViewProps {
     candJobId?: string | null
   ) => void;
   onJumpToLaunch: () => void;
+  onOpenImportResults?: () => void;
 }
 
 const ALL_VAL = "__all__";
@@ -177,6 +179,7 @@ export function HistoryView({
   onDeleteSession,
   onJumpToComparePair,
   onJumpToLaunch,
+  onOpenImportResults,
 }: HistoryViewProps) {
   const activeFilters = activeTab === "jobs" ? jobFilters : sessionFilters;
   const [searchDraft, setSearchDraft] = React.useState(activeFilters.q || "");
@@ -530,6 +533,12 @@ export function HistoryView({
                 </TabsTrigger>
               </TabsList>
             </Tabs>
+            {onOpenImportResults && (
+              <Button variant="secondary" size="sm" onClick={onOpenImportResults}>
+                <Upload className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span>导入离线结果</span>
+              </Button>
+            )}
             <Button variant="primary" size="sm" onClick={onJumpToLaunch}>
               <Play className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
               <span>发起测试</span>
@@ -1028,7 +1037,7 @@ export function HistoryView({
                                   候选 B
                                 </Badge>
                               )}
-                              {(j.progress?.live_tps ?? j.peak_output_tps) != null ? (
+                              {(j.progress?.live_tps ?? j.peak_output_tps) != null && (
                                 <Badge
                                   tone="brand"
                                   className="tabular-mono font-bold text-[11px] px-1.5 py-0.5"
@@ -1036,23 +1045,19 @@ export function HistoryView({
                                   <Zap className="w-3 h-3" strokeWidth={2} aria-hidden="true" />
                                   <span>{fmtNum(j.progress?.live_tps ?? j.peak_output_tps, 1)} tok/s</span>
                                 </Badge>
-                              ) : (isActive || (pct > 0 && pct < 100)) && (
+                              )}
+                              {(isActive || (pct > 0 && pct < 100)) && (
                                 <div className="inline-flex items-center gap-1.5">
-                                  <div className="w-12 h-1.5 rounded-full bg-[var(--surface-subtle)] overflow-hidden">
-                                    <div
-                                      className={cn(
-                                        "h-full rounded-full",
-                                        j.status === "failed"
-                                          ? "bg-[var(--crimson)]"
-                                          : j.status === "succeeded"
-                                          ? "bg-[var(--emerald)]"
-                                          : "bg-[var(--brand)]"
-                                      )}
-                                      style={{ width: `${pct}%` }}
-                                    />
-                                  </div>
+                                  <progress
+                                    className="studio-progress w-14"
+                                    max={100}
+                                    value={pct}
+                                    aria-label={`任务 ${j.name || j.job_id} 进度 ${pct}%`}
+                                  />
                                   <span className="text-[11px] tabular-mono text-[var(--text-sec)]">
-                                    {pct}%
+                                    {j.progress?.total_steps && j.progress.total_steps > 1
+                                      ? `Step ${j.progress.completed_steps ?? 0}/${j.progress.total_steps} · ${pct}%`
+                                      : `${pct}%`}
                                   </span>
                                 </div>
                               )}

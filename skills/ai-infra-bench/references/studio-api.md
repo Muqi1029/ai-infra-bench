@@ -13,11 +13,11 @@ curl -sS "$STUDIO/api/platform/info"
 Check:
 - `api_version` (`"1.0"`)
 - `supported_job_types`: `["bench", "slo", "eval_dataset", "eval_logits", "eval_hidden_states", "badcase", "stress", "suite"]`
-- `capabilities`: `compare_summary`, `case_pagination`, `idempotent_jobs`, `yaml_suite`, `offline_export`, `eval_logits`, `eval_hidden_states` (`false` if NumPy is absent), `badcase`, `stress`, `request_drilldown`, `trend`, `prometheus`, `grafana`, `auth_enabled`, `auth_scopes`.
+- `capabilities`: `compare_summary`, `case_pagination`, `idempotent_jobs`, `yaml_suite`, `offline_export`, `eval_logits`, `eval_hidden_states` (`false` if NumPy is absent), `badcase`, `stress`, `request_drilldown`, `trend`, `suite_ingest`, `prometheus`, `grafana`, `auth_enabled`, `auth_scopes`. Also returns current `auth_scope` (`"read"` | `"execute"` | `"admin"` | `null`).
 
 ### Optional Auth Scopes (`admin` > `execute` > `read`)
 When enabled on the server via `AIB_STUDIO_READ_TOKEN`, `AIB_STUDIO_EXEC_TOKEN`, or `AIB_STUDIO_ADMIN_TOKEN`, pass:
-- `Authorization: Bearer <token>` or `X-AIB-Token: <token>`
+- `Authorization: Bearer <token>` or `X-AIB-Token: <token>` (or `POST /api/auth/session` / `DELETE /api/auth/session` for browser `HttpOnly; SameSite=Strict` cookie sessions; CLI flags also read `$AIB_STUDIO_TOKEN` / scope env vars)
 
 ### Units & Pagination
 - Timestamps (`*_ts`, `*_at`): Unix seconds (`float`)
@@ -74,7 +74,7 @@ All 4xx/5xx responses return JSON `{ "error": "...", "code": "...", "field": "..
 - `POST /api/jobs/validate` — validate params and preview load points without queueing
 - `POST /api/jobs` — submit async job; pass header `Idempotency-Key` (same key + same payload replays original job with `idempotent_replay: true`; same key + different payload returns `409 idempotency_conflict`). Optional `params.headers` are forwarded in memory only and never persisted or logged.
 - `POST /api/jobs/{job_id}/cancel` — cancel queued/running job (`200` idempotent if already `cancelled`; `409 job_already_terminal` if `succeeded`/`failed`)
-- `POST /api/ingest` — ingest offline CLI results (`bench`, `slo`, `eval_dataset`, `eval_logits`, `eval_hidden_states`)
+- `POST /api/ingest` — ingest offline CLI results (`bench`, `slo`, `eval_dataset`, `eval_logits`, `eval_hidden_states`, `badcase`, `suite`); `kind="suite"` accepts `bench_runs`, `correctness_runs`, or raw schema v1 `records` and creates a linked `jobs` row (CLI: `aib run ... --report-to <studio_url>` and `aib monitor --import-dir <dir> --server <studio_url>`)
 
 ### SSE Event Stream
 - `GET /api/events` pushes wake-up notifications (`job_updated`, `job_deleted`, `job_log`, `session_updated`, `target_changed`, `telemetry`). Always read authoritative state via `GET` endpoints.
