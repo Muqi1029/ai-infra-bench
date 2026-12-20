@@ -19,7 +19,14 @@ uv tool install ai-infra-bench
 uv pip install 'ai-infra-bench[numerical,data,weight]'
 ```
 
+```bash [Agent Skill]
+# 为 Claude Code / Codex / Cursor / Antigravity 等 Agent 平台安装 Skill
+npx skills add Muqi1029/ai-infra-bench --skill ai-infra-bench
+```
+
 :::
+
+> Agent Skill 源码位于仓库 [`skills/ai-infra-bench/`](https://github.com/Muqi1029/ai-infra-bench/tree/main/skills/ai-infra-bench)，也可直接复制到目标平台的 `.agents/skills/`（或 `~/.agents/skills/`）目录离线使用。
 
 ## 2. 用同一份配置对比两个推理服务版本
 

@@ -23,6 +23,18 @@ pip install 'ai-infra-bench[numerical]'    # optional NumPy for eval-hidden-stat
 pip install 'ai-infra-bench[data,weight]'  # optional datasets, tokenizers & safetensors audit
 ```
 
+## Agent Skill
+
+This repository ships an [Agent Skills](https://agentskills.io) entry at [`skills/ai-infra-bench/`](skills/ai-infra-bench/SKILL.md) so AI coding and infra agents (Claude Code, Codex, Cursor, Antigravity, GitHub Copilot, etc.) can invoke `aib` CLI workflows and AIB Studio HTTP APIs reliably.
+
+```bash
+# Install via the open Skills CLI (choose project or global `-g`)
+npx skills add Muqi1029/ai-infra-bench --skill ai-infra-bench
+
+# Or copy manually into your agent platform's skills directory, e.g.:
+# .agents/skills/ai-infra-bench/  (project)  or  ~/.agents/skills/ai-infra-bench/  (global)
+```
+
 ## Quickstart: Compare Two Inference Versions Offline
 
 Run the exact same YAML suite sequentially against two service versions (even after stopping the baseline server), then compare performance and correctness offline:

@@ -19,7 +19,14 @@ uv tool install ai-infra-bench
 uv pip install 'ai-infra-bench[numerical,data,weight]'
 ```
 
+```bash [Agent Skill]
+# Install the Agent Skill for Claude Code, Codex, Cursor, Antigravity, etc.
+npx skills add Muqi1029/ai-infra-bench --skill ai-infra-bench
+```
+
 :::
+
+> The skill source lives at [`skills/ai-infra-bench/`](https://github.com/Muqi1029/ai-infra-bench/tree/main/skills/ai-infra-bench) and can also be copied directly into `.agents/skills/` (or `~/.agents/skills/`) for air-gapped environments.
 
 ## 2. Compare Two Inference Versions with One YAML Suite
 
