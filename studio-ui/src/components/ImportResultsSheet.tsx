@@ -101,6 +101,7 @@ export function ImportResultsSheet({
 }: ImportResultsSheetProps) {
   const fileInputId = React.useId();
   const [parsed, setParsed] = React.useState<ParsedSummary | null>(null);
+  const [rawText, setRawText] = React.useState("");
   const [parseError, setParseError] = React.useState<string | null>(null);
   const [sessionName, setSessionName] = React.useState("");
   const [model, setModel] = React.useState("");
@@ -109,9 +110,19 @@ export function ImportResultsSheet({
   const [forceNew, setForceNew] = React.useState(true);
   const [busy, setBusy] = React.useState(false);
   const [submitError, setSubmitError] = React.useState<string | null>(null);
-  const [importedRes, setImportedRes] = React.useState<{ sessionId: string; jobId?: string } | null>(
-    null
-  );
+  const [importedRes, setImportedRes] = React.useState<{
+    sessionId: string;
+    jobId?: string;
+  } | null>(null);
+
+  const applySummary = (summary: ParsedSummary) => {
+    setParsed(summary);
+    if (!model && summary.detectedModel) setModel(summary.detectedModel);
+    if (!revision && (summary.detectedRevision || summary.detectedLabel)) {
+      setRevision(summary.detectedRevision || summary.detectedLabel);
+    }
+    if (!sessionName && summary.detectedLabel) setSessionName(summary.detectedLabel);
+  };
 
   const handleFilesSelected = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -124,7 +135,8 @@ export function ImportResultsSheet({
           (file) =>
             new Promise<{ name: string; content: string }>((resolve, reject) => {
               const reader = new FileReader();
-              reader.onload = () => resolve({ name: file.name, content: String(reader.result || "") });
+              reader.onload = () =>
+                resolve({ name: file.name, content: String(reader.result || "") });
               reader.onerror = () => reject(new Error(`读取文件失败: ${file.name}`));
               reader.readAsText(file, "utf-8");
             })
@@ -136,28 +148,49 @@ export function ImportResultsSheet({
         setParsed(null);
         return;
       }
-      setParsed(summary);
-      if (!model && summary.detectedModel) setModel(summary.detectedModel);
-      if (!revision && (summary.detectedRevision || summary.detectedLabel)) {
-        setRevision(summary.detectedRevision || summary.detectedLabel);
-      }
-      if (!sessionName && summary.detectedLabel) setSessionName(summary.detectedLabel);
+      setRawText(reads.map((r) => r.content).join("\n"));
+      applySummary(summary);
     } catch (err: any) {
       setParseError(err?.message || "JSONL 文件解析失败");
       setParsed(null);
     }
   };
 
+  const handleTextChange = (next: string) => {
+    setRawText(next);
+    setSubmitError(null);
+    setImportedRes(null);
+    if (!next.trim()) {
+      setParsed(null);
+      setParseError(null);
+      return;
+    }
+    try {
+      const summary = parseResultFiles([{ name: "pasted.jsonl", content: next }]);
+      if (summary.records.length === 0) {
+        setParsed(null);
+        setParseError("未解析到有效的 JSONL 对象");
+        return;
+      }
+      setParseError(null);
+      applySummary(summary);
+    } catch (err: any) {
+      setParsed(null);
+      setParseError(err?.message || "JSONL 格式有误");
+    }
+  };
+
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!parsed || parsed.records.length === 0) {
-      setSubmitError("请先选择由 aib run / aib bench / aib eval-dataset 产出的 JSONL 文件");
+      setSubmitError("请先选择或粘贴由 aib run / aib bench / aib eval-dataset 产出的 JSONL 内容");
       return;
     }
     setBusy(true);
     setSubmitError(null);
     try {
-      const label = sessionName.trim() || parsed.detectedLabel || revision.trim() || "offline-import";
+      const label =
+        sessionName.trim() || parsed.detectedLabel || revision.trim() || "offline-import";
       const res = await ingestSuitePayload({
         base_url: `offline://${label}`,
         session_name: label,
@@ -178,60 +211,71 @@ export function ImportResultsSheet({
     }
   };
 
+  const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:9091";
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent>
+      <SheetContent className="max-w-xl">
         <SheetHeader>
           <SheetTitle className="inline-flex items-center gap-2">
-            <Upload className="w-4 h-4 text-[var(--brand)]" strokeWidth={1.75} aria-hidden="true" />
-            <span>导入离线 E2E 结果（JSONL）</span>
+            <Upload className="w-4 h-4 text-[var(--accent)]" strokeWidth={1.75} aria-hidden="true" />
+            <span>导入离线 E2E 结果 (JSONL)</span>
           </SheetTitle>
           <SheetDescription>
-            上传 <code className="tabular-mono">aib run</code> / <code className="tabular-mono">aib bench</code> /{" "}
-            <code className="tabular-mono">aib eval-dataset</code> 产出的{" "}
-            <code className="tabular-mono">performance.jsonl</code> 与{" "}
-            <code className="tabular-mono">correctness.jsonl</code>，自动归档为统一会话与任务，支持立即版本对比和趋势追踪。
+            上传或粘贴 <code className="font-mono">aib run</code> /{" "}
+            <code className="font-mono">aib bench</code> /{" "}
+            <code className="font-mono">aib eval-dataset</code> 产出的 JSONL 结果文件，直接入库参与版本对比和趋势追踪。
           </SheetDescription>
         </SheetHeader>
 
-        <form onSubmit={handleImportSubmit} className="p-5 flex flex-col gap-4">
+        <form onSubmit={handleImportSubmit} className="px-7 py-6 flex flex-col gap-4 overflow-y-auto flex-1">
           <div className="flex flex-col gap-2">
             <input
               id={fileInputId}
               type="file"
-              accept=".jsonl,.json"
+              accept=".jsonl,.json,.txt"
               multiple
               className="sr-only"
               onChange={(e) => void handleFilesSelected(e.target.files)}
             />
             <label
               htmlFor={fileInputId}
-              className="flex flex-col items-center justify-center gap-1.5 rounded-[10px] border border-dashed border-[var(--control-border)] bg-[var(--surface-subtle)]/50 px-4 py-6 text-center cursor-pointer hover:border-[var(--brand)] transition-colors"
+              className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-subtle)]/50 px-4 py-5 text-center cursor-pointer hover:border-[var(--accent)] transition-colors"
             >
-              <FileUp className="w-5 h-5 text-[var(--brand)]" strokeWidth={1.75} aria-hidden="true" />
-              <span className="text-xs font-semibold text-[var(--text)]">
-                点击选择 JSONL 结果文件（支持同时多选 performance.jsonl + correctness.jsonl）
+              <FileUp className="w-5 h-5 text-[var(--accent)]" strokeWidth={1.75} aria-hidden="true" />
+              <span className="text-xs font-semibold text-[var(--ink)]">
+                点击选择 JSONL 文件（支持同时多选 performance.jsonl + correctness.jsonl）
               </span>
-              <span className="text-[11px] text-[var(--text-muted)]">
-                也可以在 CLI 直接运行：<code className="tabular-mono">aib run suite.yaml --report-to {window.location.origin}</code>
+              <span className="text-[11px] text-[var(--ink-muted)]">
+                CLI 直传：<code className="font-mono">aib run suite.yaml --report-to {origin}</code>
               </span>
             </label>
 
+            <div className="flex flex-col gap-1.5 mt-1">
+              <Label htmlFor="jsonl-paste-textarea">或直接粘贴 JSONL 内容</Label>
+              <textarea
+                id="jsonl-paste-textarea"
+                rows={4}
+                value={rawText}
+                onChange={(e) => handleTextChange(e.target.value)}
+                placeholder='{"kind":"performance","model":"Qwen3-32B","service_version":"v1.5"}'
+                className="w-full rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] p-3 font-mono text-xs text-[var(--ink)] shadow-[var(--shadow-xs)] focus:border-[var(--accent)] focus:outline-none"
+              />
+            </div>
+
             {parseError && (
-              <span role="alert" className="text-xs text-[var(--crimson)]">
+              <span role="alert" className="text-xs text-[var(--danger)]">
                 {parseError}
               </span>
             )}
 
             {parsed && (
-              <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface-subtle)]/60 px-3.5 py-2.5 text-xs flex flex-col gap-1.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge tone="brand">{parsed.perfCount} 条性能记录</Badge>
-                  <Badge tone="success">{parsed.evalCount} 条正确性记录</Badge>
-                  <span className="text-[var(--text-muted)] tabular-mono">
-                    文件：{parsed.files.join(", ")}
-                  </span>
-                </div>
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)]/60 px-3.5 py-2.5 text-xs flex flex-wrap items-center gap-1.5">
+                <Badge tone="brand">{parsed.perfCount} 条性能记录</Badge>
+                <Badge tone="success">{parsed.evalCount} 条正确性记录</Badge>
+                <span className="text-[var(--ink-muted)] font-mono">
+                  来源：{parsed.files.join(", ")}
+                </span>
               </div>
             )}
           </div>
@@ -248,7 +292,7 @@ export function ImportResultsSheet({
                 autoCorrect="off"
                 autoCapitalize="none"
                 spellCheck={false}
-                className="tabular-mono"
+                className="font-mono"
               />
             </div>
             <div className="flex flex-col gap-1.5">
@@ -262,7 +306,7 @@ export function ImportResultsSheet({
                 autoCorrect="off"
                 autoCapitalize="none"
                 spellCheck={false}
-                className="tabular-mono"
+                className="font-mono"
               />
             </div>
           </div>
@@ -297,7 +341,7 @@ export function ImportResultsSheet({
           </div>
 
           {submitError && (
-            <span role="alert" className="text-xs text-[var(--crimson)]">
+            <span role="alert" className="text-xs text-[var(--danger)]">
               {submitError}
             </span>
           )}
@@ -305,7 +349,7 @@ export function ImportResultsSheet({
           {importedRes && (
             <div
               role="status"
-              className="rounded-[8px] border border-[var(--emerald)] bg-[var(--emerald-soft)] px-3.5 py-2.5 text-xs text-[var(--emerald)] flex flex-wrap items-center justify-between gap-2"
+              className="rounded-xl border border-[var(--nominal)]/30 bg-[var(--nominal-soft)] px-3.5 py-2.5 text-xs text-[var(--nominal)] flex flex-wrap items-center justify-between gap-2"
             >
               <span className="inline-flex items-center gap-1.5 font-semibold">
                 <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
@@ -326,12 +370,12 @@ export function ImportResultsSheet({
             </div>
           )}
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border)]">
-            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+          <div className="flex justify-end gap-2.5 pt-4 mt-auto border-t border-[var(--border)]">
+            <Button type="button" variant="secondary" onClick={() => onOpenChange(false)}>
               关闭
             </Button>
             <Button type="submit" variant="primary" loading={busy} disabled={!parsed}>
-              导入到 Studio
+              确认导入
             </Button>
           </div>
         </form>

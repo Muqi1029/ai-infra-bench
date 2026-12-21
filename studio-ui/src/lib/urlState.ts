@@ -1,7 +1,7 @@
 import { COMPARE_RULE_KEYS, type CompareRuleKey, type CompareRules, type CompareStat } from "../types";
 
-export type ViewId = "monitor" | "launch" | "history" | "compare" | "trend";
-export type CompareTabId = "perf" | "correctness";
+export type ViewId = "home" | "monitor" | "launch" | "history" | "compare" | "trend";
+export type CompareTabId = "perf" | "cli" | "correctness";
 export type HistoryTabId = "jobs" | "sessions";
 
 export interface StudioUrlState {
@@ -49,7 +49,7 @@ export function formatRuleNumber(val: number): string {
 export function parseStudioUrl(search: string = window.location.search): StudioUrlState {
   const sp = new URLSearchParams(search);
   const rawView = (sp.get("view") || "").trim().toLowerCase();
-  let view: ViewId = "monitor";
+  let view: ViewId = "home";
   let compareTab: CompareTabId = "perf";
   let historyTab: HistoryTabId = "jobs";
 
@@ -57,6 +57,7 @@ export function parseStudioUrl(search: string = window.location.search): StudioU
     view = "compare";
     compareTab = "correctness";
   } else if (
+    rawView === "home" ||
     rawView === "launch" ||
     rawView === "history" ||
     rawView === "compare" ||
@@ -67,7 +68,7 @@ export function parseStudioUrl(search: string = window.location.search): StudioU
   }
 
   const rawTab = (sp.get("tab") || "").trim().toLowerCase();
-  if (view === "compare" && (rawTab === "correctness" || rawTab === "perf")) {
+  if (view === "compare" && (rawTab === "correctness" || rawTab === "perf" || rawTab === "cli")) {
     compareTab = rawTab;
   }
   if (view === "history" && (rawTab === "jobs" || rawTab === "sessions")) {

@@ -34,12 +34,16 @@ export interface PlatformInfo {
 export interface TelemetryPoint {
   ts?: number;
   gen_throughput_tps?: number | null;
+  prompt_throughput_tps?: number | null;
   kv_cache_pct?: number | null;
   cache_hit_pct?: number | null;
   running_reqs?: number | null;
   waiting_reqs?: number | null;
   retracted_reqs?: number | null;
   paused_reqs?: number | null;
+  spec_accept_length?: number | null;
+  spec_accept_rate_pct?: number | null;
+  gen_tokens_total?: number | null;
 }
 
 export interface LiveTarget {

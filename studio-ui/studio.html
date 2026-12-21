@@ -3,13 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="light">
   <script>
     try {
-      const saved = localStorage.getItem("color-scheme");
-      if (saved === "light" || saved === "dark") {
-        document.querySelector('meta[name="color-scheme"]').content = saved;
-      }
+      const v2 = localStorage.getItem("aib-studio-theme-v2");
+      const legacy = localStorage.getItem("color-scheme");
+      const mode = v2 === "dark" || v2 === "light"
+        ? v2
+        : legacy === "dark" || legacy === "light"
+        ? legacy
+        : "light";
+      const isDark = mode === "dark";
+      document.documentElement.classList.toggle("dark", isDark);
+      const meta = document.querySelector('meta[name="color-scheme"]');
+      if (meta) meta.content = mode;
     } catch (_) {}
   </script>
   <title>AI Infra Bench Studio — 实时监控与压测工作台</title>

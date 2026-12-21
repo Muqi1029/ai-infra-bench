@@ -45,11 +45,21 @@ import {
 } from "../lib/api";
 import { PagedListController } from "../lib/pagedQuery";
 import { cn, fmtNum, fmtPct, shortId } from "../lib/utils";
+import {
+  formatCompareCliReport,
+  formatSingleLoadPointCliReport,
+  getMatchedLatencyValue,
+  LATENCY_METRIC_META,
+  THROUGHPUT_METRIC_META,
+  type LatencyMetricKey,
+  type ThroughputMetricKey,
+} from "../lib/cliReport";
 import { PerformanceMetrics, PerformancePeaks } from "../components/PerformanceMetrics";
 import { VersionPicker } from "../components/VersionPicker";
 import { ViewToggle } from "../components/ui/view-toggle";
 import { CopyButton } from "../components/ui/copy-button";
 import { RowActions } from "../components/ui/row-actions";
+import { SegmentedControl } from "../components/ui/primitives";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
 import { PageHeader } from "../components/ui/page-header";
@@ -180,6 +190,9 @@ export function CompareView({
   const [ruleDraft, setRuleDraft] = React.useState<Record<string, string>>({});
   const [ruleFormError, setRuleFormError] = React.useState<string | null>(null);
   const [showRoundsDetail, setShowRoundsDetail] = React.useState(false);
+  const [latencyMetric, setLatencyMetric] = React.useState<LatencyMetricKey>("ttft");
+  const [throughputMetric, setThroughputMetric] = React.useState<ThroughputMetricKey>("output");
+  const [cliMode, setCliMode] = React.useState<"compare" | "cand" | "base">("compare");
   const [localEvalInspect, setLocalEvalInspect] = React.useState<{
     evalId: string;
     baseEvalId?: string | null;
@@ -529,6 +542,50 @@ export function CompareView({
     [correctnessItems]
   );
 
+  const sweepChartData = React.useMemo(() => {
+    const sameWl = activePoint
+      ? matchedPoints.filter((p) => p.workload === activePoint.workload)
+      : matchedPoints;
+    return sameWl.map((m) => ({
+      loadLabel:
+        m.mode === "concurrency"
+          ? `c=${m.max_concurrency}`
+          : m.request_rate != null
+          ? `qps=${m.request_rate}`
+          : m.display_load_key || m.load_key,
+      baseThroughput:
+        throughputMetric === "output"
+          ? m.output_throughput_tps?.baseline ?? null
+          : throughputMetric === "total"
+          ? m.total_token_throughput_tps?.baseline ?? null
+          : m.request_throughput_rps?.baseline ?? null,
+      candThroughput:
+        throughputMetric === "output"
+          ? m.output_throughput_tps?.candidate ?? null
+          : throughputMetric === "total"
+          ? m.total_token_throughput_tps?.candidate ?? null
+          : m.request_throughput_rps?.candidate ?? null,
+      baseLatency: getMatchedLatencyValue(m, latencyMetric, statKey, "baseline"),
+      candLatency: getMatchedLatencyValue(m, latencyMetric, statKey, "candidate"),
+    }));
+  }, [matchedPoints, activePoint, throughputMetric, latencyMetric, statKey]);
+
+  const cliOutputText = React.useMemo(() => {
+    if (!compareData || !activePoint) return "";
+    const effMode = singleExecution && cliMode === "compare" ? "base" : cliMode;
+    if (effMode === "compare" && !singleExecution) {
+      return [
+        formatCompareCliReport(compareData, activePoint, statKey),
+        "",
+        formatSingleLoadPointCliReport(compareData, activePoint, "candidate"),
+      ].join("\n");
+    }
+    if (effMode === "base") {
+      return formatSingleLoadPointCliReport(compareData, activePoint, "baseline");
+    }
+    return formatSingleLoadPointCliReport(compareData, activePoint, "candidate");
+  }, [compareData, activePoint, statKey, cliMode, singleExecution]);
+
   if (!sessions.length && !baseSessionId && !candSessionId && !isSearchingSessions && !sessionsHasMore) {
     return (
       <div className="compare-view">
@@ -590,6 +647,7 @@ export function CompareView({
           <ViewToggle<CompareTabId> label="对比维度切换" value={activeTab} onChange={onTabChange}
             options={[
               { id: "perf", label: "性能对比", count: compareData ? matchedPoints.length : undefined },
+              { id: "cli", label: "CLI 完整输出" },
               { id: "correctness", label: "正确性对比", count: compareData ? correctnessItems.length : undefined },
             ]} />
           {(sessions.length > 1 || sessionsHasMore || isSearchingSessions || missingRecordNotice) && (
@@ -1046,7 +1104,7 @@ export function CompareView({
         </div>
       )}
 
-      {/* TAB 1: PERFORMANCE COMPARISON (Section 3 First-Viewport Layout!) */}
+      {/* TAB 1: PERFORMANCE COMPARISON */}
       {compareData && activeTab === "perf" && (
         <>
           {matchedPoints.length === 0 ? (
@@ -1061,11 +1119,229 @@ export function CompareView({
                 compareData.incomparable_reason ||
                 "相同并发但不同输入/输出长度、或相同 QPS 但不同并发上限的数据不会被混合比较。"
               }
-              className="rounded-[12px] border border-dashed border-[var(--control-border)] bg-[var(--surface)]"
+              className="rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--surface)]"
             />
           ) : (
             activePoint && (
-              <Card className="overflow-hidden">
+              <>
+                {/* 4-Column Headline Metric Delta Strip */}
+                <section
+                  aria-label="核心性能对比指标"
+                  className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[var(--border)] rounded-2xl studio-card overflow-hidden"
+                >
+                  {[
+                    {
+                      label: `输出吞吐 (${activePoint.display_load_key || activePoint.load_key})`,
+                      unit: "tok/s",
+                      digits: 1,
+                      delta: activePoint.output_throughput_tps,
+                    },
+                    {
+                      label: `TTFT ${statDisplay}`,
+                      unit: "ms",
+                      digits: 1,
+                      delta: activePoint.ttft_ms?.[statKey],
+                    },
+                    {
+                      label: `TPOT ${statDisplay}`,
+                      unit: "ms",
+                      digits: 2,
+                      delta: activePoint.tpot_ms?.[statKey],
+                    },
+                    {
+                      label: `端到端 E2E ${statDisplay}`,
+                      unit: "ms",
+                      digits: 0,
+                      delta: activePoint.latency_ms?.[statKey],
+                    },
+                  ].map((item) => {
+                    const mainVal = singleExecution
+                      ? item.delta?.candidate ?? item.delta?.baseline
+                      : item.delta?.candidate;
+                    const baseVal = item.delta?.baseline;
+                    const pct = item.delta?.delta_pct;
+                    const dir = item.delta?.direction;
+                    return (
+                      <div key={item.label} className="px-5 py-4">
+                        <div className="text-xs font-medium text-[var(--ink-muted)] truncate">
+                          {item.label}
+                        </div>
+                        <div className="mt-1.5 flex items-baseline gap-1.5">
+                          <span className="font-mono text-2xl font-semibold tabular-nums text-[var(--ink)]">
+                            {mainVal != null ? fmtNum(mainVal, item.digits) : "—"}
+                          </span>
+                          <span className="text-xs text-[var(--ink-muted)]">{item.unit}</span>
+                        </div>
+                        {!singleExecution && (
+                          <div className="mt-1 flex items-center justify-between gap-2 text-xs tabular-nums">
+                            <span className="text-[var(--ink-muted)]">
+                              基线 {baseVal != null ? fmtNum(baseVal, item.digits) : "—"}
+                            </span>
+                            {pct != null && (
+                              <span
+                                className={cn(
+                                  "font-mono font-semibold",
+                                  dir === "improved" && "text-[var(--nominal)]",
+                                  dir === "regressed" && "text-[var(--danger)]",
+                                  dir !== "improved" && dir !== "regressed" && "text-[var(--ink-muted)]"
+                                )}
+                              >
+                                {pct >= 0 ? "+" : ""}
+                                {pct.toFixed(1)}%
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </section>
+
+                {/* Dual Recharts Load-Sweep Comparison Charts */}
+                {sweepChartData.length > 0 && (
+                  <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <div className="rounded-2xl studio-card p-5">
+                      <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <h3 className="font-display text-sm font-semibold text-[var(--ink)]">
+                            {THROUGHPUT_METRIC_META[throughputMetric].title}
+                          </h3>
+                          <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
+                            {THROUGHPUT_METRIC_META[throughputMetric].subtitle}
+                          </p>
+                        </div>
+                        <SegmentedControl
+                          ariaLabel="吞吐指标切换"
+                          value={throughputMetric}
+                          onChange={setThroughputMetric}
+                          options={[
+                            { value: "output", label: "输出" },
+                            { value: "total", label: "总吞吐" },
+                            { value: "request", label: "Req/s" },
+                          ]}
+                        />
+                      </div>
+                      <div className="h-60 w-full">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <LineChart data={sweepChartData} margin={{ top: 6, right: 12, left: -10, bottom: 0 }}>
+                            <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" vertical={false} />
+                            <XAxis dataKey="loadLabel" tick={{ fontSize: 11, fill: "var(--ink-muted)" }} tickLine={false} axisLine={false} />
+                            <YAxis tick={{ fontSize: 11, fill: "var(--ink-muted)" }} tickLine={false} axisLine={false} />
+                            <Tooltip
+                              contentStyle={{
+                                backgroundColor: "var(--surface)",
+                                borderColor: "var(--border)",
+                                borderRadius: "10px",
+                                fontSize: "12px",
+                                color: "var(--ink)",
+                              }}
+                            />
+                            <Legend wrapperStyle={{ fontSize: "12px" }} />
+                            {!singleExecution && (
+                              <Line
+                                type="monotone"
+                                dataKey="baseThroughput"
+                                name={`基线 A (${compareData.baseline_session?.revision || "A"})`}
+                                stroke="var(--chart-baseline)"
+                                strokeWidth={2}
+                                strokeDasharray="5 4"
+                                dot={{ r: 3 }}
+                                isAnimationActive={false}
+                                connectNulls
+                              />
+                            )}
+                            <Line
+                              type="monotone"
+                              dataKey="candThroughput"
+                              name={
+                                singleExecution
+                                  ? `实测 (${compareData.baseline_session?.revision || "当前"})`
+                                  : `候选 B (${compareData.candidate_session?.revision || "B"})`
+                              }
+                              stroke="var(--chart-primary)"
+                              strokeWidth={2.5}
+                              dot={{ r: 4 }}
+                              isAnimationActive={false}
+                              connectNulls
+                            />
+                          </LineChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl studio-card p-5">
+                      <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <h3 className="font-display text-sm font-semibold text-[var(--ink)]">
+                            {LATENCY_METRIC_META[latencyMetric].label} ({statDisplay}) 对比
+                          </h3>
+                          <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
+                            {LATENCY_METRIC_META[latencyMetric].description}
+                          </p>
+                        </div>
+                        <SegmentedControl
+                          ariaLabel="延迟指标切换"
+                          value={latencyMetric}
+                          onChange={setLatencyMetric}
+                          options={[
+                            { value: "ttft", label: "TTFT" },
+                            { value: "tpot", label: "TPOT" },
+                            { value: "itl", label: "ITL" },
+                            { value: "e2e", label: "E2E" },
+                          ]}
+                        />
+                      </div>
+                      <div className="h-60 w-full">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <LineChart data={sweepChartData} margin={{ top: 6, right: 12, left: -6, bottom: 0 }}>
+                            <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" vertical={false} />
+                            <XAxis dataKey="loadLabel" tick={{ fontSize: 11, fill: "var(--ink-muted)" }} tickLine={false} axisLine={false} />
+                            <YAxis tick={{ fontSize: 11, fill: "var(--ink-muted)" }} tickLine={false} axisLine={false} unit="ms" />
+                            <Tooltip
+                              contentStyle={{
+                                backgroundColor: "var(--surface)",
+                                borderColor: "var(--border)",
+                                borderRadius: "10px",
+                                fontSize: "12px",
+                                color: "var(--ink)",
+                              }}
+                            />
+                            <Legend wrapperStyle={{ fontSize: "12px" }} />
+                            {!singleExecution && (
+                              <Line
+                                type="monotone"
+                                dataKey="baseLatency"
+                                name={`基线 A (${compareData.baseline_session?.revision || "A"})`}
+                                stroke="var(--chart-baseline)"
+                                strokeWidth={2}
+                                strokeDasharray="5 4"
+                                dot={{ r: 3 }}
+                                isAnimationActive={false}
+                                connectNulls
+                              />
+                            )}
+                            <Line
+                              type="monotone"
+                              dataKey="candLatency"
+                              name={
+                                singleExecution
+                                  ? `实测 (${compareData.baseline_session?.revision || "当前"})`
+                                  : `候选 B (${compareData.candidate_session?.revision || "B"})`
+                              }
+                              stroke="var(--chart-secondary)"
+                              strokeWidth={2.5}
+                              dot={{ r: 4 }}
+                              isAnimationActive={false}
+                              connectNulls
+                            />
+                          </LineChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </div>
+                  </section>
+                )}
+
+                <Card className="overflow-hidden">
                 {/* First-Viewport Workload + Stat Header */}
                 <div className="metric-toolbar flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)]">
                   <div className="flex min-w-0 flex-wrap items-center gap-2.5">
@@ -1215,6 +1491,7 @@ export function CompareView({
                   </div>
                 )}
               </Card>
+              </>
             )
           )}
 
@@ -1415,7 +1692,72 @@ export function CompareView({
         </>
       )}
 
-      {/* TAB 2: CORRECTNESS COMPARISON (S05) */}
+      {/* TAB 2: FULL CLI OUTPUT REPORT */}
+      {compareData && activeTab === "cli" && (
+        !activePoint ? (
+          <EmptyState
+            icon={GitCompareArrows}
+            title="暂无可渲染的 CLI 性能报表"
+            description="请先完成一次性能压测或选择包含匹配负载点的版本组合。"
+            className="rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--surface)]"
+          />
+        ) : (
+          <Card className="overflow-hidden" aria-label="完整 CLI 终端输出报告">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] px-6 py-4">
+              <div>
+                <h2 className="font-display text-sm font-semibold text-[var(--ink)]">
+                  完整 CLI 输出模式（Benchmark Summary &amp; Latency / Token Metrics）
+                </h2>
+                <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
+                  与终端执行 <code className="font-mono">aib bench</code> /{" "}
+                  <code className="font-mono">aib compare</code> 输出格式一致，包含 Mean / P50 / P95 / P99 分位表
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <Select
+                  value={getRowId(activePoint)}
+                  onValueChange={(v) => onHighlightedLoadKeyChange(v)}
+                >
+                  <SelectTrigger aria-label="选择负载点" className="min-h-[32px] w-48 text-xs font-mono py-1">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {matchedPoints.map((pt) => {
+                      const rk = getRowId(pt);
+                      return (
+                        <SelectItem key={rk} value={rk} className="font-mono text-xs">
+                          {pt.display_load_key || pt.load_key}
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+                <SegmentedControl
+                  ariaLabel="CLI 输出视角"
+                  value={singleExecution && cliMode === "compare" ? "base" : cliMode}
+                  onChange={setCliMode}
+                  options={[
+                    ...(!singleExecution ? [{ value: "compare" as const, label: "A/B 对比 + 候选表" }] : []),
+                    ...(!singleExecution ? [{ value: "cand" as const, label: "候选 B" }] : []),
+                    { value: "base" as const, label: singleExecution ? "实测汇总" : "基线 A" },
+                  ]}
+                />
+                <CopyButton label="复制完整 CLI 表格" getText={() => cliOutputText} />
+              </div>
+            </div>
+            <div className="p-6">
+              <pre
+                tabIndex={0}
+                className="m-0 overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--code-bg)] p-5 font-mono text-xs leading-relaxed text-[var(--code-ink)] select-text"
+              >
+                {cliOutputText}
+              </pre>
+            </div>
+          </Card>
+        )
+      )}
+
+      {/* TAB 3: CORRECTNESS COMPARISON */}
       {compareData && activeTab === "correctness" && (
         <CorrectnessTab
           compareData={compareData}

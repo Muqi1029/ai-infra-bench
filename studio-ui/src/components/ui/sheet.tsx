@@ -17,12 +17,10 @@ export const SheetContent = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Content>,
   SheetContentProps
 >(({ side: _side = "right", className, children, onOpenAutoFocus, onCloseAutoFocus, ...props }, ref) => {
-  // Most sheets are opened programmatically (service rows, history and deep links).
-  // Radix has no Dialog.Trigger to return to in that case.
   const returnFocus = React.useRef<HTMLElement | null>(null);
   return (
     <DialogPrimitive.Portal>
-      <DialogPrimitive.Overlay className="sheet-overlay fixed inset-0 z-40 bg-[#091528]/40 overscroll-contain" />
+      <DialogPrimitive.Overlay className="sheet-overlay fixed inset-0 z-40 bg-zinc-950/25 backdrop-blur-[2px] overscroll-contain" />
       <DialogPrimitive.Content
         ref={ref}
         onOpenAutoFocus={(event) => {
@@ -39,13 +37,13 @@ export const SheetContent = React.forwardRef<
           }
         }}
         className={cn(
-          "sheet-right fixed inset-y-0 right-0 z-50 flex w-full max-w-xl flex-col border-l border-[var(--border)] bg-[var(--surface)] text-[var(--text)] shadow-[var(--overlay-shadow)] overscroll-contain focus:outline-none",
+          "sheet-right fixed inset-y-0 right-0 z-50 flex w-full max-w-xl flex-col border-l border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] shadow-[var(--shadow-float)] overscroll-contain focus:outline-none",
           className
         )}
         {...props}
       >
         {children}
-        <DialogPrimitive.Close className="absolute right-3 top-3 inline-flex h-10 w-10 items-center justify-center rounded-[7px] border border-transparent text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text)] cursor-pointer">
+        <DialogPrimitive.Close className="absolute right-4 top-4 inline-flex h-9 w-9 items-center justify-center rounded-[10px] border border-transparent text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer">
           <X className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
           <span className="sr-only">关闭抽屉</span>
         </DialogPrimitive.Close>
@@ -56,14 +54,14 @@ export const SheetContent = React.forwardRef<
 SheetContent.displayName = "SheetContent";
 
 export function SheetHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn("px-5 py-5 border-b border-[var(--border)] pr-14", className)} {...props} />;
+  return <div className={cn("px-7 py-5 border-b border-[var(--border)] pr-14", className)} {...props} />;
 }
 
 export const SheetTitle = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Title>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Title>
 >(({ className, ...props }, ref) => (
-  <DialogPrimitive.Title ref={ref} className={cn("text-lg font-semibold text-[var(--text)] m-0", className)} {...props} />
+  <DialogPrimitive.Title ref={ref} className={cn("font-display text-base font-semibold tracking-tight text-[var(--ink)] m-0", className)} {...props} />
 ));
 SheetTitle.displayName = DialogPrimitive.Title.displayName;
 
@@ -73,7 +71,7 @@ export const SheetDescription = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <DialogPrimitive.Description
     ref={ref}
-    className={cn("text-[13px] text-[var(--text-muted)] mt-1 mb-0 [overflow-wrap:anywhere]", className)}
+    className={cn("text-xs text-[var(--ink-muted)] mt-1 mb-0 leading-relaxed [overflow-wrap:anywhere]", className)}
     {...props}
   />
 ));
@@ -117,7 +115,7 @@ export function ConfirmDialog({
   return (
     <DialogPrimitive.Root open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next); }}>
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="dialog-overlay fixed inset-0 z-50 bg-[#091528]/50 overscroll-contain" />
+        <DialogPrimitive.Overlay className="dialog-overlay fixed inset-0 z-50 bg-zinc-950/30 backdrop-blur-[2px] overscroll-contain" />
         <DialogPrimitive.Content
           onOpenAutoFocus={() => {
             returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -128,13 +126,13 @@ export function ConfirmDialog({
               returnFocus.current.focus({ preventScroll: true });
             }
           }}
-          className="dialog-content fixed left-1/2 top-1/2 z-[60] max-h-[90dvh] overflow-auto w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-[12px] border border-[var(--border)] bg-[var(--surface)] p-5 text-[var(--text)] shadow-[var(--overlay-shadow)] overscroll-contain">
-          <DialogPrimitive.Title className="text-base font-bold m-0 [overflow-wrap:anywhere]">{title}</DialogPrimitive.Title>
-          <DialogPrimitive.Description className="text-[13px] text-[var(--text-muted)] mt-2 mb-5 [overflow-wrap:anywhere]">
+          className="dialog-content fixed left-1/2 top-1/2 z-[60] max-h-[90dvh] overflow-auto w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6 text-[var(--ink)] shadow-[var(--shadow-float)] overscroll-contain">
+          <DialogPrimitive.Title className="font-display text-base font-semibold tracking-tight m-0 [overflow-wrap:anywhere]">{title}</DialogPrimitive.Title>
+          <DialogPrimitive.Description className="text-sm text-[var(--ink-secondary)] leading-relaxed mt-2 mb-6 [overflow-wrap:anywhere]">
             {description}
           </DialogPrimitive.Description>
-          {error && <p role="alert" className="mb-4 text-[13px] text-[var(--crimson)]">{error}</p>}
-          <div className="flex justify-end gap-2">
+          {error && <p role="alert" className="mb-4 text-[13px] text-[var(--danger)]">{error}</p>}
+          <div className="flex justify-end gap-2.5">
             <DialogPrimitive.Close asChild>
               <Button variant="secondary" disabled={busy}>
                 取消

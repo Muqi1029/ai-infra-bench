@@ -36,8 +36,10 @@ import {
   submitJobPayload,
 } from "../lib/api";
 import { cn, fmtPct, shortId } from "../lib/utils";
+import { computeSideBySideDiff } from "../lib/textDiff";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
+import { SegmentedControl } from "../components/ui/primitives";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { Badge } from "../components/ui/badge";
@@ -93,6 +95,7 @@ export function CorrectnessTab({
   // Logits state (supports both single-case and multi-case)
   const [selectedCaseName, setSelectedCaseName] = React.useState<string | null>(null);
   const [logitPosIdx, setLogitPosIdx] = React.useState(0);
+  const [diffHighlight, setDiffHighlight] = React.useState(true);
 
   // Badcase regression suites & "Add to Regression Set" draft flow
   const [badcaseSuites, setBadcaseSuites] = React.useState<BadcaseSuite[]>([]);
@@ -1363,29 +1366,42 @@ export function CorrectnessTab({
                   )}
                 </div>
 
-                <div className="flex items-center justify-between text-xs text-[var(--text-muted)] tabular-mono">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)] tabular-mono">
                   <span>
                     当前筛选共匹配 {evalDoc.total ?? 0} 条（第 {pageIdx + 1} 页，每页 {PAGE_LIMIT} 条）
                   </span>
-                  <div className="inline-flex items-center gap-1.5">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={pageIdx <= 0}
-                      onClick={handlePrevPage}
-                    >
-                      <ChevronLeft className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      <span>上一页</span>
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={!evalDoc.has_more}
-                      onClick={handleNextPage}
-                    >
-                      <span>下一页</span>
-                      <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                    </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {activeBaseEvalId && (
+                      <SegmentedControl
+                        ariaLabel="样本对比视图模式"
+                        value={diffHighlight ? "diff" : "raw"}
+                        onChange={(v) => setDiffHighlight(v === "diff")}
+                        options={[
+                          { value: "diff", label: "差异高亮" },
+                          { value: "raw", label: "原始全文" },
+                        ]}
+                      />
+                    )}
+                    <div className="inline-flex items-center gap-1.5">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={pageIdx <= 0}
+                        onClick={handlePrevPage}
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        <span>上一页</span>
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={!evalDoc.has_more}
+                        onClick={handleNextPage}
+                      >
+                        <span>下一页</span>
+                        <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      </Button>
+                    </div>
                   </div>
                 </div>
 
@@ -1394,18 +1410,31 @@ export function CorrectnessTab({
                     当前筛选条件下无匹配样本
                   </div>
                 ) : (
-                  <div className="divide-y divide-[var(--border)] border border-[var(--border)] rounded-[10px]">
+                  <div className="divide-y divide-[var(--border)] border border-[var(--border)] rounded-xl overflow-hidden">
                     {evalDoc.cases.map((c: any, idx: number) => {
                       const bSide = c.baseline;
                       const cSide = c.candidate;
+                      const bText = bSide?.answer_text ? String(bSide.answer_text).slice(0, 600) : "";
+                      const cText = cSide?.answer_text ? String(cSide.answer_text).slice(0, 600) : "";
+                      const diffRes =
+                        bSide && cSide && (bText || cText)
+                          ? computeSideBySideDiff(bText, cText)
+                          : null;
                       return (
                         <div key={`${c.sample_id || c.index}-${c.round || 1}-${idx}`} className="p-3.5 text-xs flex flex-col gap-2">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <strong className="tabular-mono text-[var(--text)]">
-                              #{c.index ?? idx}
-                              {c.round && c.round > 1 ? ` · R${c.round}` : ""} · 期望答案:{" "}
-                              {c.expected != null ? String(c.expected) : "—"}
-                            </strong>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <strong className="tabular-mono text-[var(--text)]">
+                                #{c.index ?? idx}
+                                {c.round && c.round > 1 ? ` · R${c.round}` : ""} · 期望答案:{" "}
+                                {c.expected != null ? String(c.expected) : "—"}
+                              </strong>
+                              {diffRes && (
+                                <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                                  相似度 {diffRes.similarityPct}%
+                                </span>
+                              )}
+                            </div>
                             <div className="inline-flex flex-wrap items-center gap-1.5">
                               {bSide && (
                                 <>
@@ -1462,32 +1491,56 @@ export function CorrectnessTab({
                             <b>问题:</b> {c.prompt || "—"}
                           </div>
 
-                          {/* Side-by-side Baseline vs Candidate final answer & finish_reason */}
+                          {/* Side-by-side Baseline vs Candidate final answer with word-level diff */}
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                             {bSide && (
-                              <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface-subtle)]/60 p-2.5 flex flex-col gap-1">
+                              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)]/55 p-3 flex flex-col gap-1">
                                 <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--text-sec)]">
                                   <span>基线最终答案</span>
                                   <span className="tabular-mono text-[var(--text-muted)]">
                                     finish={bSide.finish_reason ?? "—"}
                                   </span>
                                 </div>
-                                <div className="tabular-mono text-[var(--text)] break-words whitespace-pre-wrap">
-                                  {bSide.answer_text ? String(bSide.answer_text).slice(0, 600) : "—"}
-                                </div>
+                                <pre className="m-0 font-mono text-[11.5px] leading-relaxed text-[var(--ink-secondary)] break-words whitespace-pre-wrap">
+                                  {diffHighlight && diffRes
+                                    ? diffRes.baselineSegments.map((seg, si) => (
+                                        <span
+                                          key={si}
+                                          className={cn(
+                                            seg.kind === "removed" &&
+                                              "rounded-xs bg-[var(--danger-soft)] text-[var(--danger)] underline decoration-[var(--danger)]/50"
+                                          )}
+                                        >
+                                          {seg.text}
+                                        </span>
+                                      ))
+                                    : bText || "—"}
+                                </pre>
                               </div>
                             )}
                             {cSide && (
-                              <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface-subtle)]/60 p-2.5 flex flex-col gap-1">
+                              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)]/55 p-3 flex flex-col gap-1">
                                 <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--text-sec)]">
                                   <span>候选最终答案</span>
                                   <span className="tabular-mono text-[var(--text-muted)]">
                                     finish={cSide.finish_reason ?? "—"}
                                   </span>
                                 </div>
-                                <div className="tabular-mono text-[var(--text)] break-words whitespace-pre-wrap">
-                                  {cSide.answer_text ? String(cSide.answer_text).slice(0, 600) : "—"}
-                                </div>
+                                <pre className="m-0 font-mono text-[11.5px] leading-relaxed text-[var(--ink)] break-words whitespace-pre-wrap">
+                                  {diffHighlight && diffRes
+                                    ? diffRes.candidateSegments.map((seg, si) => (
+                                        <span
+                                          key={si}
+                                          className={cn(
+                                            seg.kind === "added" &&
+                                              "rounded-xs bg-[var(--nominal-soft)] text-[var(--nominal)] font-medium"
+                                          )}
+                                        >
+                                          {seg.text}
+                                        </span>
+                                      ))
+                                    : cText || "—"}
+                                </pre>
                                 {cSide.thinking_snippet && (
                                   <details className="mt-1 text-[11px] text-[var(--text-muted)]">
                                     <summary className="cursor-pointer">查看思考链摘要 (&lt;think&gt;)</summary>

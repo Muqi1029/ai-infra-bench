@@ -8,7 +8,7 @@ export const Input = React.forwardRef<HTMLInputElement, React.InputHTMLAttribute
       ref={ref}
       type={type}
       className={cn(
-        "ui-field w-full min-w-0 min-h-[40px] px-3 py-1.5 rounded-[8px] text-[13.5px] bg-[var(--control-bg)] text-[var(--text)] border border-[var(--control-border)] placeholder:text-[var(--text-muted)] hover:border-[var(--control-border-hover)] transition-colors duration-150 disabled:opacity-55 disabled:cursor-not-allowed",
+        "ui-field w-full min-w-0 min-h-[40px] px-3.5 py-1.5 rounded-[10px] text-[13.5px] bg-[var(--surface)] text-[var(--ink)] border border-[var(--border-strong)] shadow-[var(--shadow-xs)] placeholder:text-[var(--ink-muted)]/75 hover:border-[var(--control-border-hover)] transition-all duration-150 disabled:opacity-55 disabled:cursor-not-allowed disabled:bg-[var(--surface-subtle)]",
         className
       )}
       {...props}
@@ -23,7 +23,7 @@ export const Label = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <LabelPrimitive.Root
     ref={ref}
-    className={cn("text-[13px] font-semibold text-[var(--text-sec)] leading-snug select-none", className)}
+    className={cn("text-xs font-medium text-[var(--ink-secondary)] leading-snug select-none", className)}
     {...props}
   />
 ));

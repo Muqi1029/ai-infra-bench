@@ -1,8 +1,9 @@
 import * as React from "react";
 import { cn } from "../../lib/utils";
 
-/** Flat work-surface panel shared by every Studio view (14px radius + hairline border). */
-export const cardClass = "min-w-0 rounded-[14px] border border-[var(--border)] bg-[var(--surface)]";
+/** Elevated porcelain work-surface panel shared by every Studio view. */
+export const cardClass =
+  "min-w-0 rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]";
 
 export const Card = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
   ({ className, ...props }, ref) => (
@@ -14,7 +15,7 @@ Card.displayName = "Card";
 export function CardHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn("px-5 py-3.5 flex flex-wrap items-center justify-between gap-3", className)}
+      className={cn("px-6 py-4 flex flex-wrap items-center justify-between gap-3", className)}
       {...props}
     />
   );
@@ -23,7 +24,7 @@ export function CardHeader({ className, ...props }: React.HTMLAttributes<HTMLDiv
 export function CardTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
   return (
     <h2
-      className={cn("text-base font-bold m-0 text-[var(--text)]", className)}
+      className={cn("font-display text-base font-semibold tracking-tight m-0 text-[var(--ink)]", className)}
       {...props}
     />
   );
@@ -35,7 +36,7 @@ export function CardDescription({
 }: React.HTMLAttributes<HTMLParagraphElement>) {
   return (
     <p
-      className={cn("text-xs text-[var(--text-muted)] m-0 mt-0.5", className)}
+      className={cn("text-xs text-[var(--ink-muted)] m-0 mt-0.5 leading-relaxed", className)}
       {...props}
     />
   );

@@ -16,6 +16,22 @@ const { LiveSnapshot, appendPoint, serviceStatus, launchTarget } = await vite.ss
 const { buildLaunchPlan, createDefaultLaunchForm, chooseLaunchPreset } = await vite.ssrLoadModule("/src/lib/launchForm.ts");
 const { PagedListController, canonicalQueryKey } = await vite.ssrLoadModule("/src/lib/pagedQuery.ts");
 const { PerformanceMetrics } = await vite.ssrLoadModule("/src/components/PerformanceMetrics.tsx");
+const { HomeView } = await vite.ssrLoadModule("/src/views/HomeView.tsx");
+const {
+  DEFAULT_ALERT_RULES,
+  evaluateTargetAlerts,
+  getAlertFingerprint,
+  partitionAlertsByState,
+} = await vite.ssrLoadModule("/src/lib/anomalyDetection.ts");
+const { computeSideBySideDiff } = await vite.ssrLoadModule("/src/lib/textDiff.ts");
+const {
+  extractCliTablesFromLogs,
+  formatCompareCliReport,
+  formatSingleLoadPointCliReport,
+} = await vite.ssrLoadModule("/src/lib/cliReport.ts");
+const { computeWorkspaceOverview } = await vite.ssrLoadModule("/src/lib/workspaceOverview.ts");
+const { buildMonitorCommand, buildRegisterCurlCommand } = await vite.ssrLoadModule("/src/lib/podRegisterCmd.ts");
+const { parseStudioUrl, serializeStudioUrl } = await vite.ssrLoadModule("/src/lib/urlState.ts");
 
 const service = {
   label: "worker-3",
@@ -112,4 +128,184 @@ test("one measurement shows once and zero baselines retain absolute units", () =
   assert.match(dual, /基线为 0/);
   assert.match(dual, /0.00 pp/);
   assert.doesNotMatch(dual, /NaN|Infinity/);
+});
+
+test("anomalyDetection detects KV, queue, retracted, and stale alerts with ack/silence expiry", () => {
+  const now = 200_000;
+  const hot = {
+    ...service,
+    receivedAt: now - 1000,
+    telemetry_age_s: 1,
+    telemetry_freshness: "fresh",
+    inference_reachable: true,
+    latest: {
+      ts: 199,
+      kv_cache_pct: 94.5,
+      waiting_reqs: 18,
+      retracted_reqs: 2,
+      running_reqs: 40,
+      gen_throughput_tps: 1200,
+    },
+    series: [
+      {
+        ts: 199,
+        kv_cache_pct: 94.5,
+        waiting_reqs: 18,
+        retracted_reqs: 2,
+        running_reqs: 40,
+        gen_throughput_tps: 1200,
+      },
+    ],
+  };
+
+  const evalRes = evaluateTargetAlerts(hot, DEFAULT_ALERT_RULES, now);
+  assert.equal(evalRes.activeAlerts.length, 3);
+  assert.equal(evalRes.criticalCount, 2);
+  assert.equal(evalRes.warningCount, 1);
+
+  const states = {
+    [getAlertFingerprint(evalRes.activeAlerts[0])]: { status: "acknowledged", updatedAt: now },
+    [getAlertFingerprint(evalRes.activeAlerts[1])]: {
+      status: "silenced",
+      updatedAt: now,
+      silencedUntil: now + 15 * 60_000,
+    },
+  };
+  const partNow = partitionAlertsByState(evalRes.activeAlerts, states, now);
+  assert.equal(partNow.unhandledAlerts.length, 1);
+  assert.equal(partNow.acknowledgedCount, 1);
+  assert.equal(partNow.silencedCount, 1);
+
+  const partExpired = partitionAlertsByState(evalRes.activeAlerts, states, now + 16 * 60_000);
+  assert.equal(partExpired.unhandledAlerts.length, 2);
+
+  const stale = { ...hot, telemetry_age_s: 45, receivedAt: now };
+  const staleEval = evaluateTargetAlerts(stale, DEFAULT_ALERT_RULES, now);
+  assert.ok(staleEval.activeAlerts.some((a) => a.ruleKey === "heartbeat_timeout"));
+});
+
+test("computeSideBySideDiff handles identical, JSON, and CJK strings", () => {
+  const same = computeSideBySideDiff("hello world", "hello world");
+  assert.equal(same.similarityPct, 100);
+  assert.equal(same.removedCount, 0);
+  assert.equal(same.addedCount, 0);
+
+  const jsonDiff = computeSideBySideDiff('{"graceful_sec":30}', '{"graceful_sec":"30"}');
+  assert.ok(jsonDiff.similarityPct > 50 && jsonDiff.similarityPct < 100);
+  assert.ok(jsonDiff.candidateSegments.some((s) => s.kind === "added" && s.text.includes('"')));
+
+  const cjk = computeSideBySideDiff("最终变化为 +5%", "最终变化为 0%");
+  assert.ok(cjk.baselineSegments.some((s) => s.kind === "removed"));
+  assert.ok(cjk.candidateSegments.some((s) => s.kind === "added"));
+});
+
+test("cliReport formats aib compare, Benchmark Summary, and extracts log tables", () => {
+  const compareData = {
+    baseline_session_id: "s-a",
+    candidate_session_id: "s-b",
+    baseline_session: { model: "Qwen3-32B", revision: "v1.0" },
+    candidate_session: { model: "Qwen3-32B", revision: "v1.4" },
+    config_diffs: [],
+  };
+  const point = {
+    load_key: "c=32",
+    display_load_key: "random 1024/256 · c=32",
+    mode: "concurrency",
+    max_concurrency: 32,
+    request_rate: null,
+    rounds: 1,
+    baseline_rounds: 1,
+    candidate_rounds: 1,
+    output_throughput_tps: { baseline: 1000, candidate: 1250, delta: 250, delta_pct: 25, direction: "improved" },
+    total_token_throughput_tps: { baseline: 2000, candidate: 2500, delta: 500, delta_pct: 25, direction: "improved" },
+    request_throughput_rps: { baseline: 4, candidate: 5, delta: 1, delta_pct: 25, direction: "improved" },
+    goodput_rps: { configured: false, baseline: null, candidate: null, delta: null, direction: "unknown" },
+    ttft_ms: {
+      mean: { baseline: 100, candidate: 80 },
+      p50: { baseline: 95, candidate: 75 },
+      p95: { baseline: 120, candidate: 96, delta_pct: -20, direction: "improved" },
+      p99: { baseline: 150, candidate: 120 },
+    },
+    tpot_ms: {
+      mean: { baseline: 12, candidate: 10 },
+      p50: { baseline: 11, candidate: 9 },
+      p95: { baseline: 15, candidate: 12, delta_pct: -20, direction: "improved" },
+      p99: { baseline: 18, candidate: 14 },
+    },
+    itl_ms: {
+      mean: { baseline: 11, candidate: 9 },
+      p50: { baseline: 10, candidate: 8 },
+      p95: { baseline: 14, candidate: 11, delta_pct: -21.4, direction: "improved" },
+      p99: { baseline: 17, candidate: 13 },
+    },
+    latency_ms: {
+      mean: { baseline: 3000, candidate: 2500 },
+      p50: { baseline: 2900, candidate: 2400 },
+      p95: { baseline: 3800, candidate: 3100, delta_pct: -18.4, direction: "improved" },
+      p99: { baseline: 4200, candidate: 3500 },
+    },
+    failure_rate: { baseline: 0, candidate: 0, delta_pp: 0, direction: "unchanged" },
+    telemetry: { kv_cache_peak_pct: { baseline: 70, candidate: 62, delta_pp: -8, direction: "improved" } },
+  };
+
+  const cmp = formatCompareCliReport(compareData, point, "p95");
+  assert.match(cmp, /aib compare/);
+  assert.match(cmp, /IMPROVED/);
+  assert.match(cmp, /ITL P95/);
+
+  const single = formatSingleLoadPointCliReport(compareData, point, "candidate");
+  assert.match(single, /Benchmark Summary/);
+  assert.match(single, /Latency & Token Metrics/);
+  assert.match(single, /TPOT\(ecl the ttft\)/);
+
+  const sampleLog = "info line\n+--------+-------+\n| Metric | Value |\n+--------+-------+\n| TPS    | 1250  |\n+--------+-------+\ndone\n";
+  const extracted = extractCliTablesFromLogs(sampleLog);
+  assert.match(extracted, /\| Metric \| Value \|/);
+  assert.doesNotMatch(extracted, /info line/);
+});
+
+test("workspaceOverview, podRegisterCmd, urlState, and HomeView SSR work together", () => {
+  const sessions = [
+    { session_id: "s1", model: "Qwen3", revision: "v1", started_at: 100, is_baseline: true, peak_output_tps: 1000, bench_count: 1, eval_count: 0 },
+    { session_id: "s2", model: "Qwen3", revision: "v2", started_at: 200, is_baseline: false, peak_output_tps: 1250, bench_count: 1, eval_count: 1 },
+  ];
+  const overview = computeWorkspaceOverview(
+    [{ ...service, labels: { cluster: "hz-a" }, latest: { ts: 10, gen_throughput_tps: 800, kv_cache_pct: 50, running_reqs: 8 }, receivedAt: 1000, telemetry_age_s: 1 }],
+    sessions,
+    [{ job_id: "j1", status: "running" }],
+    1500
+  );
+  assert.equal(overview.onlineServices, 1);
+  assert.equal(overview.clusterCount, 1);
+  assert.equal(overview.totalThroughputTps, 800);
+  assert.equal(overview.runningJobs, 1);
+  assert.equal(overview.throughputGainPct, 25);
+
+  const sglangCmd = buildMonitorCommand({ studioUrl: "http://127.0.0.1:9091", engine: "SGLang", cluster: "hz-a" });
+  assert.match(sglangCmd, /^aib monitor --server http:\/\/127\.0\.0\.1:9091/);
+  assert.match(sglangCmd, /sglang\.launch_server/);
+  const vllmCmd = buildMonitorCommand({ studioUrl: "http://127.0.0.1:9091", engine: "vLLM", cluster: "sh-b" });
+  assert.match(vllmCmd, /vllm serve/);
+  assert.match(buildRegisterCurlCommand({ studioUrl: "http://127.0.0.1:9091" }), /\/api\/register/);
+
+  const def = parseStudioUrl("");
+  assert.equal(def.view, "home");
+  const cli = parseStudioUrl("?view=compare&tab=cli&base=s1&candidate=s2");
+  assert.equal(cli.view, "compare");
+  assert.equal(cli.compareTab, "cli");
+  assert.match(serializeStudioUrl(cli, "/studio"), /tab=cli/);
+
+  const html = renderToStaticMarkup(
+    createElement(HomeView, {
+      targets: [],
+      sessions,
+      jobs: [{ job_id: "j1", status: "running" }],
+      baseSessionId: "s1",
+      candSessionId: "s2",
+      onNavigate: () => {},
+    })
+  );
+  assert.match(html, /性能压测、实时监控与版本验证/);
+  assert.match(html, /v1 vs v2/);
+  assert.match(html, /\+25\.0%/);
 });

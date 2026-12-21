@@ -1,11 +1,5 @@
 import * as React from "react";
-import {
-  Activity,
-  GitCompareArrows,
-  History,
-  Play,
-  TrendingUp,
-} from "lucide-react";
+import { Plus } from "lucide-react";
 import type {
   JobRecord,
   LiveTarget,
@@ -48,16 +42,38 @@ import {
   PagedListController,
   type PagedLoadMode,
 } from "./lib/pagedQuery";
-import { appendPoint, applySession, launchTarget, LiveSnapshot } from "./lib/telemetry";
+import {
+  appendPoint,
+  applySession,
+  launchTarget,
+  LiveSnapshot,
+} from "./lib/telemetry";
 import { useCompareState } from "./lib/useCompareState";
+import {
+  DEFAULT_ALERT_RULES,
+  getAlertFingerprint,
+  type AlertRuleConfig,
+  type AlertStateMap,
+  type TelemetryAlert,
+} from "./lib/anomalyDetection";
+import {
+  loadLocalState,
+  saveLocalState,
+  STORAGE_KEYS,
+} from "./lib/localPersistence";
 import { Button } from "./components/ui/button";
 import { ConfirmDialog } from "./components/ui/sheet";
-import { AppHeader, type NavItem } from "./components/AppHeader";
+import { AppShell, VIEW_TITLES } from "./components/AppShell";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { CliSheet } from "./components/CliSheet";
 import { ImportResultsSheet } from "./components/ImportResultsSheet";
 import { JobConsoleSheet } from "./components/JobConsoleSheet";
-import { GATE_PRESETS, loadSavedDefaultGatePreset } from "./components/ReleaseReadinessCard";
+import {
+  GATE_PRESETS,
+  loadSavedDefaultGatePreset,
+} from "./components/ReleaseReadinessCard";
 import { StudioAuthSheet } from "./components/StudioAuthSheet";
+import { HomeView } from "./views/HomeView";
 import { MonitorView } from "./views/MonitorView";
 import { LaunchView } from "./views/LaunchView";
 import { HistoryView } from "./views/HistoryView";
@@ -66,8 +82,17 @@ import { TrendView } from "./views/TrendView";
 
 function updateRecentJob(jobs: JobRecord[], next: JobRecord) {
   return jobs.some((job) => job.job_id === next.job_id)
-    ? jobs.map((job) => job.job_id === next.job_id ? { ...job, ...next } : job)
+    ? jobs.map((job) => (job.job_id === next.job_id ? { ...job, ...next } : job))
     : [next, ...jobs];
+}
+
+function readInitialDarkMode(): boolean {
+  if (typeof document === "undefined") return false;
+  if (document.documentElement.classList.contains("dark")) return true;
+  const metaVal = document
+    .querySelector('meta[name="color-scheme"]')
+    ?.getAttribute("content");
+  return metaVal === "dark";
 }
 
 export function App() {
@@ -83,23 +108,65 @@ export function App() {
   }, []);
 
   const [view, setView] = React.useState<ViewId>(initialUrl.view);
+  const [viewHistory, setViewHistory] = React.useState<ViewId[]>([]);
   const [compareTab, setCompareTab] = React.useState<CompareTabId>(initialUrl.compareTab);
   const [historyTab, setHistoryTab] = React.useState<HistoryTabId>(initialUrl.historyTab);
 
   // Platform & SSE state
   const [info, setInfo] = React.useState<PlatformInfo>({});
-  const [sseState, setSseState] = React.useState<"connected" | "reconnecting" | "disconnected" | "connecting">(
-    "connecting"
-  );
+  const [sseState, setSseState] = React.useState<
+    "connected" | "reconnecting" | "disconnected" | "connecting"
+  >("connecting");
 
-  // Targets state
+  // Targets & Monitor state
   const [targets, setTargets] = React.useState<LiveTarget[]>([]);
   const [targetsLoading, setTargetsLoading] = React.useState(true);
   const [targetsError, setTargetsError] = React.useState<string | null>(null);
-  const [focusedTarget, setFocusedTarget] = React.useState<string | null>(null);
+  const [selectedMonitorTarget, setSelectedMonitorTarget] = React.useState<string | null>(null);
+  const [registerSheetOpen, setRegisterSheetOpen] = React.useState(false);
 
-  // Sessions state (server-side filtered & cursor-paginated, R11)
+  // Local persisted UI preferences (alert thresholds, ack/silence states, fixed Studio domain)
+  const [alertRules, setAlertRules] = React.useState<AlertRuleConfig>(() =>
+    loadLocalState<AlertRuleConfig>(
+      STORAGE_KEYS.alertRules,
+      { ...DEFAULT_ALERT_RULES },
+      (v): v is AlertRuleConfig =>
+        Boolean(v && typeof v === "object" && "kvCacheWarnPct" in v && "retractedWarn" in v)
+    )
+  );
+  const [alertStates, setAlertStates] = React.useState<AlertStateMap>(() =>
+    loadLocalState<AlertStateMap>(
+      STORAGE_KEYS.alertStates,
+      {},
+      (v): v is AlertStateMap => Boolean(v && typeof v === "object" && !Array.isArray(v))
+    )
+  );
+  const [studioDomain, setStudioDomain] = React.useState<string>(() => {
+    const fallback =
+      typeof window !== "undefined" && window.location.origin
+        ? window.location.origin
+        : "http://127.0.0.1:9091";
+    return loadLocalState<string>(
+      STORAGE_KEYS.studioDomain,
+      fallback,
+      (v): v is string => typeof v === "string" && v.trim().length > 0
+    );
+  });
+
+  React.useEffect(() => {
+    saveLocalState(STORAGE_KEYS.alertRules, alertRules);
+  }, [alertRules]);
+  React.useEffect(() => {
+    saveLocalState(STORAGE_KEYS.alertStates, alertStates);
+  }, [alertStates]);
+  React.useEffect(() => {
+    saveLocalState(STORAGE_KEYS.studioDomain, studioDomain);
+  }, [studioDomain]);
+
+  // Sessions state (server-side filtered & cursor-paginated for HistoryView)
   const [sessions, setSessions] = React.useState<ServiceSession[]>([]);
+  // Unfiltered sessions snapshot kept independent of HistoryView filters for HomeView & TrendView
+  const [allSessions, setAllSessions] = React.useState<ServiceSession[]>([]);
   const [sessionFilters, setSessionFiltersState] = React.useState<SessionQueryFilters>({});
   const sessionFiltersRef = React.useRef<SessionQueryFilters>({});
   const [sessionsCursor, setSessionsCursor] = React.useState<string | null>(null);
@@ -110,9 +177,8 @@ export function App() {
     Record<string, ServiceSession>
   >({});
 
-  // Jobs state (server-side filtered & cursor-paginated; logs loaded on demand in console drawer!)
+  // Jobs state (server-side filtered & cursor-paginated; logs loaded on demand in console drawer)
   const [jobs, setJobs] = React.useState<JobRecord[]>([]);
-  // Keep global progress and the launch queue independent of history filters.
   const [recentJobs, setRecentJobs] = React.useState<JobRecord[]>([]);
   const [jobFilters, setJobFiltersState] = React.useState<JobQueryFilters>({});
   const jobFiltersRef = React.useRef<JobQueryFilters>({});
@@ -135,7 +201,7 @@ export function App() {
       : null
   );
 
-  // Launch form state (shared so HistoryView "复用配置" hydrates cleanly)
+  // Launch form state
   const [launchPreset, setLaunchPreset] = React.useState<LaunchTargetPreset>({
     onlineTarget: MANUAL_TARGET_VALUE,
     baseUrl: "",
@@ -173,60 +239,40 @@ export function App() {
     action: async () => {},
   });
 
-  // Theme synced with <meta name="color-scheme">
-  const [renderedDark, setRenderedDark] = React.useState<boolean>(() => {
-    const metaVal = document.querySelector('meta[name="color-scheme"]')?.getAttribute("content");
-    if (metaVal === "dark") return true;
-    if (metaVal === "light") return false;
-    return window.matchMedia("(prefers-color-scheme: dark)").matches;
-  });
+  // Dual theme state synced cleanly to BOTH <html class="dark"> and <meta name="color-scheme">
+  const [renderedDark, setRenderedDark] = React.useState<boolean>(readInitialDarkMode);
+
+  const applyTheme = React.useCallback((isDark: boolean, persist = false) => {
+    const mode = isDark ? "dark" : "light";
+    if (typeof document !== "undefined") {
+      document.documentElement.classList.toggle("dark", isDark);
+      const meta = document.querySelector('meta[name="color-scheme"]');
+      meta?.setAttribute("content", mode);
+    }
+    if (persist) {
+      try {
+        localStorage.setItem("aib-studio-theme-v2", mode);
+        localStorage.setItem("color-scheme", mode);
+      } catch {
+        // ignore storage errors
+      }
+    }
+    setRenderedDark(isDark);
+  }, []);
 
   React.useEffect(() => {
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const syncTheme = () => {
-      const metaVal = document.querySelector('meta[name="color-scheme"]')?.getAttribute("content");
-      if (metaVal === "dark") setRenderedDark(true);
-      else if (metaVal === "light") setRenderedDark(false);
-      else setRenderedDark(mq.matches);
-    };
-    mq.addEventListener("change", syncTheme);
     const onStorage = (e: StorageEvent) => {
-      if (e.key === "color-scheme") {
-        const meta = document.querySelector('meta[name="color-scheme"]');
-        if (meta) {
-          meta.setAttribute(
-            "content",
-            e.newValue === "light" || e.newValue === "dark" ? e.newValue : "light dark"
-          );
+      if (e.key === "aib-studio-theme-v2" || e.key === "color-scheme") {
+        if (e.newValue === "dark" || e.newValue === "light") {
+          applyTheme(e.newValue === "dark", false);
         }
-        syncTheme();
       }
     };
     window.addEventListener("storage", onStorage);
-    return () => {
-      mq.removeEventListener("change", syncTheme);
-      window.removeEventListener("storage", onStorage);
-    };
-  }, []);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [applyTheme]);
 
-  const toggleTheme = () => {
-    const sysDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const sysScheme = sysDark ? "dark" : "light";
-    const target = renderedDark ? "light" : "dark";
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    if (target === sysScheme) {
-      try {
-        localStorage.removeItem("color-scheme");
-      } catch (_) {}
-      meta?.setAttribute("content", "light dark");
-    } else {
-      try {
-        localStorage.setItem("color-scheme", target);
-      } catch (_) {}
-      meta?.setAttribute("content", target);
-    }
-    setRenderedDark(target === "dark");
-  };
+  const toggleTheme = () => applyTheme(!renderedDark, true);
 
   const handlePopNavigation = React.useCallback((parsed: ReturnType<typeof parseStudioUrl>) => {
     setView(parsed.view);
@@ -251,7 +297,6 @@ export function App() {
     }
   }, []);
 
-  // Centralized Compare state, `/api/compare` fetching, and URL bar sync (R07 + R12)
   const {
     baseSessionId,
     setBaseSessionId,
@@ -307,9 +352,7 @@ export function App() {
     return `${window.location.protocol}//${window.location.hostname}:${info.prometheus_port}`;
   }, [info]);
 
-  const autoRegCommand = `aib monitor --server ${window.location.origin} --labels cluster=gpu -- python3 -m sglang.launch_server --model-path /path/to/model --port 30000 --enable-metrics`;
-
-  // Data loaders with explicit error tracking
+  // Data loaders
   const loadPlatformInfo = React.useCallback(async () => {
     const res = await fetchPlatformInfo();
     setInfo(res);
@@ -324,8 +367,6 @@ export function App() {
   } | null>(null);
   const loadedTargets = React.useRef<LiveTarget[]>([]);
   const loadLiveTargets = React.useCallback((changed = false) => {
-    // A successful /register and its target_changed event normally arrive
-    // together. Share their snapshot and queue at most one subsequent fetch.
     const pending = liveRequest.current;
     if (pending && !pending.controller.signal.aborted) {
       if (changed) pending.refreshAgain = true;
@@ -350,11 +391,10 @@ export function App() {
         setTargets(list);
         setTargetsError(null);
         const first = list.find((target) => target.inference_reachable === true) || list[0];
-        setFocusedTarget((prev) =>
-          prev && list.some((t) => t.label === prev) ? prev : first?.label || null
-        );
         if (first && !presetTouched.current) {
-          setLaunchPreset((prev) => launchTarget(list.find((t) => t.label === prev.onlineTarget) || first));
+          setLaunchPreset((prev) =>
+            launchTarget(list.find((t) => t.label === prev.onlineTarget) || first)
+          );
         }
         return list;
       } catch (err) {
@@ -373,14 +413,18 @@ export function App() {
     return promise;
   }, []);
 
-  const sessionsCtrlRef = React.useRef<PagedListController<ServiceSession, SessionQueryFilters> | null>(
-    null
-  );
+  const sessionsCtrlRef = React.useRef<PagedListController<
+    ServiceSession,
+    SessionQueryFilters
+  > | null>(null);
   if (!sessionsCtrlRef.current) {
     sessionsCtrlRef.current = new PagedListController<ServiceSession, SessionQueryFilters>({
       getId: (s) => s.session_id,
       onStateChange: (st) => {
         setSessions(st.items);
+        if (st.queryKey === "{}" && !st.loading && !st.error) {
+          setAllSessions(st.items);
+        }
         setSessionsCursor(st.cursor);
         setSessionsHasMore(st.hasMore);
         setSessionsLoading(st.loading);
@@ -439,6 +483,15 @@ export function App() {
     },
     []
   );
+
+  const loadUnfilteredSessionsSnapshot = React.useCallback(async () => {
+    try {
+      const res = await fetchSessions({ limit: 100, view: "summary" });
+      setAllSessions(res.sessions || []);
+    } catch {
+      // ignore background refresh error
+    }
+  }, []);
 
   const jobsCtrlRef = React.useRef<PagedListController<JobRecord, JobQueryFilters> | null>(null);
   if (!jobsCtrlRef.current) {
@@ -511,7 +564,6 @@ export function App() {
     [loadJobs]
   );
 
-  // R11: Independently fetch selected baseline/candidate session details by ID whenever missing from loaded page!
   React.useEffect(() => {
     const ids = [baseSessionId, candSessionId].filter((id): id is string => Boolean(id));
     const missing = ids.filter(
@@ -537,21 +589,22 @@ export function App() {
     if (!baseSessionId) return null;
     return (
       sessions.find((s) => s.session_id === baseSessionId) ||
+      allSessions.find((s) => s.session_id === baseSessionId) ||
       pinnedSessionsById[baseSessionId] ||
       null
     );
-  }, [baseSessionId, sessions, pinnedSessionsById]);
+  }, [baseSessionId, sessions, allSessions, pinnedSessionsById]);
 
   const selectedCandSession = React.useMemo<ServiceSession | null>(() => {
     if (!candSessionId) return null;
     return (
       sessions.find((s) => s.session_id === candSessionId) ||
+      allSessions.find((s) => s.session_id === candSessionId) ||
       pinnedSessionsById[candSessionId] ||
       null
     );
-  }, [candSessionId, sessions, pinnedSessionsById]);
+  }, [candSessionId, sessions, allSessions, pinnedSessionsById]);
 
-  // Fetch full job details & logs ONLY when console drawer is open (S02/S12 data minimization!)
   const loadInspectedJobDetail = React.useCallback(async (jobId: string | null) => {
     detailRequest.current?.abort();
     if (!jobId) {
@@ -577,7 +630,6 @@ export function App() {
     return () => detailRequest.current?.abort();
   }, [jobConsoleOpen, selectedJobId, loadInspectedJobDetail]);
 
-  // Coalesced refresh helper (S08/S12: merges bursts of SSE events)
   const latestCompareRef = React.useRef({
     base: baseSessionId,
     cand: candSessionId,
@@ -597,23 +649,23 @@ export function App() {
     sessionRefreshTimerRef.current = window.setTimeout(() => {
       sessionRefreshTimerRef.current = null;
       loadSessions("refresh_head").catch(() => {});
+      if (canonicalQueryKey(sessionFiltersRef.current) !== "{}") {
+        void loadUnfilteredSessionsSnapshot();
+      }
       const cur = latestCompareRef.current;
       if (cur.base || cur.cand) {
         cur.refresh();
       }
     }, 300);
-  }, [loadSessions]);
+  }, [loadSessions, loadUnfilteredSessionsSnapshot]);
 
-  // Open StudioAuthSheet automatically whenever an API call reports 401 Unauthorized
   React.useEffect(() => {
-    const onUnauthorized = () => {
-      setAuthSheetOpen(true);
-    };
+    const onUnauthorized = () => setAuthSheetOpen(true);
     window.addEventListener("aib:unauthorized", onUnauthorized);
     return () => window.removeEventListener("aib:unauthorized", onUnauthorized);
   }, []);
 
-  // Boot & SSE live stream with reconnect snapshot recovery (S08, S12)
+  // Boot & SSE live stream with reconnect snapshot recovery
   React.useEffect(() => {
     loadPlatformInfo().catch(() => {});
     loadLiveTargets().catch(() => {});
@@ -626,7 +678,6 @@ export function App() {
     es.onopen = () => {
       setSseState("connected");
       if (hadError) {
-        // S08: recover exact latest snapshots automatically after SSE reconnect!
         hadError = false;
         loadLiveTargets().catch(() => {});
         loadJobs("refresh_head").catch(() => {});
@@ -642,7 +693,6 @@ export function App() {
       setSseState(es.readyState === EventSource.CLOSED ? "disconnected" : "reconnecting");
     };
 
-    // S12: monitor_tick ONLY updates that single target in memory — NEVER reloads sessions/compare!
     es.addEventListener("monitor_tick", (e: MessageEvent) => {
       try {
         const msg = JSON.parse(e.data);
@@ -653,9 +703,11 @@ export function App() {
           loadLiveTargets();
         }
         liveRequest.current?.updates.points.set(d.target, { point: d.point, receivedAt: now });
-        setTargets((prev) => prev.map((target) =>
-          target.label === d.target ? appendPoint(target, d.point, now) : target
-        ));
+        setTargets((prev) =>
+          prev.map((target) =>
+            target.label === d.target ? appendPoint(target, d.point, now) : target
+          )
+        );
       } catch (_) {}
     });
 
@@ -664,27 +716,33 @@ export function App() {
       scheduleCoalescedSessionRefresh();
     });
 
-    // S08: handle session_updated SSE event!
     es.addEventListener("session_updated", (event: MessageEvent) => {
-      // Registration probes finish asynchronously. Reflect their result in
-      // the same row without waiting for a page reload or resetting the chart.
       try {
         const session: ServiceSession = JSON.parse(event.data).data;
         if (session?.server_info && session.session_id) {
           liveRequest.current?.updates.sessions.set(session.session_id, session);
           setTargets((prev) => prev.map((target) => applySession(target, session)));
-          // Fill in asynchronously discovered metadata without replacing a draft.
-          const target = loadedTargets.current.find((item) => item.session_id === session.session_id);
+          const target = loadedTargets.current.find(
+            (item) => item.session_id === session.session_id
+          );
           if (target) {
             const next = launchTarget(applySession(target, session));
             setLaunchPreset((prev) => {
-              if (prev.onlineTarget !== next.onlineTarget || prev.baseUrl !== next.baseUrl) return prev;
+              if (prev.onlineTarget !== next.onlineTarget || prev.baseUrl !== next.baseUrl) {
+                return prev;
+              }
               if ((prev.model || !next.model) && (prev.revision || !next.revision)) return prev;
-              return { ...prev, model: prev.model || next.model, revision: prev.revision || next.revision };
+              return {
+                ...prev,
+                model: prev.model || next.model,
+                revision: prev.revision || next.revision,
+              };
             });
           }
         }
-      } catch { /* Summary-only events still refresh the session list. */ }
+      } catch {
+        // Summary-only events still refresh the session list.
+      }
       scheduleCoalescedSessionRefresh();
     });
 
@@ -702,16 +760,21 @@ export function App() {
             copy[idx] = { ...copy[idx], ...job };
             return copy;
           }
-          // Only prepend unseen SSE jobs when no active job filter is applied (F09)
           if (canonicalQueryKey(jobFiltersRef.current) === "{}") {
             return [job, ...prev];
           }
           return prev;
         });
         if (inspectedRef.current.open && inspectedRef.current.id === job.job_id) {
-          setInspectedJobDetail((prev) => prev?.job_id === job.job_id ? { ...prev, ...job } : job);
+          setInspectedJobDetail((prev) =>
+            prev?.job_id === job.job_id ? { ...prev, ...job } : job
+          );
         }
-        if (job.status === "succeeded" || job.status === "failed" || job.status === "cancelled") {
+        if (
+          job.status === "succeeded" ||
+          job.status === "failed" ||
+          job.status === "cancelled"
+        ) {
           scheduleCoalescedSessionRefresh();
           if (inspectedRef.current.open && inspectedRef.current.id === job.job_id) {
             loadInspectedJobDetail(job.job_id);
@@ -756,14 +819,19 @@ export function App() {
   ]);
 
   const activeJob = React.useMemo(
-    () => recentJobs.find((j) => j.status === "running") || recentJobs.find((j) => j.status === "queued") || null,
+    () =>
+      recentJobs.find((j) => j.status === "running") ||
+      recentJobs.find((j) => j.status === "queued") ||
+      null,
     [recentJobs]
   );
 
-  const inspectedJob = inspectedJobDetail?.job_id === selectedJobId
-    ? inspectedJobDetail
-    : jobs.find((job) => job.job_id === selectedJobId) ||
-      recentJobs.find((job) => job.job_id === selectedJobId) || null;
+  const inspectedJob =
+    inspectedJobDetail?.job_id === selectedJobId
+      ? inspectedJobDetail
+      : jobs.find((job) => job.job_id === selectedJobId) ||
+        recentJobs.find((job) => job.job_id === selectedJobId) ||
+        null;
 
   const handleRefreshAll = async () => {
     await Promise.allSettled([
@@ -772,6 +840,9 @@ export function App() {
       loadSessions("refresh_head"),
       loadJobs("refresh_head"),
       refreshCompare(),
+      canonicalQueryKey(sessionFiltersRef.current) !== "{}"
+        ? loadUnfilteredSessionsSnapshot()
+        : Promise.resolve(),
     ]);
     if (jobConsoleOpen && selectedJobId) {
       await loadInspectedJobDetail(selectedJobId);
@@ -780,11 +851,16 @@ export function App() {
 
   const choosePreset = (next: LaunchTargetPreset) => {
     presetTouched.current = true;
-    if (next.baseUrl.trim().replace(/\/+$/, "") !== launchPreset.baseUrl.trim().replace(/\/+$/, "")) {
-      setLaunchForm((prev) => prev.apiKey || prev.customHeaders.length
-        ? { ...prev, apiKey: "", customHeaders: [] } : prev);
+    if (
+      next.baseUrl.trim().replace(/\/+$/, "") !==
+      launchPreset.baseUrl.trim().replace(/\/+$/, "")
+    ) {
+      setLaunchForm((prev) =>
+        prev.apiKey || prev.customHeaders.length
+          ? { ...prev, apiKey: "", customHeaders: [] }
+          : prev
+      );
     }
-    if (next.onlineTarget !== MANUAL_TARGET_VALUE) setFocusedTarget(next.onlineTarget);
     setLaunchPreset(next);
   };
 
@@ -793,19 +869,108 @@ export function App() {
     if (target) choosePreset(launchTarget(target));
   };
 
+  const closeAllDrawers = () => {
+    setRegisterSheetOpen(false);
+    setCliSheetOpen(false);
+    setAuthSheetOpen(false);
+    setImportSheetOpen(false);
+    setJobConsoleOpen(false);
+  };
+
+  const navigateView = React.useCallback(
+    (nextView: ViewId) => {
+      if (nextView === view) return;
+      setViewHistory((prev) => [...prev.slice(-15), view]);
+      if (nextView === "monitor") {
+        setSelectedMonitorTarget(null);
+      }
+      setView(nextView);
+    },
+    [view]
+  );
+
+  const handleGoHome = () => {
+    closeAllDrawers();
+    setViewHistory([]);
+    setSelectedMonitorTarget(null);
+    setView("home");
+  };
+
+  const handleGoBack = () => {
+    closeAllDrawers();
+    if (view === "monitor" && selectedMonitorTarget !== null) {
+      setSelectedMonitorTarget(null);
+      return;
+    }
+    if (view === "compare" && compareTab !== "perf") {
+      setCompareTab("perf");
+      return;
+    }
+    if (view === "history" && historyTab !== "jobs") {
+      setHistoryTab("jobs");
+      return;
+    }
+    if (viewHistory.length > 0) {
+      const prevView = viewHistory[viewHistory.length - 1];
+      setViewHistory((prev) => prev.slice(0, -1));
+      if (prevView === "monitor") setSelectedMonitorTarget(null);
+      setView(prevView);
+    } else if (view !== "home") {
+      setView("home");
+    }
+  };
+
+  const handleResetCurrentView = () => {
+    closeAllDrawers();
+    if (view === "monitor") setSelectedMonitorTarget(null);
+    else if (view === "compare") setCompareTab("perf");
+    else if (view === "history") setHistoryTab("jobs");
+  };
+
   const handleJumpToBench = (label: string) => {
     selectTarget(label);
-    setView("launch");
+    navigateView("launch");
+  };
+
+  const handleAckAlert = (alert: TelemetryAlert) => {
+    const fp = getAlertFingerprint(alert);
+    setAlertStates((prev) => ({
+      ...prev,
+      [fp]: { status: "acknowledged", updatedAt: Date.now() },
+    }));
+  };
+
+  const handleSilenceAlert = (alert: TelemetryAlert, durationMin: number) => {
+    const fp = getAlertFingerprint(alert);
+    const now = Date.now();
+    setAlertStates((prev) => ({
+      ...prev,
+      [fp]: {
+        status: "silenced",
+        updatedAt: now,
+        silencedUntil: now + durationMin * 60_000,
+      },
+    }));
+  };
+
+  const handleRestoreAlert = (fingerprint: string) => {
+    setAlertStates((prev) => {
+      const next = { ...prev };
+      delete next[fingerprint];
+      return next;
+    });
   };
 
   const handleRequestDeregister = (label: string) => {
     setConfirmState({
       open: true,
       title: `注销监控目标 ${label}？`,
-      description: "注销后仅停止采集实时指标并将当前会话归档为离线，历史压测与正确性记录不会被删除。",
+      description:
+        "注销后仅停止采集实时指标并将当前会话归档为离线，历史压测与正确性记录不会被删除。",
       confirmLabel: "确认注销监控",
       action: async () => {
         await deregisterTarget(label);
+        if (selectedMonitorTarget === label) setSelectedMonitorTarget(null);
         await loadLiveTargets();
         await loadSessions("refresh_head");
       },
@@ -821,6 +986,7 @@ export function App() {
       action: async () => {
         await deleteSessionById(s.session_id);
         setRecentJobs((prev) => prev.filter((job) => job.session_id !== s.session_id));
+        setAllSessions((prev) => prev.filter((item) => item.session_id !== s.session_id));
         setPinnedSessionsById((prev) => {
           if (!prev[s.session_id]) return prev;
           const next = { ...prev };
@@ -846,13 +1012,17 @@ export function App() {
       open: true,
       title: `永久删除任务记录 ${j.name || j.job_id}？`,
       description: `此操作将永久删除任务 ${displayLabel}${
-        runCnt > 0 || evalCnt > 0 ? ` 及其关联的 ${runCnt} 条性能记录与 ${evalCnt} 条正确性记录` : ""
+        runCnt > 0 || evalCnt > 0
+          ? ` 及其关联的 ${runCnt} 条性能记录与 ${evalCnt} 条正确性记录`
+          : ""
       }，且不可撤销。`,
       confirmLabel: "永久删除任务",
       action: async () => {
         await deleteJobById(j.job_id);
         setRecentJobs((prev) => prev.filter((job) => job.job_id !== j.job_id));
-        jobsCtrlRef.current?.updateItems((prev) => prev.filter((item) => item.job_id !== j.job_id));
+        jobsCtrlRef.current?.updateItems((prev) =>
+          prev.filter((item) => item.job_id !== j.job_id)
+        );
         if (selectedJobId === j.job_id) {
           setSelectedJobId(null);
           setInspectedJobDetail(null);
@@ -862,7 +1032,11 @@ export function App() {
         if (j.job_id === baselineJobId) setBaselineJobId(null);
         if (j.job_id === candidateJobId) setCandidateJobId(null);
         await Promise.all([loadJobs("refresh_head"), loadSessions("refresh_head")]);
-        if (matchedCompareJob || j.session_id === baseSessionId || j.session_id === candSessionId) {
+        if (
+          matchedCompareJob ||
+          j.session_id === baseSessionId ||
+          j.session_id === candSessionId
+        ) {
           refreshCompare();
         }
       },
@@ -879,7 +1053,7 @@ export function App() {
       action: async () => {
         const updated = await cancelJobById(jobId);
         const update = (prev: JobRecord[]) =>
-          prev.map((j) => j.job_id === jobId ? { ...j, ...updated } : j);
+          prev.map((j) => (j.job_id === jobId ? { ...j, ...updated } : j));
         jobsCtrlRef.current?.updateItems(update);
         setRecentJobs(update);
         if (inspectedRef.current.open && inspectedRef.current.id === jobId) {
@@ -891,7 +1065,10 @@ export function App() {
 
   const handleReuseJobConfig = async (jobId: string) => {
     const detail = await fetchJobDetail(jobId);
-    const hydrated = hydrateFormFromJob(detail.job_type, detail.effective_params || detail.params);
+    const hydrated = hydrateFormFromJob(
+      detail.job_type,
+      detail.effective_params || detail.params
+    );
     presetTouched.current = true;
     setLaunchForm(hydrated);
     setLaunchPreset({
@@ -902,22 +1079,13 @@ export function App() {
       sessionName: detail.session_name || "",
     });
     setReusedFromJob(detail);
-    setView("launch");
+    navigateView("launch");
   };
-
-  const navItems: NavItem[] = [
-    { id: "monitor", label: "服务监控", icon: Activity, count: targets.length || undefined },
-    { id: "launch", label: "发起测试", icon: Play },
-    { id: "history", label: "任务与历史", icon: History },
-    { id: "compare", label: "版本对比", icon: GitCompareArrows },
-    { id: "trend", label: "优化进度", icon: TrendingUp },
-  ];
 
   const workspaceRef = React.useRef<HTMLElement>(null);
   const previousView = React.useRef(view);
   React.useLayoutEffect(() => {
-    const title = navItems.find((item) => item.id === view)?.label;
-    document.title = `${title} · AI Infra Bench Studio`;
+    document.title = `${VIEW_TITLES[view]} · AI Infra Bench Studio`;
     if (previousView.current !== view) {
       previousView.current = view;
       window.scrollTo({ top: 0, behavior: "instant" });
@@ -925,293 +1093,398 @@ export function App() {
     }
   }, [view]);
 
+  const breadcrumbSub =
+    view === "compare" && selectedBaseSession && selectedCandSession
+      ? `${selectedBaseSession.revision || selectedBaseSession.name} vs ${
+          selectedCandSession.revision || selectedCandSession.name
+        }${
+          compareTab === "cli"
+            ? " · CLI 完整输出"
+            : compareTab === "correctness"
+            ? " · 正确性对比"
+            : ""
+        }`
+      : view === "history" && historyTab === "sessions"
+      ? "模型版本"
+      : view === "monitor" && selectedMonitorTarget
+      ? selectedMonitorTarget
+      : undefined;
+
+  const canGoBack = view !== "home";
+  const backLabel =
+    view === "monitor" && selectedMonitorTarget !== null
+      ? "服务监控"
+      : view === "compare" && compareTab !== "perf"
+      ? "性能对比"
+      : view === "history" && historyTab !== "jobs"
+      ? "任务队列"
+      : viewHistory.length > 0
+      ? VIEW_TITLES[viewHistory[viewHistory.length - 1]]
+      : "主页";
+
+  const topAction =
+    view === "home" ? (
+      <>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => {
+            setViewHistory((prev) => [...prev.slice(-15), view]);
+            setSelectedMonitorTarget(null);
+            setView("monitor");
+            setRegisterSheetOpen(true);
+          }}
+        >
+          <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+          <span>接入服务</span>
+        </Button>
+        <Button variant="primary" size="sm" onClick={() => navigateView("launch")}>
+          <span>发起测试</span>
+        </Button>
+      </>
+    ) : view === "monitor" ? (
+      <Button variant="primary" size="sm" onClick={() => setRegisterSheetOpen(true)}>
+        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+        <span>接入服务</span>
+      </Button>
+    ) : view === "trend" ? (
+      <Button variant="primary" size="sm" onClick={() => navigateView("launch")}>
+        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+        <span>发起新版本测试</span>
+      </Button>
+    ) : null;
+
   return (
-    <div className="studio-shell">
-      <AppHeader
+    <ErrorBoundary scopeLabel="AIB Studio">
+      <AppShell
         view={view}
-        items={navItems}
+        breadcrumbSub={breadcrumbSub}
+        canGoBack={canGoBack}
+        backLabel={backLabel}
+        topAction={topAction}
+        targetsCount={targets.length}
         sseState={sseState}
         activeJob={activeJob}
-        jobs={recentJobs}
+        latestJob={recentJobs[0] || null}
         grafanaBaseUrl={grafanaBaseUrl}
-        renderedDark={renderedDark}
         authEnabled={Boolean(info.capabilities?.auth_enabled)}
         authScope={info.auth_scope ?? null}
-        onOpenAuth={() => setAuthSheetOpen(true)}
-        onNavigate={(id) => setView(id)}
-        onOpenJob={(jobId) => {
+        dark={renderedDark}
+        workspaceRef={workspaceRef}
+        onNavigate={navigateView}
+        onGoHome={handleGoHome}
+        onGoBack={handleGoBack}
+        onResetCurrentView={handleResetCurrentView}
+        onOpenJobConsole={(jobId) => {
           setSelectedJobId(jobId);
           setJobConsoleOpen(true);
         }}
-        onRefresh={handleRefreshAll}
-        onToggleTheme={toggleTheme}
         onOpenCliSheet={() => setCliSheetOpen(true)}
-      />
-
-      {/* Main Work Canvas */}
-      <main id="workspace" className="studio-workspace" tabIndex={-1} ref={workspaceRef}>
-
+        onOpenAuthSheet={() => setAuthSheetOpen(true)}
+        onToggleTheme={toggleTheme}
+        onRefresh={handleRefreshAll}
+      >
         {(sseState === "reconnecting" || sseState === "disconnected") && (
           <div
             role="status"
-            className="mb-4 rounded-[10px] border border-[var(--amber)] bg-[var(--amber-soft)] px-4 py-2 text-xs text-[var(--amber)] flex flex-wrap items-center justify-between gap-2"
+            className="mb-5 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-4 py-2.5 text-xs text-[var(--warning)] flex flex-wrap items-center justify-between gap-2"
           >
-            <span>{sseState === "reconnecting" ? "正在重新连接，恢复后会自动更新数据。" : "实时连接已断开，可手动同步数据。"}</span>
-            <Button variant="secondary" size="sm" onClick={handleRefreshAll}>
+            <span>
+              {sseState === "reconnecting"
+                ? "正在重新连接，恢复后会自动更新数据。"
+                : "实时连接已断开，可手动同步数据。"}
+            </span>
+            <Button variant="secondary" size="sm" onClick={() => void handleRefreshAll()}>
               同步数据
             </Button>
           </div>
         )}
 
+        {view === "home" && (
+          <ErrorBoundary scopeLabel="工作台概览">
+            <HomeView
+              targets={targets}
+              sessions={allSessions}
+              jobs={recentJobs}
+              baseSessionId={baseSessionId}
+              candSessionId={candSessionId}
+              onNavigate={navigateView}
+            />
+          </ErrorBoundary>
+        )}
+
         {view === "monitor" && (
-          <MonitorView
-            targets={targets}
-            loading={targetsLoading}
-            error={targetsError}
-            onRetry={() => loadLiveTargets().catch(() => {})}
-            focusedTarget={focusedTarget}
-            onSelectTarget={selectTarget}
-            onJumpToBench={handleJumpToBench}
-            onRequestDeregister={handleRequestDeregister}
-            onRegisterManual={async (url, labels, revision, apiKey, headers) => {
-              const result = await registerTarget(url, labels, revision, apiKey, headers);
-              const label = result.added?.[0]?.label || result.existing?.[0]?.label;
-              const [list] = await Promise.all([loadLiveTargets(), loadSessions("refresh_head").catch(() => {})]);
-              const registered = list?.find((item) => item.label === label);
-              if (registered) choosePreset(launchTarget(registered));
-            }}
-            onOpenCliSheet={() => setCliSheetOpen(true)}
-            grafanaBaseUrl={grafanaBaseUrl}
-          />
+          <ErrorBoundary scopeLabel="服务监控">
+            <MonitorView
+              targets={targets}
+              loading={targetsLoading}
+              error={targetsError}
+              onRetry={() => loadLiveTargets().catch(() => {})}
+              selectedLabel={selectedMonitorTarget}
+              onSelectLabel={setSelectedMonitorTarget}
+              onJumpToBench={handleJumpToBench}
+              onRequestDeregister={handleRequestDeregister}
+              onRegisterManual={async (url, labels, revision, apiKey, headers) => {
+                const result = await registerTarget(url, labels, revision, apiKey, headers);
+                const label = result.added?.[0]?.label || result.existing?.[0]?.label;
+                const [list] = await Promise.all([
+                  loadLiveTargets(),
+                  loadSessions("refresh_head").catch(() => {}),
+                ]);
+                const registered = list?.find((item) => item.label === label);
+                if (registered) choosePreset(launchTarget(registered));
+              }}
+              onOpenCliSheet={() => setCliSheetOpen(true)}
+              registerSheetOpen={registerSheetOpen}
+              onRegisterSheetChange={setRegisterSheetOpen}
+              alertRules={alertRules}
+              onAlertRulesChange={setAlertRules}
+              alertStates={alertStates}
+              onAckAlert={handleAckAlert}
+              onSilenceAlert={handleSilenceAlert}
+              onRestoreAlert={handleRestoreAlert}
+              studioDomain={studioDomain}
+              onStudioDomainChange={setStudioDomain}
+              grafanaBaseUrl={grafanaBaseUrl}
+            />
+          </ErrorBoundary>
         )}
 
         {view === "launch" && (
-          <LaunchView
-            targets={targets}
-            sessions={sessions}
-            jobs={recentJobs}
-            platformInfo={info}
-            preset={launchPreset}
-            onPresetChange={choosePreset}
-            form={launchForm}
-            onFormChange={setLaunchForm}
-            reusedFromJob={reusedFromJob}
-            onClearReusedBanner={() => setReusedFromJob(null)}
-            onJobCreated={async (job) => {
-              setSelectedJobId(job.job_id);
-              setRecentJobs((prev) => updateRecentJob(prev, job));
-              if (canonicalQueryKey(jobFiltersRef.current) === "{}") {
-                jobsCtrlRef.current?.updateItems((prev) => [
-                  job,
-                  ...prev.filter((j) => j.job_id !== job.job_id),
-                ]);
-              }
-              try {
-                await Promise.all([loadJobs("refresh_head"), loadSessions("refresh_head")]);
-                return {};
-              } catch (err: any) {
-                return { refreshError: err?.message || "刷新列表失败" };
-              }
-            }}
-            onRetryRefreshAfterSubmit={async () => {
-              try {
-                await Promise.all([loadJobs("refresh_head"), loadSessions("refresh_head")]);
-                return {};
-              } catch (err: any) {
-                return { refreshError: err?.message || "刷新列表失败" };
-              }
-            }}
-            onOpenJobConsole={(jobId) => {
-              setSelectedJobId(jobId);
-              setJobConsoleOpen(true);
-            }}
-            onOpenHistory={() => setView("history")}
-            onOpenImportResults={() => setImportSheetOpen(true)}
-            onOpenSessionInCompare={(sid, jid, tab) => {
-              selectCandWithJob(sid, jid || null);
-              if (tab) setCompareTab(tab);
-              setView("compare");
-            }}
-          />
+          <ErrorBoundary scopeLabel="发起测试">
+            <LaunchView
+              targets={targets}
+              sessions={allSessions}
+              jobs={recentJobs}
+              platformInfo={info}
+              preset={launchPreset}
+              onPresetChange={choosePreset}
+              form={launchForm}
+              onFormChange={setLaunchForm}
+              reusedFromJob={reusedFromJob}
+              onClearReusedBanner={() => setReusedFromJob(null)}
+              onJobCreated={async (job) => {
+                setSelectedJobId(job.job_id);
+                setRecentJobs((prev) => updateRecentJob(prev, job));
+                if (canonicalQueryKey(jobFiltersRef.current) === "{}") {
+                  jobsCtrlRef.current?.updateItems((prev) => [
+                    job,
+                    ...prev.filter((j) => j.job_id !== job.job_id),
+                  ]);
+                }
+                try {
+                  await Promise.all([loadJobs("refresh_head"), loadSessions("refresh_head")]);
+                  return {};
+                } catch (err: any) {
+                  return { refreshError: err?.message || "刷新列表失败" };
+                }
+              }}
+              onRetryRefreshAfterSubmit={async () => {
+                try {
+                  await Promise.all([loadJobs("refresh_head"), loadSessions("refresh_head")]);
+                  return {};
+                } catch (err: any) {
+                  return { refreshError: err?.message || "刷新列表失败" };
+                }
+              }}
+              onOpenJobConsole={(jobId) => {
+                setSelectedJobId(jobId);
+                setJobConsoleOpen(true);
+              }}
+              onOpenHistory={() => navigateView("history")}
+              onOpenImportResults={() => setImportSheetOpen(true)}
+              onOpenSessionInCompare={(sid, jid, tab) => {
+                selectCandWithJob(sid, jid || null);
+                if (tab) setCompareTab(tab);
+                navigateView("compare");
+              }}
+            />
+          </ErrorBoundary>
         )}
 
         {view === "history" && (
-          <HistoryView
-            activeTab={historyTab}
-            onTabChange={setHistoryTab}
-            jobs={jobs}
-            jobFilters={jobFilters}
-            onJobFiltersChange={handleJobFiltersChange}
-            jobsHasMore={jobsHasMore}
-            jobsLoading={jobsLoading}
-            jobsError={jobsError}
-            onLoadMoreJobs={() => loadJobs("append", jobsCursor).catch(() => {})}
-            onRetryJobs={() => loadJobs("replace").catch(() => {})}
-            sessions={sessions}
-            sessionFilters={sessionFilters}
-            onSessionFiltersChange={handleSessionFiltersChange}
-            sessionsHasMore={sessionsHasMore}
-            sessionsLoading={sessionsLoading}
-            sessionsError={sessionsError}
-            onLoadMoreSessions={() => loadSessions("append", sessionsCursor).catch(() => {})}
-            onRetrySessions={() => loadSessions("replace").catch(() => {})}
-            baseSessionId={baseSessionId}
-            candSessionId={candSessionId}
-            baselineJobId={baselineJobId}
-            candidateJobId={candidateJobId}
-            selectedBaseSession={selectedBaseSession}
-            selectedCandSession={selectedCandSession}
-            onOpenCompare={() => setView("compare")}
-            onClearBase={clearBase}
-            onClearCand={clearCand}
-            onOpenJobConsole={(jobId) => {
-              setSelectedJobId(jobId);
-              setJobConsoleOpen(true);
-            }}
-            onCancelJob={requestCancelJob}
-            onSelectJobAsBase={(job) => {
-              selectBaseWithJob(job.session_id, job.job_id);
-              const isEvalOnly =
-                (job.eval_ids?.length || 0) > 0 && (job.run_ids?.length || 0) === 0;
-              setCompareTab(isEvalOnly ? "correctness" : "perf");
-            }}
-            onSelectJobAsCand={(job) => {
-              selectCandWithJob(job.session_id, job.job_id);
-              const isEvalOnly =
-                (job.eval_ids?.length || 0) > 0 && (job.run_ids?.length || 0) === 0;
-              setCompareTab(isEvalOnly ? "correctness" : "perf");
-              setView("compare");
-            }}
-            onReuseJobConfig={handleReuseJobConfig}
-            onUpdateJobMeta={async (jobId, patch) => {
-              const updated = await patchJob(jobId, patch);
-              jobsCtrlRef.current?.updateItems((prev) =>
-                prev.map((item) => (item.job_id === jobId ? { ...item, ...updated } : item))
-              );
-              if (selectedJobId === jobId) {
-                setInspectedJobDetail((prev) => (prev ? { ...prev, ...updated } : updated));
-              }
-              await Promise.all([
-                loadJobs("refresh_head"),
-                patch.model !== undefined || patch.revision !== undefined
-                  ? loadSessions("refresh_head")
-                  : Promise.resolve(),
-              ]);
-            }}
-            onDeleteJob={handleRequestDeleteJob}
-            onSelectAsBase={(sid, sessObj) => {
-              rememberSession(sessObj);
-              selectBaseWithJob(sid, null);
-            }}
-            onSelectAsCand={(sid, sessObj) => {
-              rememberSession(sessObj);
-              selectCandWithJob(sid, null);
-              setView("compare");
-            }}
-            onPinBaseline={async (sid) => {
-              const updated = await patchSession(sid, { is_baseline: true });
-              rememberSession(updated);
-              await loadSessions("refresh_head");
-            }}
-            onUpdateSessionMeta={async (sid, patch) => {
-              const updated = await patchSession(sid, patch);
-              rememberSession(updated);
-              await Promise.all([loadSessions("refresh_head"), loadJobs("refresh_head")]);
-              if (sid === baseSessionId || sid === candSessionId) {
-                refreshCompare();
-              }
-            }}
-            onDeleteSession={handleRequestDeleteSession}
-            onJumpToComparePair={(baseSid, candSid, baseJobId, candJobId) => {
-              setBaseSessionId(baseSid);
-              setCandSessionId(candSid);
-              setBaselineJobId(baseJobId ?? null);
-              setCandidateJobId(candJobId ?? null);
-              setMissingRecordNotice(null);
-              setView("compare");
-            }}
-            onJumpToLaunch={() => setView("launch")}
-            onOpenImportResults={() => setImportSheetOpen(true)}
-          />
+          <ErrorBoundary scopeLabel="任务与历史">
+            <HistoryView
+              activeTab={historyTab}
+              onTabChange={setHistoryTab}
+              jobs={jobs}
+              jobFilters={jobFilters}
+              onJobFiltersChange={handleJobFiltersChange}
+              jobsHasMore={jobsHasMore}
+              jobsLoading={jobsLoading}
+              jobsError={jobsError}
+              onLoadMoreJobs={() => loadJobs("append", jobsCursor).catch(() => {})}
+              onRetryJobs={() => loadJobs("replace").catch(() => {})}
+              sessions={sessions}
+              sessionFilters={sessionFilters}
+              onSessionFiltersChange={handleSessionFiltersChange}
+              sessionsHasMore={sessionsHasMore}
+              sessionsLoading={sessionsLoading}
+              sessionsError={sessionsError}
+              onLoadMoreSessions={() => loadSessions("append", sessionsCursor).catch(() => {})}
+              onRetrySessions={() => loadSessions("replace").catch(() => {})}
+              baseSessionId={baseSessionId}
+              candSessionId={candSessionId}
+              baselineJobId={baselineJobId}
+              candidateJobId={candidateJobId}
+              selectedBaseSession={selectedBaseSession}
+              selectedCandSession={selectedCandSession}
+              onOpenCompare={() => navigateView("compare")}
+              onClearBase={clearBase}
+              onClearCand={clearCand}
+              onOpenJobConsole={(jobId) => {
+                setSelectedJobId(jobId);
+                setJobConsoleOpen(true);
+              }}
+              onCancelJob={requestCancelJob}
+              onSelectJobAsBase={(job) => {
+                selectBaseWithJob(job.session_id, job.job_id);
+                const isEvalOnly =
+                  (job.eval_ids?.length || 0) > 0 && (job.run_ids?.length || 0) === 0;
+                setCompareTab(isEvalOnly ? "correctness" : "perf");
+              }}
+              onSelectJobAsCand={(job) => {
+                selectCandWithJob(job.session_id, job.job_id);
+                const isEvalOnly =
+                  (job.eval_ids?.length || 0) > 0 && (job.run_ids?.length || 0) === 0;
+                setCompareTab(isEvalOnly ? "correctness" : "perf");
+                navigateView("compare");
+              }}
+              onReuseJobConfig={handleReuseJobConfig}
+              onUpdateJobMeta={async (jobId, patch) => {
+                const updated = await patchJob(jobId, patch);
+                jobsCtrlRef.current?.updateItems((prev) =>
+                  prev.map((item) => (item.job_id === jobId ? { ...item, ...updated } : item))
+                );
+                if (selectedJobId === jobId) {
+                  setInspectedJobDetail((prev) => (prev ? { ...prev, ...updated } : updated));
+                }
+                await Promise.all([
+                  loadJobs("refresh_head"),
+                  patch.model !== undefined || patch.revision !== undefined
+                    ? loadSessions("refresh_head")
+                    : Promise.resolve(),
+                ]);
+              }}
+              onDeleteJob={handleRequestDeleteJob}
+              onSelectAsBase={(sid, sessObj) => {
+                rememberSession(sessObj);
+                selectBaseWithJob(sid, null);
+              }}
+              onSelectAsCand={(sid, sessObj) => {
+                rememberSession(sessObj);
+                selectCandWithJob(sid, null);
+                navigateView("compare");
+              }}
+              onPinBaseline={async (sid) => {
+                const updated = await patchSession(sid, { is_baseline: true });
+                rememberSession(updated);
+                await loadSessions("refresh_head");
+              }}
+              onUpdateSessionMeta={async (sid, patch) => {
+                const updated = await patchSession(sid, patch);
+                rememberSession(updated);
+                await Promise.all([loadSessions("refresh_head"), loadJobs("refresh_head")]);
+                if (sid === baseSessionId || sid === candSessionId) {
+                  refreshCompare();
+                }
+              }}
+              onDeleteSession={handleRequestDeleteSession}
+              onJumpToComparePair={(baseSid, candSid, baseJobId, candJobId) => {
+                setBaseSessionId(baseSid);
+                setCandSessionId(candSid);
+                setBaselineJobId(baseJobId ?? null);
+                setCandidateJobId(candJobId ?? null);
+                setMissingRecordNotice(null);
+                navigateView("compare");
+              }}
+              onJumpToLaunch={() => navigateView("launch")}
+              onOpenImportResults={() => setImportSheetOpen(true)}
+            />
+          </ErrorBoundary>
         )}
 
         {view === "compare" && (
-          <CompareView
-            sessions={sessions}
-            sessionsHasMore={sessionsHasMore || canonicalQueryKey(sessionFilters) !== "{}"}
-            sessionsLoading={sessionsLoading}
-            sessionsError={sessionsError}
-            onReloadSessions={() => loadSessions("replace").catch(() => {})}
-            selectedBaseSession={selectedBaseSession}
-            selectedCandSession={selectedCandSession}
-            onRememberSession={rememberSession}
-            platformInfo={info}
-            activeTab={compareTab}
-            onTabChange={setCompareTab}
-            baseSessionId={baseSessionId}
-            candSessionId={candSessionId}
-            baselineJobId={baselineJobId}
-            candidateJobId={candidateJobId}
-            statKey={compareStat}
-            onStatKeyChange={setCompareStat}
-            workloadScope={workloadScope}
-            onWorkloadScopeChange={setWorkloadScope}
-            highlightedLoadKey={highlightedLoadKey}
-            onHighlightedLoadKeyChange={setHighlightedLoadKey}
-            rules={compareRules}
-            onRulesChange={setCompareRules}
-            onClearRules={clearCompareRules}
-            compareData={compareData}
-            compareLoading={compareLoading}
-            compareError={compareError}
-            missingRecordNotice={missingRecordNotice}
-            onRetryCompare={() => refreshCompare()}
-            onSelectBase={selectBase}
-            onSelectCand={selectCand}
-            onClearCand={clearCand}
-            onSwapSessions={swapSessions}
-            onSelectJobs={selectJobs}
-            onPinBaseline={async () => {
-              if (!baseSessionId) return;
-              const updated = await patchSession(baseSessionId, { is_baseline: true });
-              rememberSession(updated);
-              await loadSessions("refresh_head");
-              await refreshCompare();
-            }}
-            onSyncUrlEval={(eid, chg) => {
-              setUrlEvalId(eid);
-              setUrlEvalChange(chg);
-            }}
-            initialEvalInspect={initialEvalInspect}
-            onJumpToLaunch={(preset) => {
-              if (preset) {
-                const session = selectedCandSession || selectedBaseSession;
-                const target = targets.find((item) => item.session_id === session?.session_id);
-                if (session && target) selectTarget(target.label);
-                setLaunchForm((prev) => chooseLaunchPreset(prev, preset));
-              }
-              setView("launch");
-            }}
-          />
+          <ErrorBoundary scopeLabel="版本对比">
+            <CompareView
+              sessions={sessions}
+              sessionsHasMore={sessionsHasMore || canonicalQueryKey(sessionFilters) !== "{}"}
+              sessionsLoading={sessionsLoading}
+              sessionsError={sessionsError}
+              onReloadSessions={() => loadSessions("replace").catch(() => {})}
+              selectedBaseSession={selectedBaseSession}
+              selectedCandSession={selectedCandSession}
+              onRememberSession={rememberSession}
+              platformInfo={info}
+              activeTab={compareTab}
+              onTabChange={setCompareTab}
+              baseSessionId={baseSessionId}
+              candSessionId={candSessionId}
+              baselineJobId={baselineJobId}
+              candidateJobId={candidateJobId}
+              statKey={compareStat}
+              onStatKeyChange={setCompareStat}
+              workloadScope={workloadScope}
+              onWorkloadScopeChange={setWorkloadScope}
+              highlightedLoadKey={highlightedLoadKey}
+              onHighlightedLoadKeyChange={setHighlightedLoadKey}
+              rules={compareRules}
+              onRulesChange={setCompareRules}
+              onClearRules={clearCompareRules}
+              compareData={compareData}
+              compareLoading={compareLoading}
+              compareError={compareError}
+              missingRecordNotice={missingRecordNotice}
+              onRetryCompare={() => refreshCompare()}
+              onSelectBase={selectBase}
+              onSelectCand={selectCand}
+              onClearCand={clearCand}
+              onSwapSessions={swapSessions}
+              onSelectJobs={selectJobs}
+              onPinBaseline={async () => {
+                if (!baseSessionId) return;
+                const updated = await patchSession(baseSessionId, { is_baseline: true });
+                rememberSession(updated);
+                await loadSessions("refresh_head");
+                await refreshCompare();
+              }}
+              onSyncUrlEval={(eid, chg) => {
+                setUrlEvalId(eid);
+                setUrlEvalChange(chg);
+              }}
+              initialEvalInspect={initialEvalInspect}
+              onJumpToLaunch={(preset) => {
+                if (preset) {
+                  const session = selectedCandSession || selectedBaseSession;
+                  const target = targets.find((item) => item.session_id === session?.session_id);
+                  if (session && target) selectTarget(target.label);
+                  setLaunchForm((prev) => chooseLaunchPreset(prev, preset));
+                }
+                navigateView("launch");
+              }}
+            />
+          </ErrorBoundary>
         )}
 
         {view === "trend" && (
-          <TrendView
-            sessions={sessions}
-            sessionsLoading={sessionsLoading}
-            onJumpToComparePair={(baseSid, candSid, baseJobId, candJobId) => {
-              setBaseSessionId(baseSid);
-              setCandSessionId(candSid);
-              setBaselineJobId(baseJobId ?? null);
-              setCandidateJobId(candJobId ?? null);
-              setMissingRecordNotice(null);
-              setView("compare");
-            }}
-            onJumpToLaunch={() => setView("launch")}
-            onOpenImportResults={() => setImportSheetOpen(true)}
-          />
+          <ErrorBoundary scopeLabel="优化进度">
+            <TrendView
+              sessions={allSessions}
+              sessionsLoading={sessionsLoading && allSessions.length === 0}
+              onJumpToComparePair={(baseSid, candSid, baseJobId, candJobId) => {
+                setBaseSessionId(baseSid);
+                setCandSessionId(candSid);
+                setBaselineJobId(baseJobId ?? null);
+                setCandidateJobId(candJobId ?? null);
+                setMissingRecordNotice(null);
+                navigateView("compare");
+              }}
+              onJumpToLaunch={() => navigateView("launch")}
+              onOpenImportResults={() => setImportSheetOpen(true)}
+            />
+          </ErrorBoundary>
         )}
-      </main>
+      </AppShell>
 
       <StudioAuthSheet
         open={authSheetOpen}
@@ -1231,6 +1504,9 @@ export function App() {
           await Promise.allSettled([
             loadSessions("refresh_head"),
             loadJobs("refresh_head"),
+            canonicalQueryKey(sessionFiltersRef.current) !== "{}"
+              ? loadUnfilteredSessionsSnapshot()
+              : Promise.resolve(),
           ]);
           if (sessionId) {
             fetchSessionDetail(sessionId, "summary")
@@ -1241,14 +1517,15 @@ export function App() {
         onJumpToCompare={(sid, jid) => {
           selectCandWithJob(sid, jid || null);
           setImportSheetOpen(false);
-          setView("compare");
+          navigateView("compare");
         }}
       />
 
       <CliSheet
         open={cliSheetOpen}
         onOpenChange={setCliSheetOpen}
-        command={autoRegCommand}
+        studioDomain={studioDomain}
+        onStudioDomainChange={setStudioDomain}
         apiVersion={info.api_version || "1.0"}
         hiddenStatesAvailable={info.capabilities?.eval_hidden_states !== false}
         promBaseUrl={promBaseUrl}
@@ -1270,7 +1547,7 @@ export function App() {
             (job.eval_ids?.length || 0) > 0 && (job.run_ids?.length || 0) === 0;
           setCompareTab(isEvalOnly ? "correctness" : "perf");
           setJobConsoleOpen(false);
-          setView("compare");
+          navigateView("compare");
         }}
         onSelectAsCand={(job) => {
           selectCandWithJob(job.session_id, job.job_id);
@@ -1278,11 +1555,10 @@ export function App() {
             (job.eval_ids?.length || 0) > 0 && (job.run_ids?.length || 0) === 0;
           setCompareTab(isEvalOnly ? "correctness" : "perf");
           setJobConsoleOpen(false);
-          setView("compare");
+          navigateView("compare");
         }}
       />
 
-      {/* Centered Destructive Confirm Dialog */}
       <ConfirmDialog
         open={confirmState.open}
         onOpenChange={(open) => setConfirmState((prev) => ({ ...prev, open }))}
@@ -1291,6 +1567,6 @@ export function App() {
         confirmLabel={confirmState.confirmLabel}
         onConfirm={confirmState.action}
       />
-    </div>
+    </ErrorBoundary>
   );
 }

@@ -3,7 +3,7 @@ import { Eye, EyeOff, KeyRound, LogOut, ShieldCheck } from "lucide-react";
 import { clearStudioAuthSession, setStudioAuthSession } from "../lib/api";
 import { Button } from "./ui/button";
 import { Input, Label } from "./ui/input";
-import { Badge } from "./ui/badge";
+import { StatusLabel } from "./ui/primitives";
 import {
   Sheet,
   SheetContent,
@@ -22,8 +22,8 @@ interface StudioAuthSheetProps {
 
 const SCOPE_LABELS: Record<string, string> = {
   admin: "Admin（完全控制）",
-  execute: "Execute（发起与导入任务）",
-  read: "Read（只读查询与对比）",
+  execute: "Execute（发起与导入）",
+  read: "Read（只读查询）",
 };
 
 export function StudioAuthSheet({
@@ -52,7 +52,9 @@ export function StudioAuthSheet({
     try {
       const res = await setStudioAuthSession(cleaned);
       setToken("");
-      setStatusMsg(`已解锁权限：${SCOPE_LABELS[res.auth_scope || ""] || res.auth_scope || "ok"}`);
+      setStatusMsg(
+        `已解锁权限：${SCOPE_LABELS[res.auth_scope || ""] || res.auth_scope || "ok"}`
+      );
       await onAuthenticated();
       onOpenChange(false);
     } catch (err: any) {
@@ -79,29 +81,29 @@ export function StudioAuthSheet({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent>
+      <SheetContent className="max-w-md">
         <SheetHeader>
           <SheetTitle className="inline-flex items-center gap-2">
-            <KeyRound className="w-4 h-4 text-[var(--brand)]" strokeWidth={1.75} aria-hidden="true" />
+            <KeyRound className="w-4 h-4 text-[var(--accent)]" strokeWidth={1.75} aria-hidden="true" />
             <span>Studio 访问鉴权</span>
           </SheetTitle>
           <SheetDescription>
-            共享 Server 启用令牌鉴权后，在此输入 Read / Execute / Admin Token。令牌保存在 HttpOnly 会话 Cookie 中，自动覆盖 API、SSE 实时流与离线报告下载。
+            共享 Server 启用令牌鉴权后，在此输入 Read / Execute / Admin Token（HttpOnly Cookie 会话生效，自动覆盖 API、SSE 实时流与报告下载）。
           </SheetDescription>
         </SheetHeader>
 
-        <div className="p-5 flex flex-col gap-4">
-          <div className="rounded-[10px] border border-[var(--border)] bg-[var(--surface-subtle)]/60 p-3.5 flex items-center justify-between gap-2 text-xs">
-            <span className="text-[var(--text-sec)] font-medium">当前权限状态</span>
+        <div className="px-7 py-6 flex flex-col gap-5">
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)]/60 px-4 py-3 flex items-center justify-between gap-2 text-xs">
+            <span className="text-[var(--ink-secondary)] font-medium">当前权限状态</span>
             {!authEnabled ? (
-              <Badge tone="neutral">免鉴权模式</Badge>
+              <StatusLabel tone="neutral" label="免鉴权模式" />
             ) : authScope ? (
-              <Badge tone="success">
-                <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+              <span className="inline-flex items-center gap-1.5 font-medium text-[var(--nominal)]">
+                <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.85} aria-hidden="true" />
                 <span>{SCOPE_LABELS[authScope] || authScope}</span>
-              </Badge>
+              </span>
             ) : (
-              <Badge tone="warning">未解锁</Badge>
+              <StatusLabel tone="warning" label="未解锁" />
             )}
           </div>
 
@@ -125,7 +127,7 @@ export function StudioAuthSheet({
                   }}
                   aria-invalid={error ? "true" : "false"}
                   aria-describedby={error ? "studio-auth-error" : "studio-auth-help"}
-                  className="tabular-mono flex-1"
+                  className="font-mono flex-1"
                   required
                 />
                 <Button
@@ -135,6 +137,7 @@ export function StudioAuthSheet({
                   aria-pressed={showToken}
                   aria-label={showToken ? "隐藏令牌" : "显示令牌"}
                   onClick={() => setShowToken((v) => !v)}
+                  className="min-h-10 min-w-10"
                 >
                   {showToken ? (
                     <EyeOff className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
@@ -143,12 +146,12 @@ export function StudioAuthSheet({
                   )}
                 </Button>
               </div>
-              <span id="studio-auth-help" className="text-[11px] text-[var(--text-muted)]">
-                CLI 端可通过环境变量 <code className="tabular-mono">AIB_STUDIO_TOKEN</code> 或{" "}
-                <code className="tabular-mono">--studio-token</code> 透传。
+              <span id="studio-auth-help" className="text-[11px] text-[var(--ink-muted)]">
+                CLI 端可通过环境变量 <code className="font-mono">AIB_STUDIO_TOKEN</code> 或{" "}
+                <code className="font-mono">--studio-token</code> 透传。
               </span>
               {error && (
-                <span id="studio-auth-error" role="alert" className="text-xs text-[var(--crimson)]">
+                <span id="studio-auth-error" role="alert" className="text-xs text-[var(--danger)]">
                   {error}
                 </span>
               )}
@@ -167,7 +170,7 @@ export function StudioAuthSheet({
             </div>
           </form>
 
-          <div role="status" aria-live="polite" className="text-xs text-[var(--emerald)] min-h-[1rem]">
+          <div role="status" aria-live="polite" className="text-xs text-[var(--nominal)] min-h-[1rem]">
             {statusMsg || ""}
           </div>
         </div>

@@ -37,7 +37,6 @@ import { BackendAuthHeadersEditor } from "../components/BackendAuthHeadersEditor
 import { ApiError, cn, copyTextWithFallback, fmtNum } from "../lib/utils";
 import { Button } from "../components/ui/button";
 import { cardClass } from "../components/ui/card";
-import { PageHeader } from "../components/ui/page-header";
 import { Input, Label } from "../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
 import { Switch } from "../components/ui/switch";
@@ -442,10 +441,8 @@ export function LaunchView({
 
   return (
     <div className="launch-view flex flex-col gap-5">
-      <PageHeader
-        title="发起测试"
-        titleId="launch-form-heading"
-      >
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <span id="launch-form-heading" className="sr-only">发起测试</span>
         <Button size="sm" className="jump-plan" onClick={() => {
           document.getElementById("execution-plan")?.focus();
           document.getElementById("execution-plan")?.scrollIntoView({ block: "nearest" });
@@ -463,7 +460,7 @@ export function LaunchView({
           <span>高级参数</span>
           {advCustomizedCount > 0 && <Badge tone="brand">{advCustomizedCount}</Badge>}
         </Button>
-      </PageHeader>
+      </div>
 
       {/* Reused Config Banner (S09: never auto-submits, never carries old credentials) */}
       {reusedFromJob && (
@@ -1876,7 +1873,7 @@ export function LaunchView({
         </div>
         <ExecutionPlan target={preset} plan={liveBuild} queueLength={queueLength}
           submitting={submitBusy} validating={validateBusy} onValidate={handleServerValidate}
-          validation={validateMsg} submitError={submitError} />
+          validation={validateMsg} submitError={submitError} onOpenImportResults={onOpenImportResults} />
       </form>
 
       {/* Right Slide-Over Drawer: Advanced Parameters */}

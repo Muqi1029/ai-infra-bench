@@ -22,6 +22,7 @@ import {
 } from "recharts";
 import type { CompareStat, ServiceSession, TrendGroup, TrendResponse } from "../types";
 import { fetchTrend } from "../lib/api";
+import { LATENCY_METRIC_META, type LatencyMetricKey } from "../lib/cliReport";
 import { cn, fmtNum, fmtTimestamp, shortId } from "../lib/utils";
 import { Button } from "../components/ui/button";
 import { Card, CardDescription, CardHeader, CardTitle } from "../components/ui/card";
@@ -29,6 +30,7 @@ import { EmptyState } from "../components/ui/empty-state";
 import { Input, Label } from "../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
 import { Badge } from "../components/ui/badge";
+import { SegmentedControl } from "../components/ui/primitives";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "../components/ui/sheet";
 import { PlotMetricsFrame } from "../components/PlotMetricsFrame";
 
@@ -105,12 +107,33 @@ export function TrendView({
   const [selectedIds, setSelectedIds] = React.useState<string[]>([]);
   const [baselineId, setBaselineId] = React.useState<string>("");
   const [statKey, setStatKey] = React.useState<CompareStat>("p95");
+  const [latencyMetric, setLatencyMetric] = React.useState<LatencyMetricKey>("ttft");
   const [maxDropPct, setMaxDropPct] = React.useState<string>("5");
   const [maxTtftPct, setMaxTtftPct] = React.useState<string>("15");
   const [maxAccDropPp, setMaxAccDropPp] = React.useState<string>("1");
   const [gpuPrice, setGpuPrice] = React.useState<string>("");
   const [currency, setCurrency] = React.useState<string>("CNY");
+  const [debouncedParams, setDebouncedParams] = React.useState({
+    maxDropPct: "5",
+    maxTtftPct: "15",
+    maxAccDropPp: "1",
+    gpuPrice: "",
+    currency: "CNY",
+  });
   const [activeGroupId, setActiveGroupId] = React.useState<string>("");
+
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedParams({
+        maxDropPct,
+        maxTtftPct,
+        maxAccDropPp,
+        gpuPrice,
+        currency,
+      });
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [maxDropPct, maxTtftPct, maxAccDropPp, gpuPrice, currency]);
 
   const [trendData, setTrendData] = React.useState<TrendResponse | null>(null);
   const [loading, setLoading] = React.useState(false);
@@ -191,11 +214,11 @@ export function TrendView({
             sort_by: "time",
             compare_mode: "both",
             stat: statKey,
-            max_throughput_drop_pct: parseOpt(maxDropPct),
-            max_ttft_increase_pct: parseOpt(maxTtftPct),
-            max_accuracy_drop_pp: parseOpt(maxAccDropPp),
-            gpu_price_per_hour: parseOpt(gpuPrice),
-            currency: currency.trim() || "CNY",
+            max_throughput_drop_pct: parseOpt(debouncedParams.maxDropPct),
+            max_ttft_increase_pct: parseOpt(debouncedParams.maxTtftPct),
+            max_accuracy_drop_pp: parseOpt(debouncedParams.maxAccDropPp),
+            gpu_price_per_hour: parseOpt(debouncedParams.gpuPrice),
+            currency: debouncedParams.currency.trim() || "CNY",
           },
           signal
         );
@@ -212,7 +235,7 @@ export function TrendView({
         setLoading(false);
       }
     },
-    [selectedIds, baselineId, statKey, maxDropPct, maxTtftPct, maxAccDropPp, gpuPrice, currency]
+    [selectedIds, baselineId, statKey, debouncedParams]
   );
 
   React.useEffect(() => {
@@ -245,21 +268,30 @@ export function TrendView({
         }
       }
     }
-    return (activeGroup.points || []).map((pt) => ({
-      label: pt.display_label || pt.version_label,
-      sessionId: pt.session_id || "",
-      tps: pt.metrics?.output_throughput_tps ?? null,
-      tpsPerGpu: pt.efficiency?.throughput_per_gpu_tps ?? null,
-      ttft: pt.metrics?.ttft_ms ?? null,
-      tpot: pt.metrics?.tpot_ms ?? null,
-      accuracy:
-        typeof pt.metrics?.accuracy === "number"
-          ? Number((pt.metrics.accuracy * 100).toFixed(2))
-          : pt.session_id
-          ? accBySession.get(pt.session_id) ?? null
-          : null,
-    }));
-  }, [activeGroup, accuracyGroup]);
+    return (activeGroup.points || []).map((pt) => {
+      const activeLatency =
+        latencyMetric === "ttft"
+          ? pt.metrics?.ttft_ms ?? null
+          : latencyMetric === "tpot"
+          ? pt.metrics?.tpot_ms ?? null
+          : latencyMetric === "itl"
+          ? pt.metrics?.itl_ms ?? null
+          : pt.metrics?.latency_ms ?? null;
+      return {
+        label: pt.display_label || pt.version_label,
+        sessionId: pt.session_id || "",
+        tps: pt.metrics?.output_throughput_tps ?? null,
+        tpsPerGpu: pt.efficiency?.throughput_per_gpu_tps ?? null,
+        activeLatency,
+        accuracy:
+          typeof pt.metrics?.accuracy === "number"
+            ? Number((pt.metrics.accuracy * 100).toFixed(2))
+            : pt.session_id
+            ? accBySession.get(pt.session_id) ?? null
+            : null,
+      };
+    });
+  }, [activeGroup, accuracyGroup, latencyMetric]);
 
   // Empty state
   if (!sessionsLoading && sessionsWithData.length === 0) {
@@ -682,51 +714,55 @@ export function TrendView({
               </div>
             </Card>
 
-            <Card className="p-4 flex flex-col gap-2">
-              <div className="flex items-center justify-between">
-                <h3 className="text-[13px] font-bold m-0 text-[var(--text)]">
-                  延迟（{statKey.toUpperCase()}）与准确率演进
+            <Card className="p-5 flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-display text-sm font-semibold m-0 text-[var(--ink)]">
+                  {LATENCY_METRIC_META[latencyMetric].label} ({statKey.toUpperCase()}) 与准确率演进
                 </h3>
-                <span className="text-[11px] text-[var(--text-muted)] tabular-mono">ms / %</span>
+                <SegmentedControl
+                  ariaLabel="趋势延迟指标"
+                  value={latencyMetric}
+                  onChange={setLatencyMetric}
+                  options={[
+                    { value: "ttft", label: "TTFT" },
+                    { value: "tpot", label: "TPOT" },
+                    { value: "itl", label: "ITL" },
+                    { value: "e2e", label: "E2E" },
+                  ]}
+                />
               </div>
               <div className="h-[250px] w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <LineChart data={chartPoints} margin={{ top: 8, right: 16, left: 0, bottom: 4 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                    <XAxis dataKey="label" tick={{ fontSize: 11, fill: "var(--text-muted)" }} />
-                    <YAxis yAxisId="ms" tick={{ fontSize: 11, fill: "var(--text-muted)" }} />
+                    <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" vertical={false} />
+                    <XAxis dataKey="label" tick={{ fontSize: 11, fill: "var(--ink-muted)" }} tickLine={false} axisLine={false} />
+                    <YAxis yAxisId="ms" tick={{ fontSize: 11, fill: "var(--ink-muted)" }} tickLine={false} axisLine={false} unit="ms" />
                     <YAxis
                       yAxisId="pct"
                       orientation="right"
                       domain={[0, 100]}
-                      tick={{ fontSize: 11, fill: "var(--text-muted)" }}
+                      tick={{ fontSize: 11, fill: "var(--ink-muted)" }}
+                      tickLine={false}
+                      axisLine={false}
+                      unit="%"
                     />
                     <Tooltip
                       contentStyle={{
                         backgroundColor: "var(--surface)",
                         border: "1px solid var(--border)",
-                        borderRadius: "8px",
+                        borderRadius: "10px",
                         fontSize: "12px",
+                        color: "var(--ink)",
                       }}
                     />
                     <Legend wrapperStyle={{ fontSize: "11px" }} />
                     <Line
                       yAxisId="ms"
                       type="monotone"
-                      dataKey="ttft"
-                      name="TTFT (ms)"
-                      stroke="var(--amber)"
-                      strokeWidth={2}
-                      dot={{ r: 3.5 }}
-                      connectNulls
-                    />
-                    <Line
-                      yAxisId="ms"
-                      type="monotone"
-                      dataKey="tpot"
-                      name="TPOT (ms)"
-                      stroke="var(--crimson)"
-                      strokeWidth={2}
+                      dataKey="activeLatency"
+                      name={`${LATENCY_METRIC_META[latencyMetric].shortLabel} ${statKey.toUpperCase()} (ms)`}
+                      stroke="var(--chart-secondary)"
+                      strokeWidth={2.2}
                       dot={{ r: 3.5 }}
                       connectNulls
                     />
@@ -735,9 +771,10 @@ export function TrendView({
                       type="monotone"
                       dataKey="accuracy"
                       name="准确率 (%)"
-                      stroke="var(--emerald)"
+                      stroke="var(--warning)"
                       strokeWidth={2}
-                      dot={{ r: 3.5 }}
+                      strokeDasharray="4 4"
+                      dot={{ r: 3 }}
                       connectNulls
                     />
                   </LineChart>
