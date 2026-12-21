@@ -30,6 +30,7 @@ import {
   type SessionQueryFilters,
 } from "./lib/api";
 import {
+  chooseLaunchPreset,
   createDefaultLaunchForm,
   hydrateFormFromJob,
   MANUAL_TARGET_VALUE,
@@ -47,10 +48,11 @@ import {
   PagedListController,
   type PagedLoadMode,
 } from "./lib/pagedQuery";
+import { appendPoint, applySession, launchTarget, LiveSnapshot } from "./lib/telemetry";
 import { useCompareState } from "./lib/useCompareState";
 import { Button } from "./components/ui/button";
 import { ConfirmDialog } from "./components/ui/sheet";
-import { AppHeader } from "./components/AppHeader";
+import { AppHeader, type NavItem } from "./components/AppHeader";
 import { CliSheet } from "./components/CliSheet";
 import { ImportResultsSheet } from "./components/ImportResultsSheet";
 import { JobConsoleSheet } from "./components/JobConsoleSheet";
@@ -61,6 +63,12 @@ import { LaunchView } from "./views/LaunchView";
 import { HistoryView } from "./views/HistoryView";
 import { CompareView } from "./views/CompareView";
 import { TrendView } from "./views/TrendView";
+
+function updateRecentJob(jobs: JobRecord[], next: JobRecord) {
+  return jobs.some((job) => job.job_id === next.job_id)
+    ? jobs.map((job) => job.job_id === next.job_id ? { ...job, ...next } : job)
+    : [next, ...jobs];
+}
 
 export function App() {
   const initialUrl = React.useMemo(() => {
@@ -80,8 +88,8 @@ export function App() {
 
   // Platform & SSE state
   const [info, setInfo] = React.useState<PlatformInfo>({});
-  const [sseState, setSseState] = React.useState<"connected" | "reconnecting" | "disconnected">(
-    "connected"
+  const [sseState, setSseState] = React.useState<"connected" | "reconnecting" | "disconnected" | "connecting">(
+    "connecting"
   );
 
   // Targets state
@@ -104,6 +112,8 @@ export function App() {
 
   // Jobs state (server-side filtered & cursor-paginated; logs loaded on demand in console drawer!)
   const [jobs, setJobs] = React.useState<JobRecord[]>([]);
+  // Keep global progress and the launch queue independent of history filters.
+  const [recentJobs, setRecentJobs] = React.useState<JobRecord[]>([]);
   const [jobFilters, setJobFiltersState] = React.useState<JobQueryFilters>({});
   const jobFiltersRef = React.useRef<JobQueryFilters>({});
   const [jobsCursor, setJobsCursor] = React.useState<string | null>(null);
@@ -146,6 +156,7 @@ export function App() {
   const [jobConsoleOpen, setJobConsoleOpen] = React.useState(Boolean(initialUrl.job));
   const [selectedJobId, setSelectedJobId] = React.useState<string | null>(initialUrl.job);
   const [inspectedJobDetail, setInspectedJobDetail] = React.useState<JobRecord | null>(null);
+  const detailRequest = React.useRef<AbortController | null>(null);
   const [inspectedJobError, setInspectedJobError] = React.useState<string | null>(null);
 
   const [confirmState, setConfirmState] = React.useState<{
@@ -304,32 +315,62 @@ export function App() {
     setInfo(res);
   }, []);
 
-  const loadLiveTargets = React.useCallback(async () => {
-    setTargetsLoading(true);
-    try {
-      const res = await fetchLiveTargets();
-      const list = res.targets || [];
-      setTargets(list);
-      setTargetsError(null);
-      setFocusedTarget((prev) =>
-        prev && list.some((t) => t.label === prev) ? prev : list[0]?.label || null
-      );
-      setLaunchPreset((prev) => {
-        if (prev.baseUrl || prev.onlineTarget !== MANUAL_TARGET_VALUE || !list.length) return prev;
-        const first = list[0];
-        return {
-          onlineTarget: first.label,
-          baseUrl: first.base_url.startsWith("push://") ? "" : first.base_url,
-          sessionName: first.session_name || "",
-          model: first.model || first.labels?.model || first.server_info?.model || "",
-          revision: first.revision || first.labels?.revision || "",
-        };
-      });
-    } catch (err: any) {
-      setTargetsError(err?.message || "无法连接 Studio 服务");
-    } finally {
-      setTargetsLoading(false);
+  const presetTouched = React.useRef(false);
+  const liveRequest = React.useRef<{
+    controller: AbortController;
+    promise: Promise<LiveTarget[] | undefined>;
+    updates: LiveSnapshot;
+    refreshAgain: boolean;
+  } | null>(null);
+  const loadedTargets = React.useRef<LiveTarget[]>([]);
+  const loadLiveTargets = React.useCallback((changed = false) => {
+    // A successful /register and its target_changed event normally arrive
+    // together. Share their snapshot and queue at most one subsequent fetch.
+    const pending = liveRequest.current;
+    if (pending && !pending.controller.signal.aborted) {
+      if (changed) pending.refreshAgain = true;
+      return pending.promise;
     }
+    const controller = new AbortController();
+    const updates = new LiveSnapshot();
+    const refresh = async () => {
+      setTargetsLoading(true);
+      try {
+        let list: LiveTarget[];
+        do {
+          if (liveRequest.current) liveRequest.current.refreshAgain = false;
+          updates.sessions.clear();
+          updates.points.clear();
+          const res = await fetchLiveTargets({}, controller.signal);
+          if (controller.signal.aborted) return;
+          const receivedAt = Date.now();
+          list = (res.targets || []).map((target) => updates.merge(target, receivedAt));
+        } while (liveRequest.current?.refreshAgain);
+        loadedTargets.current = list;
+        setTargets(list);
+        setTargetsError(null);
+        const first = list.find((target) => target.inference_reachable === true) || list[0];
+        setFocusedTarget((prev) =>
+          prev && list.some((t) => t.label === prev) ? prev : first?.label || null
+        );
+        if (first && !presetTouched.current) {
+          setLaunchPreset((prev) => launchTarget(list.find((t) => t.label === prev.onlineTarget) || first));
+        }
+        return list;
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setTargetsError(err instanceof Error ? err.message : "无法连接 Studio 服务");
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          liveRequest.current = null;
+          setTargetsLoading(false);
+        }
+      }
+    };
+    const promise = refresh();
+    liveRequest.current = { controller, updates, promise, refreshAgain: false };
+    return promise;
   }, []);
 
   const sessionsCtrlRef = React.useRef<PagedListController<ServiceSession, SessionQueryFilters> | null>(
@@ -405,6 +446,7 @@ export function App() {
       getId: (j) => j.job_id,
       onStateChange: (st) => {
         setJobs(st.items);
+        if (st.queryKey === "{}" && !st.loading && !st.error) setRecentJobs(st.items);
         setJobsCursor(st.cursor);
         setJobsHasMore(st.hasMore);
         setJobsLoading(st.loading);
@@ -511,25 +553,28 @@ export function App() {
 
   // Fetch full job details & logs ONLY when console drawer is open (S02/S12 data minimization!)
   const loadInspectedJobDetail = React.useCallback(async (jobId: string | null) => {
+    detailRequest.current?.abort();
     if (!jobId) {
       setInspectedJobDetail(null);
       setInspectedJobError(null);
       return;
     }
+    const controller = new AbortController();
+    detailRequest.current = controller;
     setInspectedJobError(null);
     try {
-      const detail = await fetchJobDetail(jobId);
-      setInspectedJobDetail(detail);
+      const detail = await fetchJobDetail(jobId, controller.signal);
+      if (!controller.signal.aborted) setInspectedJobDetail(detail);
     } catch (err: any) {
+      if (controller.signal.aborted) return;
       setInspectedJobDetail(null);
       setInspectedJobError(err?.message || "无法加载任务详情");
     }
   }, []);
 
   React.useEffect(() => {
-    if (jobConsoleOpen && selectedJobId) {
-      loadInspectedJobDetail(selectedJobId);
-    }
+    loadInspectedJobDetail(jobConsoleOpen ? selectedJobId : null);
+    return () => detailRequest.current?.abort();
   }, [jobConsoleOpen, selectedJobId, loadInspectedJobDetail]);
 
   // Coalesced refresh helper (S08/S12: merges bursts of SSE events)
@@ -603,41 +648,53 @@ export function App() {
         const msg = JSON.parse(e.data);
         const d = msg.data || {};
         if (!d.target || !d.point) return;
-        setTargets((prev) => {
-          const idx = prev.findIndex((x) => x.label === d.target);
-          if (idx < 0) {
-            loadLiveTargets().catch(() => {});
-            return prev;
-          }
-          const next = [...prev];
-          const cur = next[idx];
-          next[idx] = {
-            ...cur,
-            latest: d.point,
-            last_sample_at: d.point.ts ?? cur.last_sample_at,
-            telemetry_age_s: 0,
-            telemetry_freshness: "fresh",
-            series: [...(cur.series || []).slice(-59), d.point],
-          };
-          return next;
-        });
+        const now = Date.now();
+        if (!loadedTargets.current.some((target) => target.label === d.target)) {
+          loadLiveTargets();
+        }
+        liveRequest.current?.updates.points.set(d.target, { point: d.point, receivedAt: now });
+        setTargets((prev) => prev.map((target) =>
+          target.label === d.target ? appendPoint(target, d.point, now) : target
+        ));
       } catch (_) {}
     });
 
     es.addEventListener("target_changed", () => {
-      loadLiveTargets().catch(() => {});
+      loadLiveTargets(true);
       scheduleCoalescedSessionRefresh();
     });
 
     // S08: handle session_updated SSE event!
-    es.addEventListener("session_updated", () => {
+    es.addEventListener("session_updated", (event: MessageEvent) => {
+      // Registration probes finish asynchronously. Reflect their result in
+      // the same row without waiting for a page reload or resetting the chart.
+      try {
+        const session: ServiceSession = JSON.parse(event.data).data;
+        if (session?.server_info && session.session_id) {
+          liveRequest.current?.updates.sessions.set(session.session_id, session);
+          setTargets((prev) => prev.map((target) => applySession(target, session)));
+          // Fill in asynchronously discovered metadata without replacing a draft.
+          const target = loadedTargets.current.find((item) => item.session_id === session.session_id);
+          if (target) {
+            const next = launchTarget(applySession(target, session));
+            setLaunchPreset((prev) => {
+              if (prev.onlineTarget !== next.onlineTarget || prev.baseUrl !== next.baseUrl) return prev;
+              if ((prev.model || !next.model) && (prev.revision || !next.revision)) return prev;
+              return { ...prev, model: prev.model || next.model, revision: prev.revision || next.revision };
+            });
+          }
+        }
+      } catch { /* Summary-only events still refresh the session list. */ }
       scheduleCoalescedSessionRefresh();
     });
 
     es.addEventListener("job_updated", (e: MessageEvent) => {
       try {
         const job: JobRecord = JSON.parse(e.data).data;
-        if (!job) return;
+        if (!job?.job_id) return;
+        if (canonicalQueryKey(jobFiltersRef.current) !== "{}") {
+          setRecentJobs((prev) => updateRecentJob(prev, job));
+        }
         jobsCtrlRef.current?.updateItems((prev) => {
           const idx = prev.findIndex((j) => j.job_id === job.job_id);
           if (idx >= 0) {
@@ -652,7 +709,7 @@ export function App() {
           return prev;
         });
         if (inspectedRef.current.open && inspectedRef.current.id === job.job_id) {
-          setInspectedJobDetail((prev) => (prev ? { ...prev, ...job } : job));
+          setInspectedJobDetail((prev) => prev?.job_id === job.job_id ? { ...prev, ...job } : job);
         }
         if (job.status === "succeeded" || job.status === "failed" || job.status === "cancelled") {
           scheduleCoalescedSessionRefresh();
@@ -670,7 +727,11 @@ export function App() {
         const d = JSON.parse(e.data).data || {};
         if (!d.job_id) return;
         jobsCtrlRef.current?.updateItems((prev) => prev.filter((j) => j.job_id !== d.job_id));
-        setSelectedJobId((prev) => (prev === d.job_id ? null : prev));
+        setRecentJobs((prev) => prev.filter((job) => job.job_id !== d.job_id));
+        if (inspectedRef.current.id === d.job_id) {
+          setJobConsoleOpen(false);
+          setSelectedJobId(null);
+        }
         setBaselineJobId((prev) => (prev === d.job_id ? null : prev));
         setCandidateJobId((prev) => (prev === d.job_id ? null : prev));
         scheduleCoalescedSessionRefresh();
@@ -681,6 +742,7 @@ export function App() {
       if (sessionRefreshTimerRef.current !== null) {
         window.clearTimeout(sessionRefreshTimerRef.current);
       }
+      liveRequest.current?.controller.abort();
       es.close();
     };
   }, [
@@ -694,11 +756,14 @@ export function App() {
   ]);
 
   const activeJob = React.useMemo(
-    () => jobs.find((j) => j.status === "running" || j.status === "queued") || null,
-    [jobs]
+    () => recentJobs.find((j) => j.status === "running") || recentJobs.find((j) => j.status === "queued") || null,
+    [recentJobs]
   );
 
-  const inspectedJob = inspectedJobDetail || jobs.find((j) => j.job_id === selectedJobId) || jobs[0] || null;
+  const inspectedJob = inspectedJobDetail?.job_id === selectedJobId
+    ? inspectedJobDetail
+    : jobs.find((job) => job.job_id === selectedJobId) ||
+      recentJobs.find((job) => job.job_id === selectedJobId) || null;
 
   const handleRefreshAll = async () => {
     await Promise.allSettled([
@@ -713,20 +778,23 @@ export function App() {
     }
   };
 
-  const handleJumpToBench = (label: string) => {
-    const found = targets.find((t) => t.label === label);
-    if (found) {
-      setFocusedTarget(label);
-      // S07: Push-only target clears baseUrl instead of reusing prior target URL!
-      const isPushOnly = found.base_url.startsWith("push://");
-      setLaunchPreset({
-        onlineTarget: label,
-        baseUrl: isPushOnly ? "" : found.base_url,
-        sessionName: found.session_name || "",
-        model: found.model || found.labels?.model || found.server_info?.model || "",
-        revision: found.revision || found.labels?.revision || "",
-      });
+  const choosePreset = (next: LaunchTargetPreset) => {
+    presetTouched.current = true;
+    if (next.baseUrl.trim().replace(/\/+$/, "") !== launchPreset.baseUrl.trim().replace(/\/+$/, "")) {
+      setLaunchForm((prev) => prev.apiKey || prev.customHeaders.length
+        ? { ...prev, apiKey: "", customHeaders: [] } : prev);
     }
+    if (next.onlineTarget !== MANUAL_TARGET_VALUE) setFocusedTarget(next.onlineTarget);
+    setLaunchPreset(next);
+  };
+
+  const selectTarget = (label: string) => {
+    const target = targets.find((item) => item.label === label);
+    if (target) choosePreset(launchTarget(target));
+  };
+
+  const handleJumpToBench = (label: string) => {
+    selectTarget(label);
     setView("launch");
   };
 
@@ -752,6 +820,7 @@ export function App() {
       confirmLabel: "永久删除历史",
       action: async () => {
         await deleteSessionById(s.session_id);
+        setRecentJobs((prev) => prev.filter((job) => job.session_id !== s.session_id));
         setPinnedSessionsById((prev) => {
           if (!prev[s.session_id]) return prev;
           const next = { ...prev };
@@ -782,6 +851,7 @@ export function App() {
       confirmLabel: "永久删除任务",
       action: async () => {
         await deleteJobById(j.job_id);
+        setRecentJobs((prev) => prev.filter((job) => job.job_id !== j.job_id));
         jobsCtrlRef.current?.updateItems((prev) => prev.filter((item) => item.job_id !== j.job_id));
         if (selectedJobId === j.job_id) {
           setSelectedJobId(null);
@@ -799,55 +869,70 @@ export function App() {
     });
   };
 
-  const handleCancelJob = async (jobId: string) => {
-    const updated = await cancelJobById(jobId);
-    jobsCtrlRef.current?.updateItems((prev) =>
-      prev.map((j) => (j.job_id === jobId ? { ...j, ...updated } : j))
-    );
-    if (selectedJobId === jobId) {
-      setInspectedJobDetail(updated);
-    }
+  const requestCancelJob = (jobId: string) => {
+    const job = jobs.find((item) => item.job_id === jobId) || inspectedJob;
+    setConfirmState({
+      open: true,
+      title: `取消任务「${job?.name || jobId}」？`,
+      description: "取消后将停止排队或中断执行，无法继续本次测试。",
+      confirmLabel: "确认取消任务",
+      action: async () => {
+        const updated = await cancelJobById(jobId);
+        const update = (prev: JobRecord[]) =>
+          prev.map((j) => j.job_id === jobId ? { ...j, ...updated } : j);
+        jobsCtrlRef.current?.updateItems(update);
+        setRecentJobs(update);
+        if (inspectedRef.current.open && inspectedRef.current.id === jobId) {
+          setInspectedJobDetail(updated);
+        }
+      },
+    });
   };
 
   const handleReuseJobConfig = async (jobId: string) => {
     const detail = await fetchJobDetail(jobId);
     const hydrated = hydrateFormFromJob(detail.job_type, detail.effective_params || detail.params);
+    presetTouched.current = true;
     setLaunchForm(hydrated);
-    setLaunchPreset((prev) => ({
-      ...prev,
+    setLaunchPreset({
       onlineTarget: MANUAL_TARGET_VALUE,
-      baseUrl: detail.base_url && !detail.base_url.startsWith("push://") ? detail.base_url : prev.baseUrl,
-      model: detail.model || prev.model,
-      revision: detail.revision || prev.revision,
-    }));
+      baseUrl: detail.base_url && !detail.base_url.startsWith("push://") ? detail.base_url : "",
+      model: detail.model || "",
+      revision: detail.revision || "",
+      sessionName: detail.session_name || "",
+    });
     setReusedFromJob(detail);
     setView("launch");
   };
 
-  const navItems: Array<{
-    id: ViewId;
-    label: string;
-    icon: React.ComponentType<any>;
-    count?: number;
-  }> = [
-    { id: "monitor", label: "服务监控", icon: Activity, count: targets.length },
+  const navItems: NavItem[] = [
+    { id: "monitor", label: "服务监控", icon: Activity, count: targets.length || undefined },
     { id: "launch", label: "发起测试", icon: Play },
-    { id: "history", label: "任务与历史", icon: History, count: jobs.length },
-    { id: "compare", label: "版本对比", icon: GitCompareArrows, count: sessions.length },
+    { id: "history", label: "任务与历史", icon: History },
+    { id: "compare", label: "版本对比", icon: GitCompareArrows },
     { id: "trend", label: "优化进度", icon: TrendingUp },
   ];
 
-  const sseLabel =
-    sseState === "connected" ? "实时在线" : sseState === "reconnecting" ? "断线重连中" : "已断开";
+  const workspaceRef = React.useRef<HTMLElement>(null);
+  const previousView = React.useRef(view);
+  React.useLayoutEffect(() => {
+    const title = navItems.find((item) => item.id === view)?.label;
+    document.title = `${title} · AI Infra Bench Studio`;
+    if (previousView.current !== view) {
+      previousView.current = view;
+      window.scrollTo({ top: 0, behavior: "instant" });
+      workspaceRef.current?.focus({ preventScroll: true });
+    }
+  }, [view]);
 
   return (
-    <div className="min-h-screen flex flex-col bg-[var(--bg)] text-[var(--text)]">
+    <div className="studio-shell">
       <AppHeader
         view={view}
         items={navItems}
         sseState={sseState}
         activeJob={activeJob}
-        jobs={jobs}
+        jobs={recentJobs}
         grafanaBaseUrl={grafanaBaseUrl}
         renderedDark={renderedDark}
         authEnabled={Boolean(info.capabilities?.auth_enabled)}
@@ -860,19 +945,20 @@ export function App() {
         }}
         onRefresh={handleRefreshAll}
         onToggleTheme={toggleTheme}
+        onOpenCliSheet={() => setCliSheetOpen(true)}
       />
 
       {/* Main Work Canvas */}
-      <main className="w-full flex-1 mx-auto max-w-[1480px] px-4 py-5 sm:px-6">
+      <main id="workspace" className="studio-workspace" tabIndex={-1} ref={workspaceRef}>
 
-        {sseState !== "connected" && (
+        {(sseState === "reconnecting" || sseState === "disconnected") && (
           <div
             role="status"
             className="mb-4 rounded-[10px] border border-[var(--amber)] bg-[var(--amber-soft)] px-4 py-2 text-xs text-[var(--amber)] flex flex-wrap items-center justify-between gap-2"
           >
-            <span>实时事件流连接中断（{sseLabel}），恢复后将自动同步最新任务与对比快照。</span>
+            <span>{sseState === "reconnecting" ? "正在重新连接，恢复后会自动更新数据。" : "实时连接已断开，可手动同步数据。"}</span>
             <Button variant="secondary" size="sm" onClick={handleRefreshAll}>
-              立即手动同步
+              同步数据
             </Button>
           </div>
         )}
@@ -884,13 +970,15 @@ export function App() {
             error={targetsError}
             onRetry={() => loadLiveTargets().catch(() => {})}
             focusedTarget={focusedTarget}
-            onSelectTarget={setFocusedTarget}
+            onSelectTarget={selectTarget}
             onJumpToBench={handleJumpToBench}
             onRequestDeregister={handleRequestDeregister}
             onRegisterManual={async (url, labels, revision, apiKey, headers) => {
-              await registerTarget(url, labels, revision, apiKey, headers);
-              await loadLiveTargets();
-              await loadSessions("refresh_head");
+              const result = await registerTarget(url, labels, revision, apiKey, headers);
+              const label = result.added?.[0]?.label || result.existing?.[0]?.label;
+              const [list] = await Promise.all([loadLiveTargets(), loadSessions("refresh_head").catch(() => {})]);
+              const registered = list?.find((item) => item.label === label);
+              if (registered) choosePreset(launchTarget(registered));
             }}
             onOpenCliSheet={() => setCliSheetOpen(true)}
             grafanaBaseUrl={grafanaBaseUrl}
@@ -901,16 +989,17 @@ export function App() {
           <LaunchView
             targets={targets}
             sessions={sessions}
-            jobs={jobs}
+            jobs={recentJobs}
             platformInfo={info}
             preset={launchPreset}
-            onPresetChange={setLaunchPreset}
+            onPresetChange={choosePreset}
             form={launchForm}
             onFormChange={setLaunchForm}
             reusedFromJob={reusedFromJob}
             onClearReusedBanner={() => setReusedFromJob(null)}
             onJobCreated={async (job) => {
               setSelectedJobId(job.job_id);
+              setRecentJobs((prev) => updateRecentJob(prev, job));
               if (canonicalQueryKey(jobFiltersRef.current) === "{}") {
                 jobsCtrlRef.current?.updateItems((prev) => [
                   job,
@@ -979,7 +1068,7 @@ export function App() {
               setSelectedJobId(jobId);
               setJobConsoleOpen(true);
             }}
-            onCancelJob={handleCancelJob}
+            onCancelJob={requestCancelJob}
             onSelectJobAsBase={(job) => {
               selectBaseWithJob(job.session_id, job.job_id);
               const isEvalOnly =
@@ -1012,16 +1101,11 @@ export function App() {
             onDeleteJob={handleRequestDeleteJob}
             onSelectAsBase={(sid, sessObj) => {
               rememberSession(sessObj);
-              setBaseSessionId(sid);
-              setBaselineJobId(null);
-              setMissingRecordNotice(null);
-              setView("compare");
+              selectBaseWithJob(sid, null);
             }}
             onSelectAsCand={(sid, sessObj) => {
               rememberSession(sessObj);
-              setCandSessionId(sid);
-              setCandidateJobId(null);
-              setMissingRecordNotice(null);
+              selectCandWithJob(sid, null);
               setView("compare");
             }}
             onPinBaseline={async (sid) => {
@@ -1054,7 +1138,10 @@ export function App() {
         {view === "compare" && (
           <CompareView
             sessions={sessions}
-            sessionsHasMore={sessionsHasMore}
+            sessionsHasMore={sessionsHasMore || canonicalQueryKey(sessionFilters) !== "{}"}
+            sessionsLoading={sessionsLoading}
+            sessionsError={sessionsError}
+            onReloadSessions={() => loadSessions("replace").catch(() => {})}
             selectedBaseSession={selectedBaseSession}
             selectedCandSession={selectedCandSession}
             onRememberSession={rememberSession}
@@ -1096,7 +1183,15 @@ export function App() {
               setUrlEvalChange(chg);
             }}
             initialEvalInspect={initialEvalInspect}
-            onJumpToLaunch={() => setView("launch")}
+            onJumpToLaunch={(preset) => {
+              if (preset) {
+                const session = selectedCandSession || selectedBaseSession;
+                const target = targets.find((item) => item.session_id === session?.session_id);
+                if (session && target) selectTarget(target.label);
+                setLaunchForm((prev) => chooseLaunchPreset(prev, preset));
+              }
+              setView("launch");
+            }}
           />
         )}
 
@@ -1166,8 +1261,9 @@ export function App() {
         jobs={jobs}
         inspectedJob={inspectedJob}
         inspectedJobError={inspectedJobError}
+        onRetry={() => loadInspectedJobDetail(selectedJobId)}
         onSelectJob={setSelectedJobId}
-        onCancelJob={handleCancelJob}
+        onCancelJob={requestCancelJob}
         onSelectAsBase={(job) => {
           selectBaseWithJob(job.session_id, job.job_id);
           const isEvalOnly =

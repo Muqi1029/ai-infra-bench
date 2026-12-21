@@ -43,6 +43,8 @@ export interface TelemetryPoint {
 }
 
 export interface LiveTarget {
+  /** Local snapshot receipt time in ms, never sent to the server. */
+  receivedAt?: number;
   label: string;
   base_url: string;
   metrics_url?: string;
@@ -533,6 +535,7 @@ export interface JobRecord {
   eval_summary?: JobEvalSummaryItem[];
   peak_output_tps?: number | null;
   logs_text?: string;
+  logs_truncated_in_event?: boolean;
   has_logs?: boolean;
   error_message?: string | null;
   created_at?: number;

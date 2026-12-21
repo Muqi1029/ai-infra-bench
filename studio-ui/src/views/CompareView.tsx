@@ -1,21 +1,15 @@
 import * as React from "react";
 import {
   AlertTriangle,
-  ArrowDownRight,
-  ArrowLeftRight,
   ArrowRight,
-  ArrowUpRight,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Download,
   GitCompareArrows,
   Link2,
-  Pin,
   Play,
   Search,
-  X,
   XCircle,
 } from "lucide-react";
 import {
@@ -35,9 +29,7 @@ import {
   type CompareRuleKey,
   type CompareRules,
   type CompareStat,
-  type JobRecord,
   type MatchedLoadPoint,
-  type MetricDelta,
   type PlatformInfo,
   type RunRequestDetailResponse,
   type RunRequestEvent,
@@ -47,15 +39,20 @@ import {
 import { formatRuleNumber, type CompareTabId } from "../lib/urlState";
 import {
   buildCompareExportUrl,
-  fetchJobs,
   fetchRunRequestDetail,
   fetchRunRequests,
   fetchSessions,
 } from "../lib/api";
 import { PagedListController } from "../lib/pagedQuery";
-import { cn, copyTextWithFallback, fmtNum, fmtPct, fmtTimestamp, formatDirectionLabel, shortId } from "../lib/utils";
+import { cn, fmtNum, fmtPct, shortId } from "../lib/utils";
+import { PerformanceMetrics, PerformancePeaks } from "../components/PerformanceMetrics";
+import { VersionPicker } from "../components/VersionPicker";
+import { ViewToggle } from "../components/ui/view-toggle";
+import { CopyButton } from "../components/ui/copy-button";
+import { RowActions } from "../components/ui/row-actions";
 import { Button } from "../components/ui/button";
-import { Card, CardHeader, CardTitle } from "../components/ui/card";
+import { Card } from "../components/ui/card";
+import { PageHeader } from "../components/ui/page-header";
 import { EmptyState } from "../components/ui/empty-state";
 import { Input, Label } from "../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
@@ -72,29 +69,7 @@ import { CorrectnessTab } from "./CorrectnessTab";
 import { PlotMetricsFrame } from "../components/PlotMetricsFrame";
 import { ReleaseReadinessCard } from "../components/ReleaseReadinessCard";
 
-const AUTO_JOB_VALUE = "__auto__";
-const NO_CAND_VALUE = "__none__";
 const ALL_SCOPES_VALUE = "__all__";
-
-function formatJobOption(j: JobRecord): string {
-  const runs = j.run_ids?.length ?? 0;
-  const evals = j.eval_ids?.length ?? 0;
-  const evalTag =
-    j.eval_summary && j.eval_summary.length > 0
-      ? j.eval_summary
-          .slice(0, 2)
-          .map((e) =>
-            e.correct_rate != null
-              ? `${e.suite_name} ${fmtNum(e.correct_rate * 100, 1)}%`
-              : e.suite_name
-          )
-          .join(", ")
-      : null;
-  const tpsTag =
-    !evalTag && j.peak_output_tps != null ? `${fmtNum(j.peak_output_tps, 1)} tok/s` : null;
-  const out = evalTag || tpsTag || (runs > 0 || evals > 0 ? `${runs}B/${evals}E` : j.status);
-  return `${shortId(j.job_id, 18)} · ${j.job_type} · ${out} · ${fmtTimestamp(j.created_at)}`;
-}
 
 const RULE_EDITOR_FIELDS: Array<{
   key: CompareRuleKey;
@@ -115,6 +90,9 @@ const RULE_EDITOR_FIELDS: Array<{
 interface CompareViewProps {
   sessions: ServiceSession[];
   sessionsHasMore: boolean;
+  sessionsLoading?: boolean;
+  sessionsError?: string | null;
+  onReloadSessions?: () => void;
   selectedBaseSession: ServiceSession | null;
   selectedCandSession: ServiceSession | null;
   onRememberSession: (session: ServiceSession) => void;
@@ -152,12 +130,15 @@ interface CompareViewProps {
     change?: string;
     key: number;
   } | null;
-  onJumpToLaunch: () => void;
+  onJumpToLaunch: (preset?: "correctness") => void;
 }
 
 export function CompareView({
   sessions,
   sessionsHasMore,
+  sessionsLoading,
+  sessionsError,
+  onReloadSessions,
   selectedBaseSession,
   selectedCandSession,
   onRememberSession,
@@ -194,8 +175,6 @@ export function CompareView({
 }: CompareViewProps) {
   // ALL hooks declared unconditionally at top (fixes S04 conditional useMemo bug!)
   const [sessionSearch, setSessionSearch] = React.useState("");
-  const [pinBusy, setPinBusy] = React.useState(false);
-  const [copiedLink, setCopiedLink] = React.useState(false);
   const [showConfigDiffs, setShowConfigDiffs] = React.useState(false);
   const [showRulesPanel, setShowRulesPanel] = React.useState(false);
   const [ruleDraft, setRuleDraft] = React.useState<Record<string, string>>({});
@@ -248,46 +227,6 @@ export function CompareView({
     setRuleFormError(null);
     onRulesChange(next);
   };
-
-  // F08: Load selectable jobs for baseline & candidate sessions so same-session A/B job comparison works directly in UI!
-  const [baseSessionJobs, setBaseSessionJobs] = React.useState<JobRecord[]>([]);
-  const [candSessionJobs, setCandSessionJobs] = React.useState<JobRecord[]>([]);
-
-  React.useEffect(() => {
-    if (!baseSessionId) {
-      setBaseSessionJobs([]);
-      return;
-    }
-    const ctrl = new AbortController();
-    fetchJobs({ session_id: baseSessionId, limit: 100 }, ctrl.signal)
-      .then((res) => {
-        if (!ctrl.signal.aborted) setBaseSessionJobs(res.jobs || []);
-      })
-      .catch(() => {
-        if (!ctrl.signal.aborted) setBaseSessionJobs([]);
-      });
-    return () => ctrl.abort();
-  }, [baseSessionId]);
-
-  React.useEffect(() => {
-    if (!candSessionId) {
-      setCandSessionJobs([]);
-      return;
-    }
-    if (candSessionId === baseSessionId) {
-      setCandSessionJobs(baseSessionJobs);
-      return;
-    }
-    const ctrl = new AbortController();
-    fetchJobs({ session_id: candSessionId, limit: 100 }, ctrl.signal)
-      .then((res) => {
-        if (!ctrl.signal.aborted) setCandSessionJobs(res.jobs || []);
-      })
-      .catch(() => {
-        if (!ctrl.signal.aborted) setCandSessionJobs([]);
-      });
-    return () => ctrl.abort();
-  }, [candSessionId, baseSessionId, baseSessionJobs]);
 
   // R11 + F09: Race-condition-safe server-side session search so stale append responses never pollute new queries
   const [remoteSessions, setRemoteSessions] = React.useState<ServiceSession[]>([]);
@@ -451,9 +390,21 @@ export function CompareView({
   const [selectedReqDetail, setSelectedReqDetail] = React.useState<RunRequestDetailResponse | null>(null);
   const drillLimit = 25;
 
+  const sameSession = Boolean(baseSessionId && baseSessionId === candSessionId);
+  const singleExecution = Boolean(
+    !baseSessionId || !candSessionId ||
+    (compareData
+      ? compareData.single_execution ?? compareData.comparison_mode === "single"
+      : sameSession && (!baselineJobId || !candidateJobId || baselineJobId === candidateJobId))
+  );
+
   const availableDrillRuns = React.useMemo(() => {
     if (!activePoint) return [] as Array<{ runId: string; label: string }>;
     const out: Array<{ runId: string; label: string }> = [];
+    if (singleExecution) {
+      const ids = activePoint.candidate_run_ids?.length ? activePoint.candidate_run_ids : activePoint.baseline_run_ids;
+      return (ids || []).map((runId, i) => ({ runId, label: `R${i + 1} (${shortId(runId)})` }));
+    }
     (activePoint.candidate_run_ids || []).forEach((id, idx) => {
       if (id) out.push({ runId: id, label: `候选 B · R${idx + 1} (${shortId(id, 14)})` });
     });
@@ -461,7 +412,17 @@ export function CompareView({
       if (id) out.push({ runId: id, label: `基线 A · R${idx + 1} (${shortId(id, 14)})` });
     });
     return out;
-  }, [activePoint]);
+  }, [activePoint, singleExecution]);
+
+  const requestsController = React.useRef<AbortController | null>(null);
+  const detailController = React.useRef<AbortController | null>(null);
+  React.useEffect(() => {
+    if (!drillOpen) return;
+    return () => {
+      requestsController.current?.abort();
+      detailController.current?.abort();
+    };
+  }, [drillOpen]);
 
   const loadDrillList = React.useCallback(
     async (
@@ -478,6 +439,11 @@ export function CompareView({
       const effCache = opts?.cacheStatus ?? drillCacheFilter;
       const effSucc = opts?.success ?? drillSuccessFilter;
       const effOff = opts?.offset ?? drillOffset;
+      requestsController.current?.abort();
+      detailController.current?.abort();
+      const controller = new AbortController();
+      requestsController.current = controller;
+      setDetailLoading(false);
       setDrillLoading(true);
       setDrillError(null);
       try {
@@ -488,13 +454,14 @@ export function CompareView({
           limit: drillLimit,
           cache_status: effCache,
           success: effSucc,
-        });
-        setDrillListData(res);
+        }, controller.signal);
+        if (!controller.signal.aborted) setDrillListData(res);
       } catch (e: any) {
+        if (controller.signal.aborted) return;
         setDrillError(e?.message || "加载慢请求明细失败");
         setDrillListData(null);
       } finally {
-        setDrillLoading(false);
+        if (!controller.signal.aborted) setDrillLoading(false);
       }
     },
     [drillSortBy, drillCacheFilter, drillSuccessFilter, drillOffset]
@@ -520,17 +487,22 @@ export function CompareView({
   );
 
   const openRequestDetail = React.useCallback(async (runId: string, reqId: string) => {
+    detailController.current?.abort();
+    const controller = new AbortController();
+    detailController.current = controller;
     setSelectedReqId(reqId);
+    setSelectedReqDetail(null);
     setDetailLoading(true);
     setDetailError(null);
     try {
-      const detail = await fetchRunRequestDetail(runId, reqId);
-      setSelectedReqDetail(detail);
+      const detail = await fetchRunRequestDetail(runId, reqId, controller.signal);
+      if (!controller.signal.aborted) setSelectedReqDetail(detail);
     } catch (e: any) {
+      if (controller.signal.aborted) return;
       setDetailError(e?.message || "加载单请求时间线失败");
       setSelectedReqDetail(null);
     } finally {
-      setDetailLoading(false);
+      if (!controller.signal.aborted) setDetailLoading(false);
     }
   }, []);
 
@@ -557,227 +529,72 @@ export function CompareView({
     [correctnessItems]
   );
 
-  const handlePin = async () => {
-    setPinBusy(true);
-    try {
-      await onPinBaseline();
-    } finally {
-      setPinBusy(false);
-    }
-  };
-
-  const handleCopyShareLink = () => {
-    void copyTextWithFallback(window.location.href).then((ok) => {
-      if (ok) {
-        setCopiedLink(true);
-        setTimeout(() => setCopiedLink(false), 1500);
-      }
-    });
-  };
-
-  const formatSessionOption = (s: ServiceSession) => {
-    const modelOrName = s.model || s.name || shortId(s.session_id, 12);
-    const revPart = s.revision ? ` · ${s.revision}` : "";
-    const prefix = s.is_baseline ? "[平台默认基线] " : "";
-    return `${prefix}${modelOrName}${revPart} · ${fmtTimestamp(s.started_at)} · ${shortId(s.session_id, 12)} (${s.bench_count}B/${s.eval_count}E)`;
-  };
-
-  const renderDeltaCell = (
-    delta: MetricDelta | undefined,
-    opts: { isPp?: boolean; higherIsBetter?: boolean; singleExecution?: boolean } = {}
-  ) => {
-    if (!delta || opts.singleExecution) {
-      return { changeTxt: "—", noteTxt: opts.singleExecution ? "单次查看" : "缺失", tone: "neutral" as const };
-    }
-    const hib = opts.higherIsBetter ?? delta.higher_is_better ?? true;
-    const dir = delta.direction;
-    const noteTxt = formatDirectionLabel(dir, hib);
-    const tone =
-      dir === "improved"
-        ? ("success" as const)
-        : dir === "regressed"
-        ? ("danger" as const)
-        : ("neutral" as const);
-
-    if (opts.isPp) {
-      const dpp = delta.delta_pp;
-      if (dpp == null) return { changeTxt: "—", noteTxt: "缺失", tone: "neutral" as const };
-      return {
-        changeTxt: `${dpp > 0 ? "+" : ""}${dpp.toFixed(2)} pp`,
-        noteTxt,
-        tone,
-        up: dpp > 0,
-        down: dpp < 0,
-      };
-    }
-
-    if (delta.delta_pct != null) {
-      const dp = delta.delta_pct;
-      return {
-        changeTxt: `${dp > 0 ? "+" : ""}${dp.toFixed(1)}%`,
-        noteTxt,
-        tone,
-        up: dp > 0,
-        down: dp < 0,
-      };
-    }
-    if (delta.delta != null) {
-      const d = delta.delta;
-      return {
-        changeTxt: `${d > 0 ? "+" : ""}${fmtNum(d, 2)} (基线 0)`,
-        noteTxt,
-        tone,
-        up: d > 0,
-        down: d < 0,
-      };
-    }
-    return { changeTxt: "—", noteTxt: "缺失", tone: "neutral" as const };
-  };
-
-  // Explicit deleted/missing record banner (S08: never silently auto-reselect!)
-  if (missingRecordNotice) {
+  if (!sessions.length && !baseSessionId && !candSessionId && !isSearchingSessions && !sessionsHasMore) {
     return (
-      <div className="rounded-[12px] border border-[var(--crimson)] bg-[var(--surface)] p-6 flex flex-col gap-3">
-        <div className="flex items-center gap-2 text-sm font-bold text-[var(--crimson)]">
-          <XCircle className="w-5 h-5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-          <span>链接指向的记录不存在或已被删除</span>
-        </div>
-        <p className="text-xs text-[var(--text-sec)] m-0">{missingRecordNotice}</p>
-        <p className="text-xs text-[var(--text-muted)] m-0">
-          为避免误读对比结论，平台不会自动改选其他会话。请手动从下方重新选择会话。
-        </p>
-        {sessions.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => {
-                const pinned = sessions.find((s) => s.is_baseline) || sessions[sessions.length - 1];
-                const cand = sessions.find((s) => s.session_id !== pinned.session_id) || pinned;
-                onSelectBase(pinned.session_id);
-                onSelectCand(cand.session_id);
-              }}
-            >
-              重新选择可用会话
-            </Button>
-          </div>
-        )}
+      <div className="compare-view">
+        <PageHeader title="版本对比" />
+        <Card>
+          {sessionsLoading ? (
+            <p role="status" className="p-10 text-center text-sm text-[var(--text-muted)]">正在加载模型版本…</p>
+          ) : (
+            <EmptyState icon={GitCompareArrows} title={sessionsError ? "未能加载模型版本" : "暂无可对比的版本"}
+              description={sessionsError || "完成一次测试即可查看指标。选择两个版本，可以对比相同负载下的性能和评测结果。"}>
+              {sessionsError ? (
+                <Button onClick={onReloadSessions}>重试</Button>
+              ) : (
+                <Button variant="primary" onClick={() => onJumpToLaunch()}>
+                  <Play className="size-4" aria-hidden="true" />发起测试
+                </Button>
+              )}
+            </EmptyState>
+          )}
+        </Card>
       </div>
     );
   }
 
-  // Empty DB state
-  if (!sessions.length && !compareLoading) {
-    return (
-      <EmptyState
-        icon={GitCompareArrows}
-        title="暂无可对比的服务会话"
-        description={
-          <>
-            前往「发起测试」执行性能压测或正确性评测，或通过 CLI{" "}
-            <code className="tabular-mono px-1.5 py-0.5 rounded bg-[var(--surface-subtle)]">
-              --report-to {window.location.origin}
-            </code>{" "}
-            上报结果。基线服务下线后历史记录仍可对比。
-          </>
-        }
-        className="rounded-[12px] border border-dashed border-[var(--control-border)] bg-[var(--surface)]"
-      >
-        <Button variant="primary" size="sm" onClick={onJumpToLaunch}>
-          <Play className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-          <span>前往发起测试</span>
-        </Button>
-      </EmptyState>
-    );
-  }
-
-  const sameSession = Boolean(compareData?.same_session || (baseSessionId && baseSessionId === candSessionId));
-  const singleExecution = Boolean(
-    !candSessionId ||
-      (compareData
-        ? compareData.single_execution ?? compareData.comparison_mode === "single"
-        : sameSession && (!baselineJobId || !candidateJobId || baselineJobId === candidateJobId))
-  );
-  const canSwap = Boolean(baseSessionId && candSessionId && !singleExecution);
-  const baseLabel = compareData?.baseline_session?.name || baseSessionId || "基线 A";
-  const candLabel = candSessionId
-    ? compareData?.candidate_session?.name || candSessionId
-    : null;
-  const baseRev = compareData?.baseline_session?.revision || null;
-  const candRev = candSessionId ? compareData?.candidate_session?.revision || null : null;
   const statDisplay = statKey === "mean" ? "均值" : statKey.toUpperCase();
 
   return (
-    <div className="flex flex-col gap-5">
-      {/* Top Bar: Session A/B Selectors, Swap, Pin Global Baseline, Sub-Tabs, Share & Export */}
+    <div className="compare-view">
+      <PageHeader title="版本对比">
+        <CopyButton icon={Link2} label="复制链接" getText={() => window.location.href} />
+        {baseSessionId && candSessionId && (
+          <RowActions label="导出对比结果" actions={([ "html", "json" ] as const).map((format) => ({
+            label: "导出 " + format.toUpperCase(),
+            icon: Download,
+            href: buildCompareExportUrl({
+              baseId: baseSessionId, candId: candSessionId, format,
+              baselineJobId, candidateJobId, workload: workloadScope, stat: statKey, rules,
+            }),
+          }))}>
+            <Download className="size-4" aria-hidden="true" />导出
+            <ChevronDown className="size-3.5" aria-hidden="true" />
+          </RowActions>
+        )}
+      </PageHeader>
+      {missingRecordNotice && (
+        <div role="alert" className="flex flex-col gap-1 rounded-lg bg-[var(--crimson-soft)] px-4 py-3 text-[13px] text-[var(--crimson)]">
+          <strong>链接中的记录不存在或已删除，请重新选择版本或任务。</strong>
+          <span>{missingRecordNotice}</span>
+        </div>
+      )}
+      {sessionsError && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 text-[13px] text-[var(--crimson)]">
+          <span>版本列表更新失败。{sessionsError}</span>
+          <Button size="sm" onClick={onReloadSessions}>重试</Button>
+        </div>
+      )}
       <Card className="divide-y divide-[var(--border)]">
-        <CardHeader>
-          <div className="flex flex-wrap items-center gap-3">
-            <CardTitle>版本对比</CardTitle>
-            <Tabs value={activeTab} onValueChange={(v) => onTabChange(v as CompareTabId)}>
-              <TabsList aria-label="对比维度切换">
-                <TabsTrigger value="perf">性能对比 ({matchedPoints.length})</TabsTrigger>
-                <TabsTrigger value="correctness">正确性对比 ({correctnessItems.length})</TabsTrigger>
-              </TabsList>
-            </Tabs>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button variant="secondary" size="sm" onClick={handleCopyShareLink}>
-              {copiedLink ? (
-                <Check className="w-3.5 h-3.5 text-[var(--emerald)]" strokeWidth={2} aria-hidden="true" />
-              ) : (
-                <Link2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-              )}
-              <span>{copiedLink ? "已复制链接" : "复制链接"}</span>
-            </Button>
-
-            {baseSessionId && candSessionId && (
-              <>
-                <Button asChild variant="secondary" size="sm">
-                  <a
-                    href={buildCompareExportUrl({
-                      baseId: baseSessionId,
-                      candId: candSessionId,
-                      format: "html",
-                      baselineJobId,
-                      candidateJobId,
-                      workload: workloadScope,
-                      stat: statKey,
-                      rules,
-                    })}
-                  >
-                    <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                    <span>导出 HTML</span>
-                  </a>
-                </Button>
-                <Button asChild variant="secondary" size="sm">
-                  <a
-                    href={buildCompareExportUrl({
-                      baseId: baseSessionId,
-                      candId: candSessionId,
-                      format: "json",
-                      baselineJobId,
-                      candidateJobId,
-                      workload: workloadScope,
-                      stat: statKey,
-                      rules,
-                    })}
-                  >
-                    <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                    <span>JSON</span>
-                  </a>
-                </Button>
-              </>
-            )}
-          </div>
-        </CardHeader>
-
-        {/* Selector Row */}
-        <div className="p-4 flex flex-col gap-3">
-          {(sessions.length > 1 || sessionsHasMore || isSearchingSessions) && (
-            <search aria-label="全库搜索可选对比会话" className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-[240px] flex-1 max-w-md">
+        <div className="compare-toolbar">
+          <ViewToggle<CompareTabId> label="对比维度切换" value={activeTab} onChange={onTabChange}
+            options={[
+              { id: "perf", label: "性能对比", count: compareData ? matchedPoints.length : undefined },
+              { id: "correctness", label: "正确性对比", count: compareData ? correctnessItems.length : undefined },
+            ]} />
+          {(sessions.length > 1 || sessionsHasMore || isSearchingSessions || missingRecordNotice) && (
+            <search aria-label="全库搜索可选对比会话" className="compare-search">
+              <div className="relative min-w-0 flex-1">
                 <Search
                   className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
                   strokeWidth={1.75}
@@ -786,16 +603,16 @@ export function CompareView({
                 <Input
                   type="search"
                   aria-label="全库搜索会话（支持按版本号、模型、名称或 ID）"
-                  placeholder="全库搜索会话名称 / 模型 / 版本号 / ID"
+                  placeholder="搜索模型、版本或 ID"
                   value={sessionSearch}
                   onChange={(e) => setSessionSearch(e.target.value)}
-                  className="min-h-[32px] pl-8 text-xs"
+                  className="min-h-9 pl-8 text-[13px]"
                 />
               </div>
               {isSearchingSessions && (
                 <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
                   {remoteSearchLoading ? (
-                    <span>正在服务端搜索...</span>
+                    <span>正在搜索…</span>
                   ) : remoteSearchError ? (
                     <span className="text-[var(--crimson)] flex items-center gap-1.5">
                       <span>搜索失败：{remoteSearchError}</span>
@@ -809,7 +626,7 @@ export function CompareView({
                       </Button>
                     </span>
                   ) : remoteSessions.length === 0 ? (
-                    <span>服务端无匹配会话（已保留当前已选基线/候选）</span>
+                    <span>未找到匹配的版本，已保留当前选择</span>
                   ) : (
                     <>
                       <span>
@@ -825,178 +642,20 @@ export function CompareView({
                             runServerSessionSearch(sessionSearch, true, remoteSearchCursor)
                           }
                         >
-                          加载更多匹配
+                          加载更多
                         </Button>
                       )}
                     </>
                   )}
                 </div>
               )}
-              {!isSearchingSessions && sessionsHasMore && (
-                <span className="text-[11px] text-[var(--text-muted)]">
-                  下拉默认展示最近 {sessions.length} 条；输入版本号可直接检索全库
-                </span>
-              )}
             </search>
           )}
-
-          <div className="flex flex-wrap items-end gap-2.5">
-            <div className="flex flex-col gap-1.5 flex-1 min-w-[240px]">
-              <Label htmlFor="cmp-base-trigger">基线 A（本次选择，不影响平台默认设置）</Label>
-              <Select value={baseSessionId || ""} onValueChange={handleSelectBaseWithRemember}>
-                <SelectTrigger id="cmp-base-trigger" className="tabular-mono text-xs">
-                  <SelectValue placeholder="选择基线会话" />
-                </SelectTrigger>
-                <SelectContent>
-                  {filteredSessions.map((s) => (
-                    <SelectItem key={s.session_id} value={s.session_id} className="tabular-mono text-xs">
-                      {formatSessionOption(s)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <Button
-              type="button"
-              variant="secondary"
-              size="icon"
-              aria-label="交换基线 A 与候选 B"
-              title="交换 A / B"
-              onClick={onSwapSessions}
-              disabled={!canSwap}
-            >
-              <ArrowLeftRight className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            </Button>
-
-            <div className="flex flex-col gap-1.5 flex-1 min-w-[240px]">
-              <Label htmlFor="cmp-cand-trigger">候选 B</Label>
-              <div className="flex items-center gap-1.5">
-                <Select
-                  value={candSessionId || NO_CAND_VALUE}
-                  onValueChange={(v) => {
-                    if (v === NO_CAND_VALUE) {
-                      onClearCand?.();
-                    } else {
-                      handleSelectCandWithRemember(v);
-                    }
-                  }}
-                >
-                  <SelectTrigger id="cmp-cand-trigger" className="tabular-mono text-xs flex-1 min-w-0">
-                    <SelectValue placeholder="选择候选版本" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={NO_CAND_VALUE} className="text-xs text-[var(--text-muted)]">
-                      无候选（仅查看单版本）
-                    </SelectItem>
-                    {filteredSessions.map((s) => (
-                      <SelectItem key={s.session_id} value={s.session_id} className="tabular-mono text-xs">
-                        {formatSessionOption(s)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                {candSessionId && onClearCand && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="h-9 w-9 shrink-0"
-                    aria-label="取消候选 B"
-                    title="取消候选 B"
-                    onClick={onClearCand}
-                  >
-                    <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-                  </Button>
-                )}
-              </div>
-            </div>
-
-            <Button
-              type="button"
-              variant="secondary"
-              size="md"
-              loading={pinBusy}
-              disabled={!baseSessionId}
-              onClick={handlePin}
-              title="将当前基线 A 设为全平台默认基线"
-            >
-              <Pin className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-              <span>设为平台默认基线</span>
-            </Button>
-          </div>
-
-          {/* F08: Per-side Job A / Job B selectors (always available for same-session or multi-job comparison!) */}
-          {(baseSessionJobs.length > 0 || candSessionJobs.length > 0 || baselineJobId || candidateJobId) && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-[var(--border)]">
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="cmp-base-job-trigger" className="text-xs text-[var(--text-sec)]">
-                  基线任务 A（{sameSession ? "同会话对比请指定任务 A" : "可选，默认最新提交"}）
-                </Label>
-                <Select
-                  value={baselineJobId || AUTO_JOB_VALUE}
-                  onValueChange={(v) => onSelectJobs(v === AUTO_JOB_VALUE ? null : v, candidateJobId)}
-                >
-                  <SelectTrigger id="cmp-base-job-trigger" className="tabular-mono text-xs min-h-[34px] py-1">
-                    <SelectValue placeholder="最新提交（自动）" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={AUTO_JOB_VALUE} className="text-xs">
-                      最新提交（自动）
-                    </SelectItem>
-                    {baselineJobId && !baseSessionJobs.some((j) => j.job_id === baselineJobId) && (
-                      <SelectItem value={baselineJobId} className="tabular-mono text-xs">
-                        {shortId(baselineJobId, 24)} (当前已选)
-                      </SelectItem>
-                    )}
-                    {baseSessionJobs.map((j) => (
-                      <SelectItem key={j.job_id} value={j.job_id} className="tabular-mono text-xs">
-                        {formatJobOption(j)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              {candSessionId && (
-                <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="cmp-cand-job-trigger" className="text-xs text-[var(--text-sec)]">
-                    候选任务 B（{sameSession ? "同会话对比请指定任务 B" : "可选，默认最新提交"}）
-                  </Label>
-                  <Select
-                    value={candidateJobId || AUTO_JOB_VALUE}
-                    onValueChange={(v) => onSelectJobs(baselineJobId, v === AUTO_JOB_VALUE ? null : v)}
-                  >
-                    <SelectTrigger id="cmp-cand-job-trigger" className="tabular-mono text-xs min-h-[34px] py-1">
-                      <SelectValue placeholder="最新提交（自动）" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value={AUTO_JOB_VALUE} className="text-xs">
-                        最新提交（自动）
-                      </SelectItem>
-                      {candidateJobId && !candSessionJobs.some((j) => j.job_id === candidateJobId) && (
-                        <SelectItem value={candidateJobId} className="tabular-mono text-xs">
-                          {shortId(candidateJobId, 24)} (当前已选)
-                        </SelectItem>
-                      )}
-                      {candSessionJobs.map((j) => (
-                        <SelectItem key={j.job_id} value={j.job_id} className="tabular-mono text-xs">
-                          {formatJobOption(j)}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              )}
-            </div>
-          )}
-          {sameSession && singleExecution && baseSessionJobs.length >= 2 && (
-            <div className="text-xs text-[var(--amber)] flex items-center gap-1.5">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-              <span>当前基线 A 与候选 B 指向同一会话且未选出两个不同任务；请在上方分别选择基线任务 A 与候选任务 B。</span>
-            </div>
-          )}
         </div>
+        <VersionPicker sessions={filteredSessions} base={baseSessionId} candidate={candSessionId}
+          baseJob={baselineJobId} candidateJob={candidateJobId} single={singleExecution}
+          onBase={handleSelectBaseWithRemember} onCandidate={handleSelectCandWithRemember}
+          onClearCand={onClearCand} onSwap={onSwapSessions} onPin={onPinBaseline} onJobs={onSelectJobs} />
 
         {/* Summary Bar: identity + verdict, compact scope/coverage meta, rules & config-diff toggles */}
         {compareData && (() => {
@@ -1021,14 +680,10 @@ export function CompareView({
           const hasScopeChoices = availableWorkloadScopes.length > 1 || Boolean(workloadScope);
 
           return (
-            <div className="px-4 py-2.5 bg-[var(--surface-subtle)]/55 flex flex-col gap-2 text-xs">
+            <div className="compare-summary flex flex-col gap-2 bg-[var(--surface-subtle)]/55 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-semibold text-[var(--text)]">
-                    {candLabel
-                      ? `${baseLabel}${baseRev ? ` (${baseRev})` : ""} vs ${candLabel}${candRev ? ` (${candRev})` : ""}`
-                      : `${baseLabel}${baseRev ? ` (${baseRev})` : ""}（单版本查看）`}
-                  </span>
+                  {singleExecution && <span className="font-semibold text-[var(--text)]">单版本查看</span>}
                   {effVerdict === "pass" && (
                     <Badge tone="success">
                       <CheckCircle2 className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
@@ -1048,14 +703,14 @@ export function CompareView({
                     </Badge>
                   )}
                   {effVerdict === "observed" && (
-                    <Badge tone="neutral">未设规则 · 仅观察</Badge>
+                    <Badge tone="neutral">未设判定规则</Badge>
                   )}
-                  <span className="text-[var(--text-muted)] tabular-mono">
-                    范围 {scopeLabel}
+                  {activeTab === "perf" && <span className="text-[var(--text-muted)] tabular-nums">
+                    {scopeLabel}
                     {compareData.workload_match_mode === "fuzzy_fallback" ? "（子串回退）" : ""} · 口径{" "}
                     {statDisplay} · 匹配 {matchedPoints.length} 点
                     {unmatchedPoints.length > 0 ? ` · 未匹配 ${unmatchedPoints.length} 点` : ""}
-                  </span>
+                  </span>}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3">
@@ -1067,7 +722,7 @@ export function CompareView({
                     className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--brand)] bg-transparent border-0 cursor-pointer p-0"
                   >
                     <span>
-                      判定规则 ({activeRuleEntries.length > 0 ? `${activeRuleEntries.length} 条` : "未设"})
+                      判定规则{activeRuleEntries.length ? ` (${activeRuleEntries.length})` : ""}
                     </span>
                     {showRulesPanel ? (
                       <ChevronUp className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
@@ -1076,7 +731,7 @@ export function CompareView({
                     )}
                   </button>
 
-                  <button
+                  {!singleExecution && <button
                     type="button"
                     onClick={() => setShowConfigDiffs((p) => !p)}
                     aria-expanded={showConfigDiffs}
@@ -1091,7 +746,7 @@ export function CompareView({
                     ) : (
                       <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                     )}
-                  </button>
+                  </button>}
                 </div>
               </div>
 
@@ -1274,7 +929,7 @@ export function CompareView({
           </form>
         )}
 
-        {showConfigDiffs && compareData && (
+        {!singleExecution && showConfigDiffs && compareData && (
           <div id="compare-config-diffs" className="px-4 py-3 flex flex-wrap gap-2 text-xs">
             {sameSession ? (
               <span className="text-[var(--text-muted)]">当前选择同一会话，切换不同会话可查看启动参数差异。</span>
@@ -1315,7 +970,7 @@ export function CompareView({
 
       {compareLoading && !compareData && (
         <Card className="p-10 text-center text-xs text-[var(--text-muted)]">
-          正在计算同负载版本对比结果...
+          正在计算对比结果…
         </Card>
       )}
 
@@ -1412,9 +1067,9 @@ export function CompareView({
             activePoint && (
               <Card className="overflow-hidden">
                 {/* First-Viewport Workload + Stat Header */}
-                <div className="px-5 py-3.5 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-                    <div className="min-w-[220px]">
+                <div className="metric-toolbar flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)]">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                    <div className="w-60 max-w-full">
                       <Label htmlFor="cmp-wl-trigger" className="sr-only">
                         选择匹配负载点
                       </Label>
@@ -1430,7 +1085,7 @@ export function CompareView({
                             const rk = getRowId(pt);
                             return (
                               <SelectItem key={rk} value={rk} className="tabular-mono text-xs">
-                                {pt.load_key} ({pt.rounds}轮)
+                                {pt.display_load_key || pt.load_key} ({pt.rounds}轮)
                               </SelectItem>
                             );
                           })}
@@ -1438,8 +1093,8 @@ export function CompareView({
                       </Select>
                     </div>
                     <span className="text-xs text-[var(--text-muted)]">
-                      {activePoint.baseline_rounds === activePoint.candidate_rounds
-                        ? `${activePoint.rounds} 轮的中位数`
+                      {singleExecution || activePoint.baseline_rounds === activePoint.candidate_rounds
+                        ? activePoint.rounds === 1 ? "单轮实测" : activePoint.rounds + " 轮的中位数"
                         : `基线 ${activePoint.baseline_rounds} 轮 / 候选 ${activePoint.candidate_rounds} 轮中位数`}
                     </span>
                     {activePoint.status !== "ok" && (
@@ -1464,7 +1119,7 @@ export function CompareView({
                       <Search className="w-3.5 h-3.5 mr-1" strokeWidth={1.75} aria-hidden="true" />
                       请求下钻
                     </Button>
-                    <Tabs value={statKey} onValueChange={(v) => onStatKeyChange(v as any)}>
+                    <Tabs value={statKey} onValueChange={(v) => onStatKeyChange(v as CompareStat)}>
                       <TabsList aria-label="延迟分位数口径">
                         <TabsTrigger value="p95">P95</TabsTrigger>
                         <TabsTrigger value="p50">P50</TabsTrigger>
@@ -1475,155 +1130,24 @@ export function CompareView({
                   </div>
                 </div>
 
-                {/* Section 3 Same-Workload Comparison Table */}
-                <div tabIndex={0} role="region" aria-label="同负载性能指标对比表" className="overflow-x-auto">
-                  <table className="w-full border-collapse text-[13px] tabular-nums whitespace-nowrap">
-                    <thead>
-                      <tr className="bg-[var(--surface-subtle)] text-[var(--text-muted)] text-[11px] uppercase tracking-wider border-b border-[var(--border)]">
-                        <th scope="col" className="py-2.5 pl-5 pr-3 text-left font-semibold">指标</th>
-                        <th scope="col" className="py-2.5 px-3 text-right font-semibold">基线 A</th>
-                        <th scope="col" className="py-2.5 px-3 text-right font-semibold">候选 B</th>
-                        <th scope="col" className="py-2.5 px-3 text-right font-semibold">变化</th>
-                        <th scope="col" className="py-2.5 pl-3 pr-5 text-left font-semibold">说明</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[var(--border)]">
-                      {[
-                        {
-                          label: "输出吞吐 ↑",
-                          bVal:
-                            activePoint.output_throughput_tps.baseline != null
-                              ? `${fmtNum(activePoint.output_throughput_tps.baseline, 1)} tok/s`
-                              : "—",
-                          cVal:
-                            activePoint.output_throughput_tps.candidate != null
-                              ? `${fmtNum(activePoint.output_throughput_tps.candidate, 1)} tok/s`
-                              : "—",
-                          delta: renderDeltaCell(activePoint.output_throughput_tps, {
-                            higherIsBetter: true,
-                            singleExecution,
-                          }),
-                        },
-                        {
-                          label: `首字延迟 TTFT ${statDisplay} ↓`,
-                          bVal:
-                            activePoint.ttft_ms?.[statKey]?.baseline != null
-                              ? `${fmtNum(activePoint.ttft_ms[statKey].baseline, 2)} ms`
-                              : "—",
-                          cVal:
-                            activePoint.ttft_ms?.[statKey]?.candidate != null
-                              ? `${fmtNum(activePoint.ttft_ms[statKey].candidate, 2)} ms`
-                              : "—",
-                          delta: renderDeltaCell(activePoint.ttft_ms?.[statKey], {
-                            higherIsBetter: false,
-                            singleExecution,
-                          }),
-                        },
-                        {
-                          label: `每个输出 token 耗时 TPOT ${statDisplay} ↓`,
-                          bVal:
-                            activePoint.tpot_ms?.[statKey]?.baseline != null
-                              ? `${fmtNum(activePoint.tpot_ms[statKey].baseline, 2)} ms`
-                              : "—",
-                          cVal:
-                            activePoint.tpot_ms?.[statKey]?.candidate != null
-                              ? `${fmtNum(activePoint.tpot_ms[statKey].candidate, 2)} ms`
-                              : "—",
-                          delta: renderDeltaCell(activePoint.tpot_ms?.[statKey], {
-                            higherIsBetter: false,
-                            singleExecution,
-                          }),
-                        },
-                        {
-                          label: `端到端延迟 E2E ${statDisplay} ↓`,
-                          bVal:
-                            activePoint.latency_ms?.[statKey]?.baseline != null
-                              ? `${fmtNum(activePoint.latency_ms[statKey].baseline, 2)} ms`
-                              : "—",
-                          cVal:
-                            activePoint.latency_ms?.[statKey]?.candidate != null
-                              ? `${fmtNum(activePoint.latency_ms[statKey].candidate, 2)} ms`
-                              : "—",
-                          delta: renderDeltaCell(activePoint.latency_ms?.[statKey], {
-                            higherIsBetter: false,
-                            singleExecution,
-                          }),
-                        },
-                        {
-                          label: "请求失败率 ↓",
-                          bVal: fmtPct(activePoint.failure_rate?.baseline),
-                          cVal: fmtPct(activePoint.failure_rate?.candidate),
-                          delta: renderDeltaCell(activePoint.failure_rate, {
-                            isPp: true,
-                            higherIsBetter: false,
-                            singleExecution,
-                          }),
-                        },
-                        {
-                          label: "Goodput ↑",
-                          bVal: activePoint.goodput_rps?.configured
-                            ? `${fmtNum(activePoint.goodput_rps.baseline, 2)} req/s`
-                            : "—",
-                          cVal: activePoint.goodput_rps?.configured
-                            ? `${fmtNum(activePoint.goodput_rps.candidate, 2)} req/s`
-                            : "—",
-                          delta: activePoint.goodput_rps?.configured
-                            ? renderDeltaCell(activePoint.goodput_rps, {
-                                higherIsBetter: true,
-                                singleExecution,
-                              })
-                            : {
-                                changeTxt: "—",
-                                noteTxt: activePoint.goodput_rps?.reason || "未设 SLO",
-                                tone: "neutral" as const,
-                              },
-                        },
-                      ].map((row) => (
-                        <tr key={row.label} className="hover:bg-[var(--surface-subtle)]">
-                          <td className="py-3 pl-5 pr-3 font-semibold text-[var(--text)]">{row.label}</td>
-                          <td className="py-3 px-3 text-right tabular-mono text-[var(--text-sec)]">{row.bVal}</td>
-                          <td className="py-3 px-3 text-right tabular-mono font-bold text-[var(--text)]">{row.cVal}</td>
-                          <td className="py-3 px-3 text-right tabular-mono font-semibold">
-                            <span
-                              className={cn(
-                                "inline-flex items-center justify-end gap-0.5",
-                                row.delta.tone === "success"
-                                  ? "text-[var(--emerald)]"
-                                  : row.delta.tone === "danger"
-                                  ? "text-[var(--crimson)]"
-                                  : "text-[var(--text-muted)]"
-                              )}
-                            >
-                              {row.delta.up && <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />}
-                              {row.delta.down && <ArrowDownRight className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />}
-                              <span>{row.delta.changeTxt}</span>
-                            </span>
-                          </td>
-                          <td className="py-3 pl-3 pr-5">
-                            <Badge tone={row.delta.tone}>{row.delta.noteTxt}</Badge>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                <PerformanceMetrics point={activePoint} stat={statKey} single={singleExecution} />
 
                 {/* Footer: Aggregation Note + Expandable Per-Round & Telemetry Detail */}
                 <div className="px-5 py-2.5 border-t border-[var(--border)] bg-[var(--surface-subtle)]/40 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
                   <span>{compareData.stats_note || "各轮分位数的中位数"}</span>
-                  <button
+                  {activePoint.round_details && <button
                     type="button"
                     onClick={() => setShowRoundsDetail((p) => !p)}
                     aria-expanded={showRoundsDetail}
                     className="inline-flex items-center gap-1 font-semibold text-[var(--brand)] bg-transparent border-0 cursor-pointer p-0"
                   >
-                    <span>展开每轮明细与关联遥测 ({activePoint.baseline_run_ids.length + activePoint.candidate_run_ids.length} 条记录)</span>
+                    <span>{showRoundsDetail ? "收起" : "展开"}每轮明细与关联遥测 ({availableDrillRuns.length} 条记录)</span>
                     {showRoundsDetail ? (
                       <ChevronUp className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                     ) : (
                       <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                     )}
-                  </button>
+                  </button>}
                 </div>
 
                 {showRoundsDetail && activePoint.round_details && (
@@ -1642,8 +1166,8 @@ export function CompareView({
                       </thead>
                       <tbody className="divide-y divide-[var(--border)]">
                         {[
-                          ...activePoint.round_details.baseline.map((r) => ({ side: "基线 A", ...r })),
-                          ...activePoint.round_details.candidate.map((r) => ({ side: "候选 B", ...r })),
+                          ...(singleExecution ? [] : activePoint.round_details.baseline.map((r) => ({ side: "基线 A", ...r }))),
+                          ...activePoint.round_details.candidate.map((r) => ({ side: singleExecution ? "实测" : "候选 B", ...r })),
                         ].map((r, i) => (
                           <tr key={`${r.run_id || i}-${r.side}`}>
                             <td className="py-2 px-4 font-semibold">
@@ -1700,14 +1224,14 @@ export function CompareView({
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                 <strong className="text-[var(--text)]">
                   独立正确性评测 · {primaryDatasetCorr.suite_name}
-                  {primaryDatasetCorr.paired_count
+                  {!singleExecution && primaryDatasetCorr.paired_count
                     ? `（同一组 ${primaryDatasetCorr.paired_count} 题）`
                     : ""}
                 </strong>
                 <span className="tabular-mono">
-                  准确率 {fmtPct(primaryDatasetCorr.baseline_accuracy)} →{" "}
+                  准确率 {!singleExecution && <>{fmtPct(primaryDatasetCorr.baseline_accuracy)} →{" "}</>}
                   <b>{fmtPct(primaryDatasetCorr.candidate_accuracy)}</b>
-                  {primaryDatasetCorr.accuracy_delta_pp != null && (
+                  {!singleExecution && primaryDatasetCorr.accuracy_delta_pp != null && (
                     <span
                       className={cn(
                         "ml-1.5 font-semibold",
@@ -1727,7 +1251,7 @@ export function CompareView({
                   <Badge tone="neutral">仅汇总（无逐题明细）</Badge>
                 ) : primaryDatasetCorr.coverage_scope === "missing_cases_artifact" ? (
                   <Badge tone="warning">明细文件缺失</Badge>
-                ) : primaryDatasetCorr.candidate_eval_id && (
+                ) : !singleExecution && primaryDatasetCorr.candidate_eval_id && (
                   <div className="inline-flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
@@ -1771,75 +1295,7 @@ export function CompareView({
           {/* Peak & Minimum Summary (explicitly bound to their exact load points — S04!) */}
           {(compareData.peaks?.baseline?.peak_output_throughput ||
             compareData.peaks?.candidate?.peak_output_throughput) && (
-            <Card className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[var(--border)]">
-              <div className="p-4">
-                <div className="text-xs font-semibold text-[var(--text-muted)]">
-                  各侧峰值输出吞吐（注明对应负载）
-                </div>
-                <div className="mt-1.5 flex flex-col gap-1 text-xs tabular-mono">
-                  <div>
-                    <Badge tone="neutral" className="mr-1.5">基线 A</Badge>
-                    <b>
-                      {compareData.peaks?.baseline?.peak_output_throughput
-                        ? `${fmtNum(compareData.peaks.baseline.peak_output_throughput.value, 1)} tok/s`
-                        : "—"}
-                    </b>
-                    {compareData.peaks?.baseline?.peak_output_throughput && (
-                      <span className="text-[var(--text-muted)] ml-1.5">
-                        @ {compareData.peaks.baseline.peak_output_throughput.load_key}
-                      </span>
-                    )}
-                  </div>
-                  <div>
-                    <Badge tone="brand" className="mr-1.5">候选 B</Badge>
-                    <b>
-                      {compareData.peaks?.candidate?.peak_output_throughput
-                        ? `${fmtNum(compareData.peaks.candidate.peak_output_throughput.value, 1)} tok/s`
-                        : "—"}
-                    </b>
-                    {compareData.peaks?.candidate?.peak_output_throughput && (
-                      <span className="text-[var(--text-muted)] ml-1.5">
-                        @ {compareData.peaks.candidate.peak_output_throughput.load_key}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              <div className="p-4">
-                <div className="text-xs font-semibold text-[var(--text-muted)]">
-                  各侧最低 TPOT ({statDisplay}，注明对应负载)
-                </div>
-                <div className="mt-1.5 flex flex-col gap-1 text-xs tabular-mono">
-                  <div>
-                    <Badge tone="neutral" className="mr-1.5">基线 A</Badge>
-                    <b>
-                      {compareData.peaks?.baseline?.min_tpot
-                        ? `${fmtNum(compareData.peaks.baseline.min_tpot.value, 2)} ms`
-                        : "—"}
-                    </b>
-                    {compareData.peaks?.baseline?.min_tpot && (
-                      <span className="text-[var(--text-muted)] ml-1.5">
-                        @ {compareData.peaks.baseline.min_tpot.load_key}
-                      </span>
-                    )}
-                  </div>
-                  <div>
-                    <Badge tone="brand" className="mr-1.5">候选 B</Badge>
-                    <b>
-                      {compareData.peaks?.candidate?.min_tpot
-                        ? `${fmtNum(compareData.peaks.candidate.min_tpot.value, 2)} ms`
-                        : "—"}
-                    </b>
-                    {compareData.peaks?.candidate?.min_tpot && (
-                      <span className="text-[var(--text-muted)] ml-1.5">
-                        @ {compareData.peaks.candidate.min_tpot.load_key}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </Card>
+            <PerformancePeaks single={singleExecution} stat={statDisplay} peaks={compareData.peaks} />
           )}
 
           {/* Unmatched Points Explanation Table */}
@@ -1881,7 +1337,7 @@ export function CompareView({
           )}
 
           {/* Reused aib plot-metrics Interactive Charts (expanded by default) */}
-          {baseSessionId &&
+          {(baseSessionId || candSessionId) &&
             (matchedPoints.length > 0 ||
               unmatchedPoints.length > 0 ||
               Boolean(
@@ -1890,13 +1346,13 @@ export function CompareView({
               )) && (
               <PlotMetricsFrame
                 sessionIds={
-                  !candSessionId || baseSessionId === candSessionId
-                    ? [baseSessionId]
+                  !candSessionId || !baseSessionId || baseSessionId === candSessionId
+                    ? [baseSessionId || candSessionId!]
                     : [baseSessionId, candSessionId]
                 }
-                baselineJobId={baselineJobId}
-                candidateJobId={candSessionId ? candidateJobId : null}
-                baselineSessionId={baseSessionId}
+                baselineJobId={baseSessionId ? baselineJobId : candidateJobId}
+                candidateJobId={candSessionId && baseSessionId ? candidateJobId : null}
+                baselineSessionId={baseSessionId || candSessionId}
                 workload={workloadScope}
                 stat={statKey}
               />
@@ -1945,7 +1401,7 @@ export function CompareView({
                       <Line
                         type="monotone"
                         dataKey="candKv"
-                        name="候选 KV 峰值 %"
+                        name={singleExecution ? "KV 峰值 %" : "候选 KV 峰值 %"}
                         stroke="var(--brand)"
                         strokeWidth={2.4}
                         isAnimationActive={false}
@@ -1963,10 +1419,11 @@ export function CompareView({
       {compareData && activeTab === "correctness" && (
         <CorrectnessTab
           compareData={compareData}
+          singleExecution={singleExecution}
           platformInfo={platformInfo}
           initialInspect={localEvalInspect || initialEvalInspect}
           onSyncUrlEval={onSyncUrlEval}
-          onJumpToLaunch={onJumpToLaunch}
+          onJumpToLaunch={() => onJumpToLaunch("correctness")}
         />
       )}
 

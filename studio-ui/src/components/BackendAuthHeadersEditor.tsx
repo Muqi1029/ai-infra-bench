@@ -1,5 +1,5 @@
 import * as React from "react";
-import { ChevronDown, ChevronUp, Eye, EyeOff, KeyRound, Plus, Trash2 } from "lucide-react";
+import { ChevronDown, Eye, EyeOff, KeyRound, Plus, Trash2 } from "lucide-react";
 import { isSensitiveHeaderName, type CustomHeaderRow } from "../lib/launchForm";
 import { cn } from "../lib/utils";
 import { Button } from "./ui/button";
@@ -29,8 +29,8 @@ export function BackendAuthHeadersEditor({
   onHeadersChange,
   error,
   apiKeyInputId = "job-api-key",
-  heading = "Backend 鉴权与请求 Header (可选)",
-  hint = "支持 API Key / Authorization / 自定义 Header；仅在内存透传，不落盘不记日志",
+  heading = "鉴权与请求头",
+  hint = "支持 API Key 和自定义请求头，凭据不会保存到历史记录。",
   defaultOpen = false,
 }: BackendAuthHeadersEditorProps) {
   const hasAny = Boolean(apiKey.trim()) || headers.some((h) => h.key.trim() || h.value);
@@ -60,72 +60,34 @@ export function BackendAuthHeadersEditor({
   const nonEmptyHeaderCount = headers.filter((h) => h.key.trim() || h.value).length;
 
   return (
-    <div
-      className={cn(
-        "rounded-[10px] border bg-[var(--surface-subtle)]/40 transition-colors",
-        error ? "border-[var(--crimson)]" : "border-[var(--border)]"
-      )}
-    >
-      <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <KeyRound className="w-3.5 h-3.5 text-[var(--text-sec)] shrink-0" strokeWidth={1.75} aria-hidden="true" />
-          <span className="text-xs font-semibold text-[var(--text)]">{heading}</span>
-          {apiKey.trim() && (
-            <Badge tone="brand" className="text-[10.5px]">
-              API Key
-            </Badge>
-          )}
-          {nonEmptyHeaderCount > 0 && (
-            <Badge tone="brand" className="text-[10.5px] tabular-mono">
-              {nonEmptyHeaderCount} 个 Header
-            </Badge>
-          )}
-          <span className="text-[11px] text-[var(--text-muted)] hidden sm:inline">{hint}</span>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            onClick={() => addHeaderRow("")}
-            className="min-h-[28px] px-2.5 text-xs"
-          >
-            <Plus className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-            <span>添加 Header</span>
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-expanded={open}
-            onClick={() => setOpen((prev) => !prev)}
-            className="min-h-[28px] px-2 text-xs text-[var(--text-sec)]"
-          >
-            <span>{open ? "收起" : "配置 API Key / Header"}</span>
-            {open ? (
-              <ChevronUp className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-            ) : (
-              <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-            )}
-          </Button>
-        </div>
-      </div>
-
+    <div className={cn("min-w-0 max-w-full", open && "w-full")}>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        className="disclosure"
+      >
+        <KeyRound aria-hidden="true" />
+        {heading}
+        {apiKey.trim() && <Badge tone="brand">API Key</Badge>}
+        {nonEmptyHeaderCount > 0 && <Badge tone="brand">{nonEmptyHeaderCount} 个请求头</Badge>}
+        <ChevronDown aria-hidden="true" />
+      </button>
       {open && (
-        <div className="px-3.5 pb-3.5 pt-2 border-t border-[var(--border)] flex flex-col gap-3">
+        <div className="pt-2 flex flex-col gap-3">
+          <p className="text-xs text-[var(--text-muted)]">{hint}</p>
           <div className="flex flex-col gap-1.5">
             <Label htmlFor={apiKeyInputId} className="text-xs">
-              API Key (自动生成 Authorization: Bearer &lt;API Key&gt;)
+              API Key（Bearer）
             </Label>
-            <div className="flex items-center gap-1.5">
+            <div className="min-w-0 flex items-center gap-1.5">
               <Input
                 id={apiKeyInputId}
                 type={showApiKey ? "text" : "password"}
                 autoComplete="off"
                 value={apiKey}
                 onChange={(e) => onApiKeyChange(e.target.value)}
-                placeholder="可选，例如 sk-...；如同时配置自定义 Authorization Header 则以自定义为准"
+                placeholder="自定义 Authorization 请求头优先"
                 className="tabular-mono flex-1 min-h-[34px] text-xs"
               />
               <Button
@@ -148,7 +110,11 @@ export function BackendAuthHeadersEditor({
 
           <div className="flex flex-col gap-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-medium text-[var(--text-sec)]">自定义 HTTP Headers</span>
+              <span className="text-xs font-medium text-[var(--text-sec)]">自定义请求头</span>
+              <Button size="sm" onClick={() => addHeaderRow()}>
+                <Plus className="size-3.5" aria-hidden="true" />
+                添加请求头
+              </Button>
               {headers.length === 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Button
@@ -158,7 +124,7 @@ export function BackendAuthHeadersEditor({
                     onClick={() => addHeaderRow("X-API-Key")}
                     className="min-h-[24px] px-2 text-[11px] text-[var(--brand)]"
                   >
-                    + X-API-Key
+                    <Plus className="size-3" aria-hidden="true" />X-API-Key
                   </Button>
                   <Button
                     type="button"
@@ -167,7 +133,7 @@ export function BackendAuthHeadersEditor({
                     onClick={() => addHeaderRow("Authorization")}
                     className="min-h-[24px] px-2 text-[11px] text-[var(--brand)]"
                   >
-                    + Authorization
+                    <Plus className="size-3" aria-hidden="true" />Authorization
                   </Button>
                 </div>
               )}
@@ -191,7 +157,7 @@ export function BackendAuthHeadersEditor({
                     spellCheck={false}
                     className="tabular-mono min-h-[34px] text-xs"
                   />
-                  <div className="flex items-center gap-1.5">
+                  <div className="min-w-0 flex items-center gap-1.5">
                     <Input
                       aria-label={`自定义 Header 值 #${idx + 1}`}
                       type={sensitive && !revealed ? "password" : "text"}

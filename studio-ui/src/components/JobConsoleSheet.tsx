@@ -1,9 +1,11 @@
 import * as React from "react";
-import { Check, Copy, GitCompareArrows, StopCircle, Zap } from "lucide-react";
+import { ArrowDownToLine, GitCompareArrows, StopCircle } from "lucide-react";
 import type { JobRecord } from "../types";
-import { cn, fmtNum } from "../lib/utils";
+import { cn, fmtNum, fmtPct } from "../lib/utils";
+import { JobStatus } from "./JobStatus";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
+import { CopyButton } from "./ui/copy-button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "./ui/sheet";
 
@@ -13,6 +15,7 @@ interface JobConsoleSheetProps {
   jobs: JobRecord[];
   inspectedJob: JobRecord | null;
   inspectedJobError: string | null;
+  onRetry: () => void;
   onSelectJob: (jobId: string) => void;
   onCancelJob: (jobId: string) => void;
   onSelectAsBase: (job: JobRecord) => void;
@@ -20,322 +23,168 @@ interface JobConsoleSheetProps {
 }
 
 export function JobConsoleSheet({
-  open,
-  onOpenChange,
-  jobs,
-  inspectedJob,
-  inspectedJobError,
-  onSelectJob,
-  onCancelJob,
-  onSelectAsBase,
-  onSelectAsCand,
+  open, onOpenChange, jobs, inspectedJob: job, inspectedJobError, onRetry,
+  onSelectJob, onCancelJob, onSelectAsBase, onSelectAsCand,
 }: JobConsoleSheetProps) {
-  const [copiedLogs, setCopiedLogs] = React.useState(false);
-  const logPreRef = React.useRef<HTMLPreElement>(null);
+  const choices = job && !jobs.some((item) => item.job_id === job.job_id) ? [job, ...jobs] : jobs;
+  const active = job?.status === "queued" || job?.status === "running";
+  const runs = job?.run_ids?.length || 0;
+  const evals = job?.eval_ids?.length || 0;
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent className="max-w-[44rem]">
+        <SheetHeader>
+          <SheetTitle>任务日志</SheetTitle>
+          <SheetDescription className="sr-only">切换任务，查看执行进度、结果和日志。</SheetDescription>
+        </SheetHeader>
+        <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-4 text-[13px] [overflow-wrap:anywhere] sm:p-5">
+          {choices.length > 0 && (
+            <div className="flex items-center gap-2">
+              <Select value={job?.job_id || ""} onValueChange={onSelectJob}>
+                <SelectTrigger aria-label="选择任务查看日志" className="min-w-0 flex-1">
+                  <SelectValue placeholder="选择任务" />
+                </SelectTrigger>
+                <SelectContent>
+                  {choices.map((item) => (
+                    <SelectItem key={item.job_id} value={item.job_id}>
+                      {item.name || item.job_type} · {item.job_id}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {active && job && (
+                <Button variant="danger" size="sm" className="min-h-10" onClick={() => onCancelJob(job.job_id)}>
+                  <StopCircle className="size-4" aria-hidden="true" />取消任务
+                </Button>
+              )}
+            </div>
+          )}
+          {inspectedJobError ? (
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[var(--crimson-soft)] p-4 text-[var(--crimson)]">
+              <span>{inspectedJobError}</span>
+              <Button onClick={onRetry} size="sm">重试</Button>
+            </div>
+          ) : job ? (
+            <>
+              <ProgressSummary job={job} />
+              {(runs > 0 || evals > 0) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-y border-[var(--border)] py-3">
+                  <span className="text-xs text-[var(--text-sec)]">{runs} 条性能记录 · {evals} 条正确性记录</span>
+                  <div className="flex gap-2">
+                    <Button size="sm" onClick={() => onSelectAsBase(job)}>设为基线 A</Button>
+                    <Button size="sm" variant="primary" onClick={() => onSelectAsCand(job)}>
+                      <GitCompareArrows className="size-4" aria-hidden="true" />设为候选 B
+                    </Button>
+                  </div>
+                </div>
+              )}
+              <LogViewer key={job.job_id} job={job} active={active} />
+            </>
+          ) : (
+            <div role="status" className="py-12 text-center text-[var(--text-muted)]">正在加载任务详情…</div>
+          )}
+        </div>
+      </SheetContent>
+    </Sheet>
+  );
+}
 
-  React.useEffect(() => {
-    if (open && logPreRef.current) {
-      logPreRef.current.scrollTop = logPreRef.current.scrollHeight;
-    }
-  }, [open, inspectedJob?.logs_text]);
+function ProgressSummary({ job }: { job: JobRecord }) {
+  const progress = job.progress;
+  const pct = job.status === "succeeded" ? 100 : Math.max(0, Math.min(100, progress?.pct ?? 0));
+  const name = job.session_name || job.base_url || "";
+  const target = [name, job.model, job.revision].filter((value, index) =>
+    value && (index === 0 || !name.includes(value))).join(" · ");
+  return (
+    <section aria-label="任务进度" className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <JobStatus job={job} />
+        <span className="text-[var(--text-sec)]">{progress?.stage || job.job_type}</span>
+        <b className="ml-auto text-base font-semibold tabular-nums">{pct}%</b>
+      </div>
+      <div role="progressbar" aria-label="任务完成度" aria-valuenow={pct}
+        className="h-1.5 overflow-hidden rounded-full bg-[var(--border)]">
+        <div style={{ width: pct + "%" }} className={cn("h-full motion-safe:transition-[width]",
+          job.status === "failed" ? "bg-[var(--crimson)]" : job.status === "cancelled" ? "bg-[var(--text-muted)]" : "bg-[var(--brand)]")} />
+      </div>
+      <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[var(--text-sec)]">
+        {progress?.live_tps != null && (
+          <span>
+            {job.status === "running" ? "实时吞吐" : "输出吞吐"}{" "}
+            <b className="text-lg font-semibold tabular-nums text-[var(--text)]">{fmtNum(progress.live_tps, 1)}</b> tok/s
+          </span>
+        )}
+        {progress?.completed != null && progress.total != null && (
+          <span className="tabular-nums">{progress.completed} / {progress.total} 请求</span>
+        )}
+        {target && <span className="text-xs">{target}</span>}
+      </div>
+      {job.notes && <p className="whitespace-pre-wrap text-[var(--text-sec)]">{job.notes}</p>}
+      {job.eval_summary?.map((item) => (
+        <div key={item.eval_id} className="flex flex-wrap items-center gap-2">
+          <span>{item.suite_name || item.eval_type}</span>
+          {item.correct_rate != null
+            ? <Badge tone={item.passed === false ? "danger" : "success"}>{fmtPct(item.correct_rate)}</Badge>
+            : <Badge>{item.status || "—"}</Badge>}
+          {item.cases_count != null && <span className="text-xs text-[var(--text-muted)]">{item.cases_count} 题</span>}
+        </div>
+      ))}
+      {progress?.steps && progress.steps.length > 0 && (
+        <details>
+          <summary className="cursor-pointer py-1 font-medium">
+            套件步骤 ({progress.completed_steps ?? 0} / {progress.total_steps ?? progress.steps.length})
+          </summary>
+          {progress.steps.map((step) => (
+            <div key={step.index} className="flex items-center justify-between gap-2 py-1.5 text-xs">
+              <span>#{step.index} {step.type}</span>
+              {step.error && <span className="text-[var(--crimson)]">{step.error}</span>}
+              <JobStatus job={step} />
+            </div>
+          ))}
+        </details>
+      )}
+      {job.error_message && <p role="alert" className="text-[var(--crimson)]">{job.error_message}</p>}
+    </section>
+  );
+}
+
+function LogViewer({ job, active }: { job: JobRecord; active: boolean }) {
+  const output = React.useRef<HTMLPreElement>(null);
+  // Live events can replace the log with just its tail. Keep the reader's
+  // snapshot stable until they return to the bottom.
+  const [snapshot, setSnapshot] = React.useState<string | null>(null);
+  const logs = snapshot ?? job.logs_text;
+  const toBottom = () => {
+    setSnapshot(null);
+    if (output.current) output.current.scrollTop = output.current.scrollHeight;
+  };
+
+  React.useLayoutEffect(() => {
+    if (snapshot === null && output.current) output.current.scrollTop = output.current.scrollHeight;
+  }, [logs, snapshot]);
 
   return (
-      <Sheet open={open} onOpenChange={onOpenChange}>
-        <SheetContent className="max-w-3xl">
-          <SheetHeader>
-            <SheetTitle>任务实时控制台</SheetTitle>
-            <SheetDescription>
-              按需加载完整阶段进度与脱敏执行日志，支持中断排队或运行中的任务
-            </SheetDescription>
-          </SheetHeader>
-          <div className="p-5 flex-1 overflow-y-auto flex flex-col gap-4">
-            {jobs.length > 0 && (
-              <div className="flex items-center gap-2">
-                <div className="flex-1">
-                  <Select value={inspectedJob?.job_id || ""} onValueChange={onSelectJob}>
-                    <SelectTrigger aria-label="选择任务查看日志" className="tabular-mono text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {jobs.map((j) => (
-                        <SelectItem key={j.job_id} value={j.job_id} className="tabular-mono text-xs">
-                          {j.job_id} · {j.job_type} ({j.status})
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-                {inspectedJob &&
-                  (inspectedJob.status === "queued" || inspectedJob.status === "running") && (
-                    <Button
-                      variant="danger"
-                      size="sm"
-                      onClick={() => onCancelJob(inspectedJob.job_id)}
-                    >
-                      <StopCircle className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      <span>取消任务</span>
-                    </Button>
-                  )}
-              </div>
-            )}
-
-            {inspectedJobError ? (
-              <div role="alert" className="rounded-[8px] border border-[var(--crimson)] bg-[var(--crimson-soft)] p-3 text-xs text-[var(--crimson)]">
-                {inspectedJobError}
-              </div>
-            ) : inspectedJob ? (
-              <>
-                <div className="rounded-[8px] bg-[var(--surface-subtle)] p-3 flex flex-col gap-2 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-col min-w-0">
-                      {inspectedJob.name && (
-                        <span className="font-bold text-[var(--text)] truncate" title={inspectedJob.name}>
-                          {inspectedJob.name}
-                        </span>
-                      )}
-                      <span className="font-bold tabular-mono">{inspectedJob.job_id}</span>
-                      {(inspectedJob.model || inspectedJob.revision || inspectedJob.session_name) && (
-                        <span className="text-[11px] text-[var(--text-sec)] tabular-mono break-all">
-                          {[inspectedJob.session_name, inspectedJob.model, inspectedJob.revision]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </span>
-                      )}
-                      {inspectedJob.notes && (
-                        <span className="text-[11px] text-[var(--text-muted)] break-all">
-                          {inspectedJob.notes}
-                        </span>
-                      )}
-                    </div>
-                    <div className="inline-flex items-center gap-1.5">
-                      <Badge
-                        tone={
-                          inspectedJob.status === "succeeded"
-                            ? inspectedJob.result_passed === false
-                              ? "danger"
-                              : inspectedJob.result_status === "partial"
-                              ? "warning"
-                              : "success"
-                            : inspectedJob.status === "failed"
-                            ? "danger"
-                            : inspectedJob.status === "running"
-                            ? "brand"
-                            : "neutral"
-                        }
-                      >
-                        {inspectedJob.status === "succeeded" && inspectedJob.result_passed === false
-                          ? "执行完成，校验未通过"
-                          : inspectedJob.status}
-                      </Badge>
-                      <span className="tabular-mono font-semibold">
-                        {inspectedJob.status === "succeeded" ? 100 : inspectedJob.progress?.pct ?? 0}%
-                      </span>
-                    </div>
-                  </div>
-                  {(inspectedJob.progress?.live_tps != null || inspectedJob.status === "running") && (
-                    <div className="rounded-[8px] border border-[var(--brand)]/35 bg-[var(--brand-soft)]/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5">
-                        <span
-                          className={cn(
-                            "inline-flex h-8 w-8 items-center justify-center rounded-[8px] bg-[var(--brand)]/15 text-[var(--brand)]",
-                            inspectedJob.status === "running" && "ring-2 ring-[var(--brand)]/25"
-                          )}
-                        >
-                          <Zap className="w-4 h-4" strokeWidth={2} aria-hidden="true" />
-                        </span>
-                        <div className="flex flex-col">
-                          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-sec)]">
-                            {inspectedJob.status === "running" && (
-                              <span
-                                className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--emerald)] sse-live-dot"
-                                aria-hidden="true"
-                              />
-                            )}
-                            <span>
-                              {inspectedJob.status === "running"
-                                ? "实时生成速度 (Live TPS)"
-                                : "实测输出吞吐 (Output TPS)"}
-                            </span>
-                          </span>
-                          <div className="text-xl font-extrabold tabular-mono leading-tight text-[var(--brand)]">
-                            {inspectedJob.progress?.live_tps != null ? (
-                              <>
-                                {fmtNum(inspectedJob.progress.live_tps, 2)}{" "}
-                                <span className="text-xs font-semibold text-[var(--text-sec)]">tok/s</span>
-                              </>
-                            ) : (
-                              <span className="text-sm font-semibold text-[var(--text-muted)]">测算中...</span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex flex-col items-end gap-1 min-w-[140px]">
-                        <span className="text-[11px] text-[var(--text-sec)] tabular-mono">
-                          {inspectedJob.progress?.stage || "—"}
-                        </span>
-                        {inspectedJob.progress?.completed != null && inspectedJob.progress?.total != null && (
-                          <span className="text-[11px] font-semibold text-[var(--text-muted)] tabular-mono">
-                            {inspectedJob.progress.completed} / {inspectedJob.progress.total} reqs
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                  {inspectedJob.progress?.live_tps == null && inspectedJob.status !== "running" && (
-                    <div className="text-[var(--text-sec)] tabular-mono">
-                      阶段：{inspectedJob.progress?.stage || "—"}
-                    </div>
-                  )}
-                  {Array.isArray(inspectedJob.eval_summary) && inspectedJob.eval_summary.length > 0 && (
-                    <div className="rounded-[8px] border border-[var(--emerald)]/35 bg-[var(--emerald-soft)]/50 px-3.5 py-2 flex flex-col gap-1">
-                      <div className="text-[11px] font-semibold text-[var(--text-sec)]">评测分数</div>
-                      <div className="flex flex-wrap items-center gap-3">
-                        {inspectedJob.eval_summary.map((ev) => (
-                          <div key={ev.eval_id} className="flex items-baseline gap-2">
-                            <span className="font-bold text-[var(--text)] tabular-mono">
-                              {ev.suite_name}
-                            </span>
-                            {ev.correct_rate != null ? (
-                              <span
-                                className={cn(
-                                  "text-lg font-extrabold tabular-mono",
-                                  ev.passed === false ? "text-[var(--crimson)]" : "text-[var(--emerald)]"
-                                )}
-                              >
-                                {fmtNum(ev.correct_rate * 100, 2)}%
-                              </span>
-                            ) : (
-                              <Badge tone="neutral">{ev.status || "—"}</Badge>
-                            )}
-                            {ev.cases_count != null && (
-                              <span className="text-[11px] text-[var(--text-muted)] tabular-mono">
-                                ({ev.cases_count} 题)
-                              </span>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                  {inspectedJob.error_message && (
-                    <div className="text-[var(--crimson)] font-medium">
-                      错误：{inspectedJob.error_message}
-                    </div>
-                  )}
-
-                  {/* Suite Step Progress */}
-                  {Array.isArray(inspectedJob.progress?.steps) &&
-                    inspectedJob.progress!.steps!.length > 0 && (
-                      <div className="border-t border-[var(--border)] pt-2 flex flex-col gap-1">
-                        <div className="font-semibold text-[var(--text-sec)]">
-                          套件步骤 ({inspectedJob.progress?.completed_steps ?? 0}/
-                          {inspectedJob.progress?.total_steps ?? inspectedJob.progress!.steps!.length})
-                        </div>
-                        {inspectedJob.progress!.steps!.map((st) => (
-                          <div
-                            key={st.index}
-                            className="flex items-center justify-between gap-2 tabular-mono text-[11px]"
-                          >
-                            <span>
-                              #{st.index} {st.type}
-                            </span>
-                            <Badge
-                              tone={
-                                st.status === "succeeded"
-                                  ? st.result_passed === false
-                                    ? "danger"
-                                    : "success"
-                                  : st.status === "failed"
-                                  ? "danger"
-                                  : st.status === "running"
-                                  ? "brand"
-                                  : "neutral"
-                              }
-                            >
-                              {st.status}
-                            </Badge>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                  {((inspectedJob.run_ids?.length || 0) > 0 ||
-                    (inspectedJob.eval_ids?.length || 0) > 0) && (
-                    <div className="border-t border-[var(--border)] pt-2 flex flex-wrap items-center justify-between gap-2">
-                      <span className="tabular-mono text-[11px] text-[var(--text-muted)]">
-                        产出：{inspectedJob.run_ids?.length || 0} 条性能记录 ·{" "}
-                        {inspectedJob.eval_ids?.length || 0} 条正确性记录
-                      </span>
-                      <div className="inline-flex flex-wrap items-center gap-1.5">
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          aria-label={`将任务 ${inspectedJob.job_id} 设为基线 A`}
-                          onClick={() => onSelectAsBase(inspectedJob)}
-                        >
-                          <span>设为基线 A</span>
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="primary"
-                          size="sm"
-                          aria-label={`将任务 ${inspectedJob.job_id} 设为候选 B 并对比`}
-                          onClick={() => onSelectAsCand(inspectedJob)}
-                        >
-                          <GitCompareArrows className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                          <span>设为候选 B</span>
-                        </Button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-[var(--text-sec)]">
-                    完整执行日志（含 aib bench 汇总表格）
-                  </span>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={!inspectedJob.logs_text}
-                    onClick={() => {
-                      if (!inspectedJob.logs_text) return;
-                      navigator.clipboard?.writeText(inspectedJob.logs_text);
-                      setCopiedLogs(true);
-                      window.setTimeout(() => setCopiedLogs(false), 1500);
-                    }}
-                  >
-                    {copiedLogs ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-[var(--emerald)]" strokeWidth={2} aria-hidden="true" />
-                        <span>已复制日志</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                        <span>复制完整日志</span>
-                      </>
-                    )}
-                  </Button>
-                </div>
-
-                <pre
-                  ref={logPreRef}
-                  tabIndex={0}
-                  role="region"
-                  aria-label="任务执行日志输出"
-                  className="m-0 flex-1 min-h-[260px] max-h-[55vh] rounded-[10px] border border-[var(--border)] bg-[#0c0c14] p-3.5 text-xs text-[#e6e6f0] overflow-auto whitespace-pre tabular-mono leading-relaxed"
-                >
-                  {inspectedJob.logs_text || "等待任务输出日志..."}
-                </pre>
-              </>
-            ) : (
-              <div className="py-12 text-center text-xs text-[var(--text-muted)]">暂无可检视的任务</div>
-            )}
-          </div>
-        </SheetContent>
-      </Sheet>
+    <section aria-label="执行日志" className="flex min-h-[17rem] flex-1 flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <h3 className="font-semibold">{job.logs_truncated_in_event ? "最近日志" : "执行日志"}</h3>
+        <div className="flex flex-wrap gap-1">
+          {snapshot !== null && (
+            <Button size="sm" variant="ghost" onClick={toBottom}>
+              <ArrowDownToLine className="size-4" aria-hidden="true" />回到底部
+            </Button>
+          )}
+          <CopyButton label="复制日志" getText={() => logs || ""} disabled={!logs} />
+        </div>
+      </div>
+      <pre ref={output} tabIndex={0} role="region" aria-label="任务执行日志输出"
+        className="tabular-mono m-0 min-h-0 flex-1 overflow-auto rounded-[10px] bg-[#0c192c] p-4 text-xs leading-relaxed whitespace-pre text-[#e0edfc] select-text"
+        onScroll={({ currentTarget: el }) => {
+          const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 14;
+          if (atBottom) setSnapshot(null);
+          else if (logs && snapshot === null) setSnapshot(logs);
+        }}>
+        {logs || (active ? "等待任务输出日志…" : "暂无日志")}
+      </pre>
+    </section>
   );
 }

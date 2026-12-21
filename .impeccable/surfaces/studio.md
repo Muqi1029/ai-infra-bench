@@ -14,14 +14,14 @@
 
 ## Direction contract
 
-THESIS: AIB Studio operates as a precision metrology and telemetry bench rather than a generic SaaS card grid, eliminating nested boxes and modal interruptions in favor of hairline-divided flat work tables paired with deep right-hand inspection sheets.
+THESIS: See inference reachability and recent workload first. Pick a service and launch a test with the same target.
 
-OWN-WORLD: Anchored deep graphite-indigo navigation rail (`#111622`) against a cool mineral work ground (`#f3f5f8` light / `#0b0f17` dark) and crisp flat work planes (`#ffffff` / `#121826`) separated by 1px structural hairlines (`#dce2ec` / `#1f293d`); cobalt-cyan operational accent (`#0284c7` / `#38bdf8`), emerald/amber/crimson semantic states, crisp geometric UI sans paired with tabular monospace strictly for endpoints, parameters, and numeric readouts, and uniform 1.75px Lucide vector icons.
+OWN-WORLD: Graphite navigation rail, mineral canvas, white or midnight panels. Cobalt ties the selected service to its throughput trace. Teal distinguishes cache hits. Geist for controls, tabular Geist Mono for measurements.
 
-STORY: On arrival, the engineer immediately reads live cluster health and KV-cache load across registered backends, launches clean benchmark or numerical verification suites in three clicks, evaluates A/B session deltas on the Pareto frontier, and pulls open a slide-over sheet whenever raw logs, advanced sweep knobs, or per-token logprob diffs are needed.
+STORY: Inspect live services, open a prefilled test, verify the plan, follow the job, then compare its results against a baseline. Secondary controls open in context.
 
-FIRST VIEWPORT: A fixed `228px` graphite-indigo left rail (`AI Infra Bench Studio` title, live SSE pulse badge, four primary workspace nav items with live counts, active-job status trigger, refresh and theme controls) beside a full-height work canvas opening with a flat inline Backend URL registration bar and `接入命令` sheet button, followed by the signature Fleet Telemetry Ledger (structured rows with inline KV-cache fill bars, tabular `tok/s` & `Run/Wait` readouts, and row actions) above dual side-by-side Recharts (`实时生成吞吐` and `KV Cache & Prefix Hit`).
+FIRST VIEWPORT: A compact rail beside the service list. Each row pairs status and load with a test action. Selecting a row links its real samples to two synchronized charts below. On small screens the list stacks measurements and keeps testing within reach. With no services, show one direct connection form and a CLI alternative.
 
-FORM: Precision Telemetry Bench (position 1, `seed: none (unavailable)`).
+FORM: Fleet telemetry ledger, position 1, seed: none (unavailable).
 
 FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance

@@ -42,6 +42,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { Badge } from "../components/ui/badge";
 import {
+  ConfirmDialog,
   Sheet,
   SheetContent,
   SheetDescription,
@@ -51,6 +52,7 @@ import {
 
 interface CorrectnessTabProps {
   compareData: CompareResponse;
+  singleExecution: boolean;
   platformInfo: PlatformInfo;
   initialInspect?: {
     evalId: string;
@@ -66,6 +68,7 @@ const PAGE_LIMIT = 50;
 
 export function CorrectnessTab({
   compareData,
+  singleExecution,
   platformInfo,
   initialInspect,
   onSyncUrlEval,
@@ -93,6 +96,9 @@ export function CorrectnessTab({
 
   // Badcase regression suites & "Add to Regression Set" draft flow
   const [badcaseSuites, setBadcaseSuites] = React.useState<BadcaseSuite[]>([]);
+  const [deletingSuite, setDeletingSuite] = React.useState<BadcaseSuite | null>(null);
+  const [runningSuite, setRunningSuite] = React.useState<string | null>(null);
+  const [importing, setImporting] = React.useState(false);
   const [loadingSuites, setLoadingSuites] = React.useState(false);
   const [suiteActionMsg, setSuiteActionMsg] = React.useState<string | null>(null);
   const [suiteActionErr, setSuiteActionErr] = React.useState<string | null>(null);
@@ -187,6 +193,8 @@ export function CorrectnessTab({
   }
 
   async function handleImportSuite() {
+    if (importing) return;
+    setImporting(true);
     setSuiteActionErr(null);
     setSuiteActionMsg(null);
     try {
@@ -199,6 +207,8 @@ export function CorrectnessTab({
       await reloadBadcaseSuites();
     } catch (err: any) {
       setSuiteActionErr(err?.message || "导入失败");
+    } finally {
+      setImporting(false);
     }
   }
 
@@ -211,6 +221,8 @@ export function CorrectnessTab({
       setSuiteActionErr("当前无可用目标会话");
       return;
     }
+    if (runningSuite) return;
+    setRunningSuite(suite.suite_id);
     try {
       const job = await submitJobPayload({
         job_type: "badcase",
@@ -225,6 +237,8 @@ export function CorrectnessTab({
       setSuiteActionMsg(`已提交 Badcase 回归任务 ${shortId(job.job_id)}，请在任务进度中查看执行结果。`);
     } catch (err: any) {
       setSuiteActionErr(err?.message || "提交回归任务失败");
+    } finally {
+      setRunningSuite(null);
     }
   }
 
@@ -232,15 +246,6 @@ export function CorrectnessTab({
   const abortRef = React.useRef<AbortController | null>(null);
 
   const items = compareData.correctness || [];
-  const singleExecution = Boolean(
-    compareData.single_execution ??
-      (compareData.comparison_mode === "single" || compareData.same_session)
-  );
-  const baseName =
-    compareData.baseline_session?.name || compareData.baseline_session_id || "Baseline";
-  const candName =
-    compareData.candidate_session?.name || compareData.candidate_session_id || "Candidate";
-
   const loadCasesPage = React.useCallback(
     async (opts: {
       candEvalId: string;
@@ -368,7 +373,7 @@ export function CorrectnessTab({
     );
     openInspector(
       initialInspect.evalId,
-      initialInspect.baseEvalId ?? matchItem?.baseline_eval_id ?? null,
+      singleExecution ? null : initialInspect.baseEvalId ?? matchItem?.baseline_eval_id ?? null,
       initialInspect.change || "all",
       matchItem?.reference_warning,
       matchItem?.candidate_eval_ids,
@@ -506,7 +511,7 @@ export function CorrectnessTab({
             Badcase 回归集管理
           </h3>
           <p className="text-[12px] text-[var(--text-muted)] m-0 mt-0.5">
-            管理从退化样本沉淀或 YAML 导入的脱敏回归用例（共享 Studio 禁用自定义 Python checker）。
+            可从样本明细添加用例，或导入 YAML。共享 Studio 不支持自定义 Python 检查器。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -543,6 +548,7 @@ export function CorrectnessTab({
           </div>
           <textarea
             rows={7}
+            aria-label="回归集 YAML 内容"
             value={importYaml}
             onChange={(e) => setImportYaml(e.target.value)}
             className="w-full p-2.5 rounded-[8px] border border-[var(--control-border)] bg-[var(--surface)] text-[var(--text)] font-mono text-[11.5px]"
@@ -551,7 +557,7 @@ export function CorrectnessTab({
             <Button variant="secondary" size="sm" onClick={() => setImportOpen(false)}>
               取消
             </Button>
-            <Button variant="primary" size="sm" onClick={handleImportSuite}>
+            <Button variant="primary" size="sm" loading={importing} onClick={handleImportSuite}>
               <Plus className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
               <span>确认导入</span>
             </Button>
@@ -563,7 +569,7 @@ export function CorrectnessTab({
         <div className="p-4 text-xs text-[var(--text-muted)]">正在加载回归集...</div>
       ) : badcaseSuites.length === 0 ? (
         <div className="p-4 text-xs text-[var(--text-muted)]">
-          暂无已保存回归集；可点击上方「导入 YAML」或在样本明细点击「加入回归集」创建。
+          暂无已保存的回归集。
         </div>
       ) : (
         <div className="divide-y divide-[var(--border)]">
@@ -573,7 +579,7 @@ export function CorrectnessTab({
               className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-[var(--surface-subtle)]/40"
             >
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="font-bold text-[var(--text)]">{suite.name}</span>
                   <span className="tabular-mono text-[11px] text-[var(--text-muted)]">
                     {suite.suite_id}
@@ -586,24 +592,22 @@ export function CorrectnessTab({
                   </Badge>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button asChild variant="secondary" size="sm">
                   <a href={buildBadcaseSuiteExportUrl(suite.suite_id)} download={`${suite.suite_id}.yaml`}>
                     <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                     <span>导出 YAML</span>
                   </a>
                 </Button>
-                <Button variant="secondary" size="sm" onClick={() => handleRunBadcaseSuite(suite)}>
+                <Button variant="secondary" size="sm" loading={runningSuite === suite.suite_id}
+                  disabled={!!runningSuite} onClick={() => handleRunBadcaseSuite(suite)}>
                   <Play className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                   <span>在当前会话复跑</span>
                 </Button>
                 <Button
-                  variant="secondary"
+                  variant="danger"
                   size="sm"
-                  onClick={async () => {
-                    await deleteBadcaseSuite(suite.suite_id);
-                    await reloadBadcaseSuites();
-                  }}
+                  onClick={() => setDeletingSuite(suite)}
                 >
                   <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                   <span>删除</span>
@@ -613,6 +617,15 @@ export function CorrectnessTab({
           ))}
         </div>
       )}
+      <ConfirmDialog open={!!deletingSuite} onOpenChange={(open) => { if (!open) setDeletingSuite(null); }}
+        title={`删除回归集「${deletingSuite?.name || ""}」？`} description="删除后无法恢复此回归集。"
+        onConfirm={async () => {
+          if (!deletingSuite) return;
+          await deleteBadcaseSuite(deletingSuite.suite_id);
+          setSuiteActionMsg("已删除回归集「" + deletingSuite.name + "」。");
+          setSuiteActionErr(null);
+          await reloadBadcaseSuites();
+        }} />
     </div>
   );
 
@@ -623,11 +636,11 @@ export function CorrectnessTab({
           <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-[10px] bg-[var(--surface-subtle)] text-[var(--brand)]">
             <ShieldCheck className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
           </div>
-          <h3 className="text-[15px] font-bold text-[var(--text)] m-0">
+          <h3 className="text-sm font-bold text-[var(--text)] m-0">
             当前所选会话暂无正确性评测记录
           </h3>
           <p className="text-[13px] text-[var(--text-muted)] max-w-lg mx-auto mt-1.5 mb-4">
-            支持数据集精度评测（逐题对→错/错→对追踪）、Badcase 回归集门禁、Logits 逐位置对数概率对齐与 Hidden States 张量对比。
+            完成数据集、Badcase、Logits 或 Hidden States 评测后，可以在这里查看结论和逐条明细。
           </p>
           <Button variant="primary" size="sm" onClick={onJumpToLaunch}>
             <Play className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
@@ -645,13 +658,11 @@ export function CorrectnessTab({
         <div className="px-5 py-3.5 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 id="corr-table-heading" className="text-sm font-bold m-0 text-[var(--text)]">
-              {singleExecution
-                ? `单次执行正确性成绩单（${candName}）`
-                : `正确性对比成绩单（${baseName} vs ${candName}）`}
+              {singleExecution ? "正确性评测结果" : "正确性对比结果"}
             </h3>
-            <p className="text-xs text-[var(--text-muted)] m-0 mt-0.5">
-              点击变化题数直接进入已筛选的后端分页样本抽屉；未设规则时显示「未判定」，颜色仅表示变化方向
-            </p>
+            {!singleExecution && (
+              <p className="mt-1 text-xs text-[var(--text-muted)]">点击变化题数查看对应样本。</p>
+            )}
           </div>
           {platformInfo.capabilities?.eval_hidden_states === false && (
             <Badge tone="warning">未安装 numpy：Hidden States 不可用</Badge>
@@ -659,14 +670,14 @@ export function CorrectnessTab({
         </div>
 
         <div tabIndex={0} role="region" aria-labelledby="corr-table-heading" className="overflow-x-auto">
-          <table className="w-full border-collapse text-[12.5px] tabular-nums whitespace-nowrap">
+          <table data-single={singleExecution} className="compare-evals w-full border-collapse text-[13px] tabular-nums whitespace-nowrap">
             <thead className="bg-[var(--surface-subtle)] text-[var(--text-muted)] text-[11px] uppercase tracking-wider border-b border-[var(--border)]">
               <tr>
                 <th scope="col" className="py-2.5 pl-4 pr-3 text-left font-semibold">评测套件 / 类型</th>
                 <th scope="col" className="py-2.5 px-2.5 text-right font-semibold">基线 A</th>
-                <th scope="col" className="py-2.5 px-2.5 text-right font-semibold">候选 B</th>
-                <th scope="col" className="py-2.5 px-2.5 text-right font-semibold">差值 / 数值误差</th>
-                <th scope="col" className="py-2.5 px-3 text-left font-semibold">样本变化 / 失败 / 截断</th>
+                <th scope="col" className="py-2.5 px-2.5 text-right font-semibold">{singleExecution ? "实测值" : "候选 B"}</th>
+                <th scope="col" className="py-2.5 px-2.5 text-right font-semibold">{singleExecution ? "样本 / 误差" : "差值 / 误差"}</th>
+                <th scope="col" className="py-2.5 px-3 text-left font-semibold">{singleExecution ? "样本详情" : "样本变化"}</th>
                 <th scope="col" className="py-2.5 px-2.5 text-left font-semibold">判定</th>
                 <th scope="col" className="py-2.5 pl-2.5 pr-4 text-right font-semibold">明细</th>
               </tr>
@@ -691,8 +702,12 @@ export function CorrectnessTab({
                         </Badge>
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)] tabular-mono mt-0.5">
-                        {item.candidate_eval_id ? `Cand: ${shortId(item.candidate_eval_id)}` : "候选缺失"}
-                        {!singleExecution && item.baseline_eval_id ? ` · Base: ${shortId(item.baseline_eval_id)}` : ""}
+                        {singleExecution ? shortId(targetEvalId) : (
+                          <span className="inline-flex flex-wrap gap-x-2">
+                            <span>A {shortId(item.baseline_eval_id)}</span>
+                            <span>B {shortId(item.candidate_eval_id)}</span>
+                          </span>
+                        )}
                         {item.rounds && item.rounds.length > 1 ? ` · ${item.rounds.length} 轮` : ""}
                       </div>
                       {item.reference_warning && (
@@ -728,7 +743,7 @@ export function CorrectnessTab({
                       {isDs || isBc ? (
                         <div>
                           <div>{fmtPct(item.candidate_accuracy)}</div>
-                          {item.candidate_total != null && (
+                          {!singleExecution && item.candidate_total != null && (
                             <div className="text-[11px] text-[var(--text-muted)] font-normal">
                               {item.candidate_total} 题
                             </div>
@@ -742,7 +757,9 @@ export function CorrectnessTab({
                     </td>
 
                     <td className="py-3 px-2.5 text-right tabular-mono">
-                      {isBc ? (
+                      {singleExecution && (isDs || isBc) ? (
+                        item.candidate_total != null ? item.candidate_total + " 题" : "—"
+                      ) : isBc ? (
                         item.baseline_accuracy != null && item.candidate_accuracy != null ? (
                           <span
                             className={cn(

@@ -255,6 +255,17 @@ export function applyQuickPreset(
   return prev;
 }
 
+/** Keep the imported suite available when temporarily editing a simple preset. */
+export function chooseLaunchPreset(prev: LaunchFormState, preset: QuickPresetId): LaunchFormState {
+  const next = applyQuickPreset(prev, preset);
+  if (prev.preservedSteps?.length) {
+    next.preservedSteps = prev.preservedSteps;
+    next.preservedReasons = prev.preservedReasons;
+    next.simpleFormLossWarnings = prev.simpleFormLossWarnings;
+  }
+  return next;
+}
+
 export function detectActivePreset(form: LaunchFormState): QuickPresetId {
   if (form.yamlMode || form.preservedStepMode) return "custom";
   if (
@@ -380,6 +391,7 @@ export function parseStrictNumList(
     return { ok: false, error: "请至少填写一个数值" };
   }
   const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
+  if (!tokens.length) return { ok: false, error: "请至少填写一个数值" };
   const out: number[] = [];
   for (const tok of tokens) {
     const parsed = opts.isFloat
@@ -515,6 +527,28 @@ export function parseCustomHeaders(
     headers[key] = val;
   }
   return { ok: true, headers };
+}
+
+/** Guard the registered service the operator actually picked, even across
+ * a live registry update. A push target can still accept an explicit URL. */
+export function buildLaunchPlan(
+  target: LaunchTargetPreset,
+  form: LaunchFormState,
+  registeredUrl?: string
+): BuildSubmissionResult {
+  const plan = buildJobSubmission(target, form);
+  if (target.onlineTarget === MANUAL_TARGET_VALUE) return plan;
+  const push = registeredUrl?.startsWith("push://");
+  const entered = target.baseUrl.trim().replace(/\/+$/, "");
+  const changed = !registeredUrl || (!push && registeredUrl.replace(/\/+$/, "") !== entered);
+  if (!changed && (!push || entered)) return plan;
+  const field = changed ? "job-online-trigger" : "job-base-url";
+  const message = changed
+    ? "服务已移除或地址有变，请重新选择服务或手动输入地址。"
+    : "此服务仅推送指标，请补充推理地址。";
+  return {
+    ok: false, firstErrorField: field, errors: { ...plan.errors, [field]: message }, previewLines: [],
+  };
 }
 
 export function buildJobSubmission(

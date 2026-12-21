@@ -39,8 +39,8 @@ export function PlotMetricsFrame({
   baselineSessionId,
   workload,
   stat = "p95",
-  title = "plot-metrics 性能全景与 Pareto 交互图表",
-  subtitle = "复用 aib plot-metrics 引擎 · 支持吞吐/延迟/Pareto/基线偏差对比、SLO 阈值线与多轮中位数汇总",
+  title = "性能趋势与 Pareto 前沿",
+  subtitle = "比较不同负载下的吞吐与延迟，查看相对基线的变化。",
   minHeight = 480,
 }: PlotMetricsFrameProps) {
   const frameId = React.useId();
@@ -166,7 +166,7 @@ export function PlotMetricsFrame({
             </a>
           </Button>
           <Button asChild variant="secondary" size="sm" className="min-h-[30px] px-2.5">
-            <a href={downloadUrl}>
+            <a href={downloadUrl} aria-label="导出图表 HTML">
               <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
               <span>导出 HTML</span>
             </a>
@@ -177,7 +177,7 @@ export function PlotMetricsFrame({
       <div className="relative w-full bg-[var(--surface)]">
         {loading && (
           <div className="px-5 py-3 text-xs text-[var(--text-muted)] border-b border-[var(--border)] bg-[var(--surface-subtle)]/50">
-            正在加载 plot-metrics 交互图表...
+            正在加载交互图表…
           </div>
         )}
         <iframe

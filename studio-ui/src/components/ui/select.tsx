@@ -14,7 +14,7 @@ export const SelectTrigger = React.forwardRef<
   <SelectPrimitive.Trigger
     ref={ref}
     className={cn(
-      "flex w-full min-h-[38px] items-center justify-between gap-2 rounded-[8px] border border-[var(--control-border)] bg-[var(--control-bg)] px-3 py-1.5 text-[13.5px] text-[var(--text)] hover:border-[var(--control-border-hover)] cursor-pointer transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-55 [&>span]:line-clamp-1 text-left",
+      "ui-field flex w-full min-w-0 min-h-[40px] items-center justify-between gap-2 rounded-[8px] border border-[var(--control-border)] bg-[var(--control-bg)] px-3 py-1.5 text-[13.5px] text-[var(--text)] hover:border-[var(--control-border-hover)] cursor-pointer transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-55 [&>span:first-child]:min-w-0 [&>span:first-child]:truncate text-left",
       className
     )}
     {...props}
@@ -36,8 +36,9 @@ export const SelectContent = React.forwardRef<
       ref={ref}
       position={position}
       sideOffset={5}
+      collisionPadding={8}
       className={cn(
-        "relative z-50 max-h-80 min-w-[8rem] overflow-hidden rounded-[10px] border border-[var(--control-border)] bg-[var(--surface)] text-[var(--text)] shadow-[var(--overlay-shadow)]",
+        "relative z-50 max-h-[min(20rem,var(--radix-select-content-available-height))] max-w-[calc(100vw-1rem)] min-w-[min(11rem,calc(100vw-1rem))] overflow-hidden rounded-[10px] border border-[var(--control-border)] bg-[var(--surface)] text-[var(--text)] shadow-[var(--overlay-shadow)]",
         position === "popper" && "w-[var(--radix-select-trigger-width)]",
         className
       )}
@@ -62,7 +63,7 @@ export const SelectItem = React.forwardRef<
   <SelectPrimitive.Item
     ref={ref}
     className={cn(
-      "relative flex w-full cursor-pointer select-none items-center rounded-[6px] py-2 pl-8 pr-3 text-[13px] text-[var(--text)] outline-none data-[highlighted]:bg-[var(--surface-subtle)] data-[state=checked]:bg-[var(--brand-soft)] data-[state=checked]:font-semibold data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+      "relative flex w-full cursor-pointer [overflow-wrap:anywhere] select-none items-center rounded-[6px] py-2 pl-8 pr-3 text-[13px] text-[var(--text)] outline-none data-[highlighted]:bg-[var(--surface-subtle)] data-[state=checked]:bg-[var(--brand-soft)] data-[state=checked]:font-semibold data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
       className
     )}
     {...props}

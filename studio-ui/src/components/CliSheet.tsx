@@ -1,7 +1,6 @@
-import * as React from "react";
-import { Check, Copy, ExternalLink } from "lucide-react";
+import { ExternalLink } from "lucide-react";
 import { Badge } from "./ui/badge";
-import { Button } from "./ui/button";
+import { CopyButton } from "./ui/copy-button";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "./ui/sheet";
 
 interface CliSheetProps {
@@ -23,55 +22,36 @@ export function CliSheet({
   promBaseUrl,
   grafanaBaseUrl,
 }: CliSheetProps) {
-  const [copied, setCopied] = React.useState(false);
-
   return (
       <Sheet open={open} onOpenChange={onOpenChange}>
         <SheetContent className="max-w-lg">
           <SheetHeader>
-            <SheetTitle>GPU 服务自动注册命令与平台能力</SheetTitle>
+            <SheetTitle>自动注册服务</SheetTitle>
             <SheetDescription>
-              在推理节点启动命令前包裹此命令即可自动注册上线，进程退出自动下线归档
+              在 GPU 节点运行，服务启动时自动接入，进程退出后会话归档。
             </SheetDescription>
           </SheetHeader>
           <div className="p-5 flex-1 overflow-y-auto flex flex-col gap-4">
             <div>
               <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-semibold text-[var(--text-sec)]">启动包裹命令</span>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(command);
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 1500);
-                  }}
-                >
-                  {copied ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-[var(--emerald)]" strokeWidth={2} aria-hidden="true" />
-                      <span>已复制</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      <span>复制命令</span>
-                    </>
-                  )}
-                </Button>
+                <span className="text-xs font-semibold text-[var(--text-sec)]">SGLang 启动示例</span>
+                <CopyButton label="复制命令" getText={() => command} />
               </div>
               <pre
                 tabIndex={0}
                 role="region"
                 aria-label="GPU 服务启动自动注册命令"
-                className="m-0 rounded-[8px] border border-[var(--border)] bg-[#0c0c14] p-3.5 text-xs text-[#e6e6f0] overflow-x-auto whitespace-pre-wrap break-all tabular-mono"
+                className="m-0 rounded-[8px] border border-[var(--border)] bg-[#101a2b] p-3.5 text-xs text-[#e6e6f0] overflow-x-auto whitespace-pre-wrap break-all tabular-mono"
               >
                 <code>{command}</code>
               </pre>
+              <p className="mt-3 text-[13px] text-[var(--text-muted)]">
+                请将 <code>/path/to/model</code> 换成模型路径。使用 SSH 转发时，将 <code>--server</code> 换成 GPU 节点可以访问的 Studio 地址。
+              </p>
             </div>
 
             <div className="border-t border-[var(--border)] pt-4 flex flex-col gap-2 text-xs">
-              <div className="font-semibold text-[var(--text-sec)]">平台组件与 API 能力</div>
+              <div className="font-semibold text-[var(--text-sec)]">平台信息</div>
               <div className="flex items-center justify-between py-1">
                 <span className="text-[var(--text-muted)]">Studio API 版本</span>
                 <Badge tone="brand" className="tabular-mono">
@@ -98,7 +78,7 @@ export function CliSheet({
                   </a>
                 ) : (
                   <Badge tone="neutral" className="tabular-mono">
-                    按需关闭 (--no-prometheus)
+                    未启用
                   </Badge>
                 )}
               </div>

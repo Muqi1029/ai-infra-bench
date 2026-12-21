@@ -1,0 +1,99 @@
+.history-panel { container-type: inline-size; }
+.history-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px 22px;
+  padding-inline: 20px;
+}
+.history-toolbar search { min-width: 0; flex: 1; max-width: 850px; }
+.history-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-block: 12px;
+}
+.history-filters > div:first-child { flex: 1 1 205px; }
+.history-filters .ui-field { min-height: 36px; font-size: 13px; border-color: var(--border); }
+.history-filters .ui-field:hover { border-color: var(--control-border); }
+.history-filters input { background-color: var(--well); }
+.history-pair { padding: 10px 20px; }
+.history-pair > div { min-width: 0; }
+.history-pair > div > span:first-child { color: var(--text-muted); font-weight: 500; }
+.history-pair > div > span:not(:first-child) { padding-left: 10px; }
+.history-pair button[title]:hover { background: var(--surface-hover); }
+.history-table-wrap { container-type: inline-size; width: 100%; overflow-x: auto; }
+.history-table {
+  table-layout: fixed;
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.history-table thead { background: var(--well); }
+.history-table th { padding-block: 11px; font-weight: 500; }
+.history-table td { padding-block: 14px; vertical-align: middle; border-top: 1px solid var(--border); }
+.history-table :is(td, th):first-child { padding-left: 20px; }
+.history-table :is(td, th):last-child { padding-right: 20px; }
+.history-table td > div > span:has(> .lucide) { overflow-wrap: anywhere; }
+.history-table :is(td, th):last-child > div { flex-wrap: wrap; row-gap: 6px; }
+.history-table td:last-child .ui-button { min-height: 34px; }
+.history-table button[aria-pressed="true"] { color: var(--brand); background: var(--brand-soft); }
+.history-table-sessions td:nth-child(2) > div:first-child { flex-wrap: wrap; }
+.history-table-jobs td:nth-child(2) > div:first-child { flex-wrap: wrap; }
+.history-table-jobs td:first-child > div:first-child { flex-wrap: wrap; }
+.history-table tbody > tr:hover { background-color: var(--well); }
+.history-table-sessions td:nth-child(4) { font-size: 12px; }
+.history-table-sessions td:first-child { vertical-align: middle; }
+.history-table-sessions td:first-child input { vertical-align: middle; }
+.trend-controls .ui-field { min-height: 34px; }
+
+@container (width < 900px) {
+  .history-toolbar { flex-direction: column; align-items: stretch; gap: 0; }
+  .history-toolbar .view-toggle { border-bottom: 1px solid var(--border); }
+  .history-toolbar .view-toggle button { min-height: 48px; }
+  .trend-controls .ui-button { font-size: 12px; }
+}
+@container (width < 780px) {
+  .history-table, .history-table tbody { display: block; }
+  .history-table thead, .history-table colgroup { display: none; }
+  .history-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 14px;
+    padding: 16px;
+  }
+  .history-table tbody tr + tr { border-top: 1px solid var(--border); }
+  .history-table tbody tr td:nth-child(n) { min-width: 0; padding: 0; border: 0; text-align: left; }
+  .history-table-jobs td:first-child { grid-column: 1 / -1; }
+  .history-table-jobs td:nth-child(2)::before, .history-table-jobs td:nth-child(3)::before,
+  .history-table-sessions td:nth-child(3)::before, .history-table-sessions td:nth-child(4)::before {
+    content: var(--cell-label);
+    display: block;
+    margin-bottom: 3px;
+    color: var(--text-muted);
+    font-size: 12px;
+  }
+  .history-table-jobs td:nth-child(2) { --cell-label: var(--label-2); }
+  .history-table-jobs td:nth-child(3), .history-table-sessions td:nth-child(3) { --cell-label: var(--label-3); }
+  .history-table-sessions td:nth-child(4) { --cell-label: var(--label-4); }
+  .history-table-sessions td:first-child { grid-column: 2; grid-row: 1; justify-self: end; z-index: 1; }
+  .history-table-sessions td:nth-child(2) { grid-column: 1 / -1; grid-row: 1; margin-right: 26px; }
+  .history-table-sessions td:nth-child(4) > div { align-items: flex-start; }
+  .history-table td:last-child { grid-column: 1 / -1; }
+  .history-table tbody td:last-child > div { display: flex; justify-content: flex-start; gap: 8px; }
+  .history-table tbody td:last-child > div > [aria-expanded] { margin-left: auto; }
+  .history-table td:last-child .ui-button { min-height: 38px; }
+}
+@container (width < 610px) {
+  .history-toolbar { padding-inline: 14px; }
+  .history-filters > div:first-child { flex-basis: 100%; }
+  .history-filters > div:not(:first-child) { flex: 1 1 100px; }
+  .history-pair { padding: 12px 14px; }
+  .history-pair > div { align-items: flex-start; flex-direction: column; }
+  .history-pair > div > span:first-child { display: none; }
+  .history-pair > div > span > span { overflow-wrap: anywhere; }
+  .trend-controls { padding-inline: 14px; }
+  .trend-controls .ui-button { white-space: normal; }
+}

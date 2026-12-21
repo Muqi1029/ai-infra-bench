@@ -16,7 +16,7 @@ export function EmptyState({ icon: Icon, title, description, children, className
       <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-[10px] bg-[var(--surface-subtle)] text-[var(--brand)]">
         <Icon className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
       </div>
-      <h3 className="text-[15px] font-bold text-[var(--text)] m-0">{title}</h3>
+      <h3 className="text-sm font-bold text-[var(--text)] m-0">{title}</h3>
       {description && (
         <p className="text-[13px] text-[var(--text-muted)] max-w-lg mx-auto mt-1.5 mb-4">
           {description}

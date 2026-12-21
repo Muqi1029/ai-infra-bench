@@ -1,0 +1,113 @@
+.launch-view { container-type: inline-size; }
+.launch-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(286px, 28%);
+  gap: 20px;
+  align-items: start;
+}
+.launch-fields { container-type: inline-size; }
+.launch-fields > div:not(.sr-only) { padding: 22px 24px; }
+.launch-fields h2, .launch-fields h3 { font-size: 16px; font-weight: 600; }
+.launch-fields .ui-field, .service-filters .ui-field { border-color: color-mix(in srgb, var(--control-border) 62%, var(--border)); }
+.launch-fields .ui-field:is(:hover, :focus-visible) { border-color: var(--brand); }
+.launch-fields .ui-field[aria-invalid="true"] { border-color: var(--crimson); }
+.target-grid, .workload-grid, .suite-switches { display: grid; gap: 16px; }
+.target-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.workload-grid, .suite-switches { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.suite-switches { gap: 8px; }
+.suite-switches label { border-color: var(--border); }
+.suite-switches label:has([aria-checked="true"]) { border-color: var(--brand); }
+.preset-options {
+  display: flex;
+  align-items: stretch;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.preset-options button {
+  padding: 8px 12px;
+  flex: 1 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-weight: 500;
+  font-size: 13px;
+  color: var(--text-sec);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 150ms, color 150ms, border-color 150ms;
+}
+.preset-options button:hover { border-color: var(--control-border); }
+.preset-options button[aria-pressed="true"] {
+  background: var(--brand-soft);
+  color: var(--brand);
+  border-color: var(--brand);
+  font-weight: 600;
+}
+.execution-plan {
+  position: sticky;
+  top: 24px;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 48px);
+  overflow: auto;
+  font-size: 13px;
+}
+.execution-plan > h2 { padding: 20px 20px 0; }
+.plan-target {
+  margin-top: 14px;
+  padding: 0 20px 18px;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.plan-content { padding: 18px 20px; }
+.plan-steps { display: flex; flex-direction: column; gap: 16px; overflow-wrap: anywhere; }
+.plan-steps > li + li { padding-top: 14px; border-top: 1px solid var(--border); }
+.plan-steps dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 10px 14px;
+  margin-top: 14px;
+}
+.plan-steps dt { color: var(--text-muted); }
+.plan-steps dd { text-align: right; font-weight: 550; font-variant-numeric: tabular-nums; }
+.plan-actions {
+  padding: 16px 18px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  border-top: 1px solid var(--border);
+  background: var(--well);
+}
+.plan-actions > p { display: flex; align-items: flex-start; gap: 6px; padding-bottom: 4px; }
+.plan-actions > p svg { margin-top: 2px; }
+@container (width >= 960px) {
+  .launch-view .jump-plan { display: none; }
+}
+@container (width < 960px) {
+  .launch-layout { grid-template-columns: minmax(0, 1fr); }
+  .execution-plan { position: static; max-height: none; }
+}
+@container (width < 660px) {
+  .launch-fields > div:not(.sr-only) { padding: 18px; }
+  .suite-switches, .workload-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .workload-grid > :last-child { grid-column: 1 / -1; }
+  .preset-options button { flex: 1 1 28%; padding-inline: 8px; }
+  .launch-fields [role="tab"] { padding-inline: 10px; }
+}
+@container (width < 540px) {
+  .target-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .workload-grid > :nth-child(-n+3) { grid-column: 1 / -1; }
+  .preset-options button { flex-basis: 40%; }
+  .suite-switches { grid-template-columns: minmax(0, 1fr); }
+  .launch-fields .grid:not(.workload-grid) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (width < 420px) {
+  .launch-fields > div:not(.sr-only) { padding-inline: 14px; }
+  .launch-fields .grid:not(.workload-grid) { grid-template-columns: minmax(0, 1fr); }
+  .workload-grid > .grid:last-child { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

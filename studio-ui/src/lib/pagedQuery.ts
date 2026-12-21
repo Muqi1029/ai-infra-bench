@@ -39,7 +39,8 @@ export function canonicalQueryKey(filters: unknown): string {
     .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== "")
     .map(([k, v]) => [k, typeof v === "string" ? v.trim() : v] as const)
     .sort(([a], [b]) => a.localeCompare(b));
-  return JSON.stringify(entries);
+  // Empty filters must match the controller's initial key and SSE checks.
+  return entries.length ? JSON.stringify(entries) : "{}";
 }
 
 export class PagedListController<T, F = Record<string, unknown>> {

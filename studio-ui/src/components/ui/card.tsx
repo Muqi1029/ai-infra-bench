@@ -1,8 +1,8 @@
 import * as React from "react";
 import { cn } from "../../lib/utils";
 
-/** Flat work-surface panel shared by every Studio view (12px radius + hairline border). */
-export const cardClass = "rounded-[12px] border border-[var(--border)] bg-[var(--surface)]";
+/** Flat work-surface panel shared by every Studio view (14px radius + hairline border). */
+export const cardClass = "min-w-0 rounded-[14px] border border-[var(--border)] bg-[var(--surface)]";
 
 export const Card = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
   ({ className, ...props }, ref) => (

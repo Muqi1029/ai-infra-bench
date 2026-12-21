@@ -1,5 +1,7 @@
 import * as React from "react";
-import { ExternalLink, Gauge, KeyRound, Moon, RefreshCw, ShieldCheck, Sun, Terminal } from "lucide-react";
+import {
+  ExternalLink, KeyRound, Moon, RefreshCw, ShieldCheck, SquareTerminal, Sun, Terminal, type LucideIcon,
+} from "lucide-react";
 import type { JobRecord } from "../types";
 import type { ViewId } from "../lib/urlState";
 import { cn, fmtNum } from "../lib/utils";
@@ -7,14 +9,14 @@ import { cn, fmtNum } from "../lib/utils";
 export interface NavItem {
   id: ViewId;
   label: string;
-  icon: React.ComponentType<any>;
+  icon: LucideIcon;
   count?: number;
 }
 
 interface AppHeaderProps {
   view: ViewId;
   items: NavItem[];
-  sseState: "connected" | "reconnecting" | "disconnected";
+  sseState: "connected" | "reconnecting" | "disconnected" | "connecting";
   activeJob: JobRecord | null;
   jobs: JobRecord[];
   grafanaBaseUrl: string | null;
@@ -24,200 +26,134 @@ interface AppHeaderProps {
   onOpenAuth?: () => void;
   onNavigate: (id: ViewId) => void;
   onOpenJob: (jobId: string) => void;
-  onRefresh: () => void;
+  onRefresh: () => Promise<void>;
   onToggleTheme: () => void;
+  onOpenCliSheet: () => void;
 }
 
-const iconButton =
-  "inline-flex h-8 w-8 items-center justify-center rounded-[8px] border-0 bg-transparent text-[var(--text-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text)] cursor-pointer transition-colors";
+const connectionLabels = {
+  connected: "实时连接",
+  connecting: "正在连接",
+  reconnecting: "重新连接中",
+  disconnected: "连接已断开",
+};
+
+export function StudioMark({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 36 36" aria-hidden="true" className={className} fill="none">
+      <path d="M2 25 18 34 34 25v-5L18 29 2 20Z" fill="#4698fa" />
+      <path d="M2 17 18 26 34 17v-5L18 21 2 12Z" fill="#72caff" />
+      <path d="M3.5 9 18 1l14.5 8L18 17Z" fill="#caeeff" />
+      <path d="M10 9h5l2-3 2.5 6L22 9h4" stroke="#16477d" strokeWidth="1.65" strokeLinejoin="round" strokeLinecap="round" />
+    </svg>
+  );
+}
 
 export function AppHeader({
-  view,
-  items,
-  sseState,
-  activeJob,
-  jobs,
-  grafanaBaseUrl,
-  renderedDark,
-  authEnabled,
-  authScope,
-  onOpenAuth,
-  onNavigate,
-  onOpenJob,
-  onRefresh,
-  onToggleTheme,
+  view, items, sseState, activeJob, jobs, grafanaBaseUrl, renderedDark,
+  authEnabled, authScope, onOpenAuth,
+  onNavigate, onOpenJob, onRefresh, onToggleTheme, onOpenCliSheet,
 }: AppHeaderProps) {
-  const sseLabel =
-    sseState === "connected" ? "实时在线" : sseState === "reconnecting" ? "断线重连中" : "已断开";
-  const sseColor =
-    sseState === "connected"
-      ? "bg-[var(--emerald)]"
-      : sseState === "reconnecting"
-      ? "bg-[var(--amber)]"
-      : "bg-[var(--crimson)]";
-
+  const [refreshing, setRefreshing] = React.useState(false);
+  const refresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await onRefresh();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+  const job = activeJob || jobs[0];
+  const pct = Math.min(100, Math.max(0, activeJob?.progress?.pct ?? 0));
+  const status = connectionLabels[sseState];
+  const themeLabel = renderedDark ? "切换到浅色" : "切换到深色";
   return (
-    <header className="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--surface)]/90 backdrop-blur">
-      <div className="mx-auto flex h-14 w-full max-w-[1480px] items-center gap-3 px-4 sm:px-6">
-        {/* Brand */}
-        <div className="flex shrink-0 items-center gap-2">
-          <span className="flex h-7 w-7 items-center justify-center rounded-[8px] bg-[var(--brand)] text-[var(--brand-fg)]">
-            <Gauge className="h-4 w-4" strokeWidth={2.2} aria-hidden="true" />
-          </span>
-          <span className="hidden text-sm font-bold tracking-tight md:block">
-            AI Infra Bench Studio
-          </span>
-        </div>
-
-        {/* Primary tabs */}
-        <nav aria-label="主工作区导航" className="flex min-w-0 flex-1 items-stretch gap-0.5 overflow-x-auto">
-          {items.map((item) => {
-            const Icon = item.icon;
-            const active = view === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                aria-current={active ? "page" : undefined}
-                onClick={() => onNavigate(item.id)}
-                className={cn(
-                  "relative inline-flex shrink-0 cursor-pointer items-center gap-1.5 border-0 bg-transparent px-3 text-[13px] font-medium transition-colors",
-                  active
-                    ? "text-[var(--text)]"
-                    : "text-[var(--text-muted)] hover:text-[var(--text)]"
-                )}
-              >
-                <Icon
-                  className={cn(
-                    "h-3.5 w-3.5",
-                    active ? "text-[var(--brand)]" : ""
-                  )}
-                  strokeWidth={1.75}
-                  aria-hidden="true"
-                />
-                <span>{item.label}</span>
-                {item.count != null && (
-                  <span
-                    className={cn(
-                      "tabular-mono text-[11px]",
-                      active ? "text-[var(--brand)]" : "text-[var(--text-muted)]"
-                    )}
-                  >
-                    {item.count}
-                  </span>
-                )}
-                {active && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute inset-x-2 bottom-0 h-[2px] rounded-t-full bg-[var(--brand)]"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Status, active job & utility controls */}
-        <div className="flex shrink-0 items-center gap-1.5">
-          <span className="inline-flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
-            <span
-              className={cn(
-                "inline-block h-1.5 w-1.5 rounded-full",
-                sseColor,
-                sseState === "connected" && "sse-live-dot"
-              )}
-              aria-hidden="true"
-            />
-            <span className="hidden lg:inline">{sseLabel}</span>
-          </span>
-
-          {activeJob ? (
-            <button
-              type="button"
-              onClick={() => onOpenJob(activeJob.job_id)}
-              title="打开任务实时控制台"
-              className="inline-flex cursor-pointer items-center gap-2 rounded-[8px] border border-[var(--brand)]/30 bg-[var(--brand-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--brand)] transition-opacity hover:opacity-90"
-            >
-              <span className="inline-flex items-center gap-1">
-                <Terminal className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                <span className="tabular-mono">{activeJob.progress?.pct ?? 0}%</span>
-              </span>
-              {activeJob.progress?.live_tps != null && (
-                <span className="hidden tabular-mono sm:inline">
-                  {fmtNum(activeJob.progress.live_tps, 1)} tok/s
-                </span>
-              )}
-            </button>
-          ) : jobs.length > 0 ? (
-            <button
-              type="button"
-              onClick={() => onOpenJob(jobs[0].job_id)}
-              title="最近任务日志"
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] border-0 bg-transparent px-2 py-1 text-xs text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text)]"
-            >
-              <Terminal className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              <span className="hidden md:inline">最近任务</span>
-            </button>
-          ) : null}
-
-          {authEnabled && onOpenAuth && (
-            <button
-              type="button"
-              onClick={onOpenAuth}
-              title={authScope ? `已解锁权限 (${authScope})，点击管理令牌` : "输入 Studio 访问令牌以解锁操作"}
-              className={cn(
-                "inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] border px-2 py-1 text-xs font-medium transition-colors",
-                authScope
-                  ? "border-[var(--emerald)]/35 bg-[var(--emerald-soft)] text-[var(--emerald)]"
-                  : "border-[var(--amber)]/50 bg-[var(--amber-soft)] text-[var(--amber)]"
-              )}
-            >
-              {authScope ? (
-                <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              ) : (
-                <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              )}
-              <span className="hidden sm:inline">
-                {authScope ? `已解锁 (${authScope})` : "令牌解锁"}
-              </span>
-            </button>
-          )}
-
-          {grafanaBaseUrl && (
-            <a
-              href={`${grafanaBaseUrl}/d/sglang-dashboard/sglang-overview?orgId=1&refresh=5s`}
-              target="_blank"
-              rel="noopener noreferrer"
-              title="Grafana 监控大盘"
-              aria-label="Grafana 监控大盘"
-              className={iconButton}
-            >
-              <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-            </a>
-          )}
-
+    <header className="studio-rail">
+      <a className="skip-link" href="#workspace">跳到工作区</a>
+      <div className="studio-brand" title="AI Infra Bench Studio">
+        <StudioMark className="size-8 shrink-0" />
+        <span aria-hidden="true">AIB Studio</span>
+        <span className="sr-only">AI Infra Bench Studio</span>
+      </div>
+      <nav aria-label="主工作区导航" className="studio-nav">
+        {items.map(({ id, label, icon: Icon, count }) => (
           <button
+            key={id}
             type="button"
-            onClick={onRefresh}
-            title="刷新数据"
-            aria-label="刷新数据"
-            className={iconButton}
+            aria-current={view === id ? "page" : undefined}
+            onClick={() => onNavigate(id)}
           >
-            <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+            <Icon aria-hidden="true" />
+            <span>{label}</span>
+            {count != null && <span className="nav-count tabular-nums">{count}</span>}
           </button>
+        ))}
+      </nav>
 
+      <div className="studio-tools">
+        {job && (
           <button
             type="button"
-            onClick={onToggleTheme}
-            title={renderedDark ? "切换到浅色" : "切换到深色"}
-            aria-label="切换明暗主题"
-            className={iconButton}
+            className={cn("rail-job", activeJob && "rail-job-active")}
+            onClick={() => onOpenJob(job.job_id)}
+            title={activeJob ? "打开当前任务日志" : "打开最近任务日志"}
+            aria-label={activeJob ? "打开当前任务日志，进度 " + pct + "%" : "打开最近任务日志"}
           >
-            {renderedDark ? (
-              <Sun className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-            ) : (
-              <Moon className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+            <span className="flex items-center gap-2">
+              <SquareTerminal aria-hidden="true" />
+              <span className="hidden lg:inline">
+                {activeJob ? (job.status === "queued" ? "任务排队中" : "任务运行中") : "最近任务日志"}
+              </span>
+              {activeJob && <span className="tabular-nums lg:ml-auto">{pct}%</span>}
+            </span>
+            {activeJob && (
+              <span className="hidden lg:block">
+                <span className="job-track"><span style={{ width: pct + "%" }} /></span>
+                <span className="flex gap-1.5 text-xs text-[var(--rail-muted)]">
+                  <span className="min-w-0 truncate">{job.name || job.job_type}</span>
+                  {job.progress?.live_tps != null && (
+                    <span className="ml-auto shrink-0 tabular-nums">{fmtNum(job.progress.live_tps, 1)} tok/s</span>
+                  )}
+                </span>
+              </span>
             )}
+          </button>
+        )}
+        {authEnabled && onOpenAuth && (
+          <button
+            type="button"
+            onClick={onOpenAuth}
+            title={authScope ? `已解锁权限 (${authScope})，点击管理令牌` : "输入 Studio 访问令牌以解锁操作"}
+            aria-label={authScope ? `已解锁权限 (${authScope})，管理令牌` : "输入访问令牌"}
+            className={authScope ? "!text-[#49d8ac]" : "!text-[#f6bc5d]"}
+          >
+            {authScope ? <ShieldCheck aria-hidden="true" /> : <KeyRound aria-hidden="true" />}
+            <span className="hidden lg:inline">
+              {authScope ? `已解锁 (${authScope})` : "令牌解锁"}
+            </span>
+          </button>
+        )}
+        <button type="button" onClick={onOpenCliSheet} title="自动注册命令与平台信息" className="rail-link">
+          <Terminal aria-hidden="true" /><span>接入命令</span>
+        </button>
+        {grafanaBaseUrl && (
+          <a href={`${grafanaBaseUrl}/d/sglang-dashboard/sglang-overview?orgId=1&refresh=5s`}
+            target="_blank" rel="noopener noreferrer" className="rail-link" title="Grafana 监控大盘">
+            <ExternalLink aria-hidden="true" /><span>Grafana</span>
+          </a>
+        )}
+        <div className="rail-footer">
+          <span className="rail-connection" title={status} role="status">
+            <span className="connection-dot" data-connection={sseState} aria-hidden="true" />
+            <span className="max-lg:sr-only">{status}</span>
+          </span>
+          <button type="button" onClick={refresh} title="刷新数据" aria-label="刷新数据"
+            disabled={refreshing} aria-busy={refreshing}>
+            <RefreshCw className={refreshing ? "motion-safe:animate-spin" : ""} aria-hidden="true" />
+          </button>
+          <button type="button" onClick={onToggleTheme} title={themeLabel} aria-label={themeLabel}>
+            {renderedDark ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
           </button>
         </div>
       </div>

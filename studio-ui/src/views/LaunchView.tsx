@@ -1,29 +1,25 @@
 import * as React from "react";
 import {
   AlertTriangle,
-  Check,
+  ChevronDown,
   CheckCircle2,
-  Copy,
+  ListChecks,
   FileCode2,
   GitCompareArrows,
   History,
-  Play,
   Radar,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
   Terminal,
   Upload,
-  XCircle,
   Zap,
 } from "lucide-react";
 import type { BadcaseSuite, JobRecord, LiveTarget, PlatformInfo, ServiceSession } from "../types";
 import { listBadcaseSuites, probeBackend, submitJobPayload, validateJobPayload } from "../lib/api";
 import {
-  applyQuickPreset,
-  buildJobSubmission,
-  buildRedactedCliSnippet,
-  buildRedactedCurlSnippet,
+  chooseLaunchPreset,
+  buildLaunchPlan,
   detectActivePreset,
   formatPreservedStepSummary,
   MANUAL_TARGET_VALUE,
@@ -34,10 +30,14 @@ import {
   type QuickPresetId,
   type ThinkingMode,
 } from "../lib/launchForm";
+import { JobStatus } from "../components/JobStatus";
+import { ExecutionPlan } from "../components/ExecutionPlan";
+import { launchTarget } from "../lib/telemetry";
 import { BackendAuthHeadersEditor } from "../components/BackendAuthHeadersEditor";
 import { ApiError, cn, copyTextWithFallback, fmtNum } from "../lib/utils";
 import { Button } from "../components/ui/button";
-import { CardDescription, CardHeader, CardTitle, cardClass } from "../components/ui/card";
+import { cardClass } from "../components/ui/card";
+import { PageHeader } from "../components/ui/page-header";
 import { Input, Label } from "../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
 import { Switch } from "../components/ui/switch";
@@ -45,6 +45,7 @@ import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { Badge } from "../components/ui/badge";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "../components/ui/sheet";
 
+const advancedIds = new Set(["b-seed", "b-burstiness", "b-cache-ratio", "b-range-ratio", "b-override"]);
 export { MANUAL_TARGET_VALUE };
 export type { LaunchTargetPreset };
 
@@ -122,6 +123,18 @@ export function LaunchView({
   const [probeInfo, setProbeInfo] = React.useState<any | null>(null);
   const [probeError, setProbeError] = React.useState<string | null>(null);
   const [advOpen, setAdvOpen] = React.useState(false);
+  const [sessionOpen, setSessionOpen] = React.useState(form.forceNew || !!reusedFromJob);
+  const [customOpen, setCustomOpen] = React.useState(detectActivePreset(form) === "custom");
+  const [advanceFocus, setAdvanceFocus] = React.useState<string>();
+  const successRef = React.useRef<HTMLDivElement>(null);
+  const latestPreset = React.useRef(preset);
+  latestPreset.current = preset;
+  const probeSeq = React.useRef(0);
+  const validationSeq = React.useRef(0);
+  React.useEffect(() => () => {
+    probeSeq.current++;
+    validationSeq.current++;
+  }, []);
   const [showStepsJson, setShowStepsJson] = React.useState(false);
   const [stepsJsonText, setStepsJsonText] = React.useState("");
   const [stepsJsonError, setStepsJsonError] = React.useState<string | null>(null);
@@ -156,7 +169,7 @@ export function LaunchView({
   }, [submittedJob, jobs]);
   const [refreshWarning, setRefreshWarning] = React.useState<string | null>(null);
   const [retryingRefresh, setRetryingRefresh] = React.useState(false);
-  const [copiedKind, setCopiedKind] = React.useState<"cli" | "curl" | null>(null);
+
 
   const selectedOnlineTarget = React.useMemo(
     () => targets.find((t) => t.label === preset.onlineTarget) || null,
@@ -189,7 +202,40 @@ export function LaunchView({
   }, [matchingOnlineSession, preset.revision, preset.model]);
 
   const activePreset = React.useMemo(() => detectActivePreset(form), [form]);
-  const liveBuild = React.useMemo(() => buildJobSubmission(preset, form), [preset, form]);
+  const liveBuild = React.useMemo(
+    () => buildLaunchPlan(preset, form, selectedOnlineTarget?.base_url),
+    [preset, form, selectedOnlineTarget?.base_url]
+  );
+  const targetChanged = Boolean(liveBuild.errors["job-online-trigger"]);
+  const queueLength = (jobs || []).filter((job) =>
+    (job.status === "running" || job.status === "queued") &&
+    job.base_url && job.base_url.replace(/\/+$/, "") === preset.baseUrl.trim().replace(/\/+$/, "")
+  ).length;
+
+  React.useEffect(() => {
+    validationSeq.current++;
+    setValidateMsg(null);
+    setSubmitError(null);
+    // Refresh existing error messages as the user corrects fields, without
+    // flagging untouched fields before they try to submit.
+    setFieldErrors((prev) => {
+      if (!Object.keys(prev).length) return prev;
+      return Object.fromEntries(Object.keys(prev).flatMap((key) =>
+        liveBuild.errors[key] ? [[key, liveBuild.errors[key]]] : []
+      ));
+    });
+  }, [liveBuild]);
+
+  React.useEffect(() => {
+    probeSeq.current++;
+    setProbeBusy(false);
+    setProbeInfo(null);
+    setProbeError(null);
+  }, [preset.baseUrl, form.apiKey, form.customHeaders]);
+
+  React.useEffect(() => {
+    if (submittedJob) successRef.current?.scrollIntoView({ block: "nearest" });
+  }, [submittedJob]);
 
   const advCustomizedCount = React.useMemo(() => {
     let n = 0;
@@ -234,22 +280,17 @@ export function LaunchView({
       return;
     }
     const found = targets.find((t) => t.label === val);
-    if (found) {
-      // S07 bugfix: Push-only target MUST NOT reuse previous target's HTTP baseUrl!
-      const isPushOnly = found.base_url.startsWith("push://");
-      onPresetChange({
-        onlineTarget: val,
-        baseUrl: isPushOnly ? "" : found.base_url,
-        sessionName: found.session_name || "",
-        model: found.model || found.labels?.model || found.server_info?.model || "",
-        revision: found.revision || found.labels?.revision || "",
-      });
-    }
+    if (found) onPresetChange(launchTarget(found));
   };
 
   const handleProbe = async () => {
     const url = preset.baseUrl.trim();
-    if (!url) return;
+    if (!url) {
+      setFieldErrors({ "job-base-url": "请先填写服务地址。" });
+      focusField("job-base-url");
+      return;
+    }
+    const request = ++probeSeq.current;
     const parsedHdrs = parseCustomHeaders(form.customHeaders);
     if (!parsedHdrs.ok) {
       setFieldErrors((prev) => ({ ...prev, "job-headers": parsedHdrs.error }));
@@ -262,14 +303,15 @@ export function LaunchView({
     try {
       const hdrs = Object.keys(parsedHdrs.headers).length ? parsedHdrs.headers : undefined;
       const res = await probeBackend(url, form.apiKey.trim() || undefined, hdrs);
+      if (request !== probeSeq.current) return;
       setProbeInfo(res);
-      if (res.server_info?.model && !preset.model) {
-        onPresetChange({ ...preset, model: res.server_info.model });
+      if (res.server_info?.model && !latestPreset.current.model) {
+        onPresetChange({ ...latestPreset.current, model: res.server_info.model });
       }
     } catch (err: any) {
-      setProbeError(err?.message || "探测失败");
+      if (request === probeSeq.current) setProbeError(err?.message || "探测失败");
     } finally {
-      setProbeBusy(false);
+      if (request === probeSeq.current) setProbeBusy(false);
     }
   };
 
@@ -284,29 +326,40 @@ export function LaunchView({
 
   const focusField = (fieldId?: string) => {
     if (!fieldId) return;
-    const el = document.getElementById(fieldId);
-    if (el && typeof el.focus === "function") {
-      el.focus();
+    if (advancedIds.has(fieldId)) {
+      setAdvanceFocus(fieldId);
+      setAdvOpen(true);
+      return;
     }
+    if (fieldId === "suite-switches") setCustomOpen(true);
+    window.requestAnimationFrame(() => {
+      const field = document.getElementById(fieldId === "job-headers" ? "job-api-key" : fieldId);
+      const focusable = field?.matches("button,input,textarea,[tabindex]") ? field : field?.querySelector<HTMLElement>("input,button");
+      focusable?.focus();
+      field?.scrollIntoView({ block: "nearest" });
+    });
   };
 
   const handleServerValidate = async () => {
     setValidateMsg(null);
-    const built = buildJobSubmission(preset, form);
+    const built = liveBuild;
     if (!built.ok || !built.payload) {
       setFieldErrors(built.errors);
       focusField(built.firstErrorField);
       return;
     }
     setFieldErrors({});
+    const request = ++validationSeq.current;
     setValidateBusy(true);
     try {
       const res = await validateJobPayload(built.payload);
+      if (request !== validationSeq.current) return;
       setValidateMsg({
         ok: true,
         msg: `参数校验通过：${res.preview.step_count} 个步骤，共 ${res.preview.total_load_points} 个性能负载点`,
       });
     } catch (err: any) {
+      if (request !== validationSeq.current) return;
       setValidateMsg({
         ok: false,
         msg: err instanceof ApiError && err.field ? `[${err.field}] ${err.message}` : err?.message || "校验失败",
@@ -318,11 +371,12 @@ export function LaunchView({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitBusy || validateBusy) return;
     setSubmitError(null);
     setValidateMsg(null);
     setRefreshWarning(null);
 
-    const built = buildJobSubmission(preset, form);
+    const built = liveBuild;
     if (!built.ok || !built.payload) {
       setFieldErrors(built.errors);
       focusField(built.firstErrorField);
@@ -384,23 +438,33 @@ export function LaunchView({
     }
   };
 
-  const handleCopySnippet = (kind: "cli" | "curl") => {
-    if (!liveBuild.ok || !liveBuild.payload) return;
-    const text =
-      kind === "cli"
-        ? buildRedactedCliSnippet(liveBuild.payload, window.location.origin)
-        : buildRedactedCurlSnippet(liveBuild.payload, window.location.origin);
-    void copyTextWithFallback(text).then((ok) => {
-      if (!ok) return;
-      setCopiedKind(kind);
-      setTimeout(() => setCopiedKind(null), 1500);
-    });
-  };
-
   const errId = (id: string) => `${id}-error`;
 
   return (
-    <div className="flex flex-col gap-5">
+    <div className="launch-view flex flex-col gap-5">
+      <PageHeader
+        title="发起测试"
+        titleId="launch-form-heading"
+      >
+        <Button size="sm" className="jump-plan" onClick={() => {
+          document.getElementById("execution-plan")?.focus();
+          document.getElementById("execution-plan")?.scrollIntoView({ block: "nearest" });
+        }}>
+          <ListChecks className="size-4" aria-hidden="true" />查看计划
+        </Button>
+        {onOpenImportResults && (
+          <Button type="button" variant="secondary" size="sm" onClick={onOpenImportResults}>
+            <Upload className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+            <span>导入离线结果</span>
+          </Button>
+        )}
+        <Button variant="secondary" size="sm" onClick={() => setAdvOpen(true)}>
+          <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+          <span>高级参数</span>
+          {advCustomizedCount > 0 && <Badge tone="brand">{advCustomizedCount}</Badge>}
+        </Button>
+      </PageHeader>
+
       {/* Reused Config Banner (S09: never auto-submits, never carries old credentials) */}
       {reusedFromJob && (
         <div
@@ -427,7 +491,7 @@ export function LaunchView({
 
       {/* Post-Submit Success & Isolated Refresh Warning Banner (S06) */}
       {liveSubmittedJob && (
-        <div
+        <div ref={successRef}
           role="status"
           className="rounded-[12px] border border-[var(--emerald)] bg-[var(--emerald-soft)] px-4 py-3.5 flex flex-col gap-2.5"
         >
@@ -435,16 +499,16 @@ export function LaunchView({
             <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-[var(--emerald)]">
               <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
               <span>
-                任务已提交：<code className="tabular-mono">{liveSubmittedJob.job_id}</code>
+                已提交 <code className="tabular-mono [overflow-wrap:anywhere]">{liveSubmittedJob.job_id}</code>
               </span>
-              <Badge tone="neutral" className="tabular-mono">
-                {liveSubmittedJob.job_type} · {liveSubmittedJob.status} ·{" "}
-                {liveSubmittedJob.status === "succeeded" ? 100 : liveSubmittedJob.progress?.pct ?? 0}%
-              </Badge>
+              <JobStatus job={liveSubmittedJob} />
+              {liveSubmittedJob.status === "running" && (
+                <span className="tabular-nums">{liveSubmittedJob.progress?.pct ?? 0}%</span>
+              )}
               {liveSubmittedJob.progress?.live_tps != null && (
                 <Badge tone="brand" className="tabular-mono text-xs font-extrabold px-2 py-0.5">
                   <Zap className="w-3.5 h-3.5" strokeWidth={2} aria-hidden="true" />
-                  <span>实时吞吐 {fmtNum(liveSubmittedJob.progress.live_tps, 1)} tok/s</span>
+                  <span>{liveSubmittedJob.status === "running" ? "实时吞吐" : "输出吞吐"} {fmtNum(liveSubmittedJob.progress.live_tps, 1)} tok/s</span>
                 </Badge>
               )}
             </div>
@@ -553,41 +617,22 @@ export function LaunchView({
         noValidate
         onSubmit={handleSubmit}
         aria-labelledby="launch-form-heading"
-        className={cn(cardClass, "divide-y divide-[var(--border)]")}
+        className="launch-layout"
       >
-        <CardHeader>
-          <div>
-            <CardTitle id="launch-form-heading">发起测试</CardTitle>
-            <CardDescription>
-              选择服务与常用预设即可提交；同地址任务自动串行排队，不同服务并行互不干扰
-            </CardDescription>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {onOpenImportResults && (
-              <Button type="button" variant="secondary" size="sm" onClick={onOpenImportResults}>
-                <Upload className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                <span>导入离线结果</span>
-              </Button>
-            )}
-            <Button type="button" variant="secondary" size="sm" onClick={() => setAdvOpen(true)}>
-              <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-              <span>高级参数与 YAML</span>
-              {advCustomizedCount > 0 && <Badge tone="brand">{advCustomizedCount}</Badge>}
-            </Button>
-          </div>
-        </CardHeader>
-
+        <div className={cn(cardClass, "launch-fields divide-y divide-[var(--border)]")}>
         {/* Zone 1: Service, Model, Version & Session Ownership */}
         <div className="p-5 flex flex-col gap-4">
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+          <h2>测试目标</h2>
+          <div className="target-grid">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="job-online-trigger">在线服务</Label>
-              <Select value={preset.onlineTarget} onValueChange={handleSelectOnline}>
-                <SelectTrigger id="job-online-trigger" className="tabular-mono">
+              <Select value={targetChanged ? "" : preset.onlineTarget} onValueChange={handleSelectOnline}>
+                <SelectTrigger id="job-online-trigger" className="tabular-mono" aria-invalid={targetChanged}
+                  aria-describedby={targetChanged ? "service-change" : undefined}>
                   <SelectValue placeholder="选择在线服务或手动填写" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value={MANUAL_TARGET_VALUE}>手动输入推理服务 URL</SelectItem>
+                  <SelectItem value={MANUAL_TARGET_VALUE}>手动输入地址</SelectItem>
                   {targets.map((t) => (
                     <SelectItem key={t.label} value={t.label} className="tabular-mono">
                       {t.label} · {t.model || t.session_name || t.base_url}
@@ -596,10 +641,14 @@ export function LaunchView({
                   ))}
                 </SelectContent>
               </Select>
+              {targetChanged && (
+                <p id="service-change" className="text-xs text-[var(--crimson)]" role="alert">
+                  {liveBuild.errors["job-online-trigger"]}
+                </p>
+              )}
             </div>
-
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="job-base-url">推理 Backend URL</Label>
+              <Label htmlFor="job-base-url">服务地址</Label>
               <div className="flex gap-2">
                 <Input
                   id="job-base-url"
@@ -607,7 +656,12 @@ export function LaunchView({
                   placeholder="http://127.0.0.1:30000"
                   value={preset.baseUrl}
                   onChange={(e) => {
-                    onPresetChange({ ...preset, baseUrl: e.target.value });
+                    const baseUrl = e.target.value;
+                    const keepTarget = selectedOnlineTarget?.base_url.startsWith("push://") ||
+                      selectedOnlineTarget?.base_url.replace(/\/+$/, "") === baseUrl.trim().replace(/\/+$/, "");
+                    onPresetChange({
+                      ...preset, baseUrl, onlineTarget: keepTarget ? preset.onlineTarget : MANUAL_TARGET_VALUE,
+                    });
                     if (fieldErrors["job-base-url"]) {
                       setFieldErrors((p) => {
                         const n = { ...p };
@@ -633,18 +687,18 @@ export function LaunchView({
                   {fieldErrors["job-base-url"]}
                 </span>
               )}
-              {selectedOnlineTarget?.base_url.startsWith("push://") && !preset.baseUrl.trim() && (
+              {selectedOnlineTarget?.base_url.startsWith("push://") && !preset.baseUrl.trim() && !fieldErrors["job-base-url"] && (
                 <span className="text-xs text-[var(--amber)]">
-                  该 Push 目标仅上报监控指标，请在此补充可直连的推理 HTTP 地址。
+                  该服务仅推送指标，请填写可直接访问的推理地址。
                 </span>
               )}
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="job-model">模型名称 (留空自动探测)</Label>
+              <Label htmlFor="job-model">模型名称</Label>
               <Input
                 id="job-model"
-                placeholder="例如: qwen3-32b"
+                placeholder="留空时自动探测"
                 value={preset.model}
                 onChange={(e) => onPresetChange({ ...preset, model: e.target.value })}
                 autoCorrect="off"
@@ -655,10 +709,10 @@ export function LaunchView({
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="job-revision">版本标识 (Revision，建议填写)</Label>
+              <Label htmlFor="job-revision">版本标识</Label>
               <Input
                 id="job-revision"
-                placeholder="例如: rev-b / fp8-tp4"
+                placeholder="例如 fp8-tp4"
                 value={preset.revision}
                 onChange={(e) => onPresetChange({ ...preset, revision: e.target.value })}
                 autoCorrect="off"
@@ -669,9 +723,15 @@ export function LaunchView({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
+          <div className="flex flex-wrap items-start gap-x-6 gap-y-2">
+          <button type="button" className="disclosure" aria-expanded={sessionOpen}
+            aria-controls="launch-session-options" onClick={() => setSessionOpen(!sessionOpen)}>
+            {form.forceNew ? "新建独立会话" : "会话设置"}<ChevronDown aria-hidden="true" />
+          </button>
+          <div id="launch-session-options" hidden={!sessionOpen} className="w-full">
+          <div className="target-grid items-center">
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="job-session-name">归档会话名称 (可选)</Label>
+              <Label htmlFor="job-session-name">归档会话名称</Label>
               <Input
                 id="job-session-name"
                 placeholder="留空按模型、版本与目标自动命名"
@@ -692,19 +752,20 @@ export function LaunchView({
                   onCheckedChange={(v) => setField("forceNew", v)}
                 />
                 <Label htmlFor="job-force-new" className="cursor-pointer font-medium">
-                  强制新建独立会话（不复用当前在线会话）
+                  新建独立会话
                 </Label>
               </div>
               <div className="text-xs text-[var(--text-muted)]">
                 {form.forceNew
                   ? "本次提交将创建新的会话归档。"
                   : matchingOnlineSession
-                  ? `当前将归属会话「${matchingOnlineSession.name}」(${matchingOnlineSession.revision || "版本未知"})`
+                  ? `将复用会话「${matchingOnlineSession.name}」`
                   : "提交时将为此服务创建新会话。"}
               </div>
             </div>
           </div>
 
+          </div>
           <BackendAuthHeadersEditor
             apiKey={form.apiKey}
             onApiKeyChange={(val) => setField("apiKey", val)}
@@ -721,6 +782,7 @@ export function LaunchView({
             }}
             error={fieldErrors["job-headers"]}
           />
+          </div>
 
           {versionMismatchHint && (
             <div className="rounded-[8px] border border-[var(--amber)] bg-[var(--amber-soft)] px-3 py-2 text-xs text-[var(--amber)] flex items-center gap-2">
@@ -737,77 +799,63 @@ export function LaunchView({
               {probeError ? (
                 <span className="text-[var(--crimson)]">探测失败: {probeError}</span>
               ) : (
-                <div className="flex flex-col gap-1">
-                  <div>
-                    <b>Reachable:</b>{" "}
-                    <span className={probeInfo.server_info?.reachable ? "text-[var(--emerald)]" : "text-[var(--crimson)]"}>
-                      {probeInfo.server_info?.reachable ? "YES" : "NO"}
-                    </span>{" "}
-                    · <b>Engine:</b> {probeInfo.server_info?.engine || "unknown"} · <b>Model:</b>{" "}
-                    {probeInfo.server_info?.model || "N/A"} · <b>/metrics:</b>{" "}
-                    {probeInfo.metrics_available ? "Available" : "Unavailable"}
+                <div className="flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <Badge tone={probeInfo.server_info?.reachable ? "success" : "danger"}>
+                      {probeInfo.server_info?.reachable ? "推理接口可达" : "推理接口不可达"}
+                    </Badge>
+                    {probeInfo.server_info?.engine && <span>{probeInfo.server_info.engine}</span>}
+                    {probeInfo.server_info?.model && <span>{probeInfo.server_info.model}</span>}
+                    <span>监控指标{probeInfo.metrics_available ? "可用" : "不可用"}</span>
                   </div>
-                  {probeInfo.server_info?.server_args &&
-                    Object.keys(probeInfo.server_info.server_args).length > 0 && (
-                      <div className="text-[var(--text-muted)] break-all">
-                        <b>Args:</b> {JSON.stringify(probeInfo.server_info.server_args)}
-                      </div>
-                    )}
+                  {probeInfo.server_info?.server_args && Object.keys(probeInfo.server_info.server_args).length > 0 && (
+                    <details>
+                      <summary className="cursor-pointer text-[var(--brand)]">查看服务启动参数</summary>
+                      <pre className="mt-2 max-h-52 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">
+                        {JSON.stringify(probeInfo.server_info.server_args, null, 2)}
+                      </pre>
+                    </details>
+                  )}
                 </div>
               )}
             </div>
           )}
         </div>
 
-        {/* Zone 2: Quick Presets + 5 Capability Switches */}
+        {/* Presets and optional step selection */}
         <div className="p-5 flex flex-col gap-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[13px] font-bold text-[var(--text)]">常用入口：</span>
-              {(
-                [
-                  { id: "perf", label: "性能测试预设" },
-                  { id: "correctness", label: "正确性评测预设" },
-                  { id: "combined", label: "性能 + 正确性组合" },
-                  { id: "release", label: "上线前全量校验" },
-                  { id: "stress", label: "带压正确性预设" },
-                ] as Array<{ id: QuickPresetId; label: string }>
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  aria-pressed={activePreset === item.id}
-                  onClick={() => onFormChange((prev) => applyQuickPreset(prev, item.id))}
-                  className={cn(
-                    "px-3 py-1.5 rounded-[7px] border text-xs font-semibold cursor-pointer transition-colors",
-                    activePreset === item.id
-                      ? "border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]"
-                      : "border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text-sec)] hover:border-[var(--control-border-hover)]"
-                  )}
-                >
-                  {item.label}
-                </button>
-              ))}
-              <button
-                type="button"
-                aria-pressed={form.yamlMode}
-                onClick={() =>
-                  onFormChange((prev) => ({
-                    ...prev,
-                    yamlMode: !prev.yamlMode,
-                    preservedStepMode: !prev.yamlMode ? false : prev.preservedStepMode,
-                  }))
-                }
-                className={cn(
-                  "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] border text-xs font-semibold cursor-pointer transition-colors",
-                  form.yamlMode
-                    ? "border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]"
-                    : "border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text-sec)] hover:border-[var(--control-border-hover)]"
-                )}
-              >
-                <FileCode2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                <span>YAML 套件模式</span>
+            <h2>测试类型</h2>
+            {!form.yamlMode && !form.preservedStepMode && (
+              <button type="button" className="disclosure" aria-expanded={customOpen}
+                aria-controls="suite-switches" onClick={() => setCustomOpen(!customOpen)}>
+                自定义组合<ChevronDown aria-hidden="true" />
               </button>
+            )}
+          </div>
+          <div className="preset-options" role="group" aria-label="测试预设">
+            {([
+              { id: "perf", label: "性能压测" },
+              { id: "correctness", label: "正确性评测" },
+              { id: "combined", label: "性能 + 正确性" },
+              { id: "release", label: "上线前全量校验" },
+              { id: "stress", label: "带压评测" },
+            ] as const).map((item) => (
+              <button key={item.id} type="button" aria-pressed={activePreset === item.id}
+                onClick={() => {
+                  setCustomOpen(false);
+                  onFormChange((prev) => chooseLaunchPreset(prev, item.id));
+                }}>
+                {item.label}
+              </button>
+            ))}
+            <button type="button" aria-pressed={form.yamlMode} onClick={() =>
+              onFormChange((prev) => ({
+                ...prev, yamlMode: !prev.yamlMode,
+                preservedStepMode: !prev.yamlMode ? false : prev.preservedStepMode,
+              }))}>
+              <FileCode2 className="size-4" aria-hidden="true" />YAML
+            </button>
               {form.preservedSteps && form.preservedSteps.length > 0 && (
                 <button
                   type="button"
@@ -829,14 +877,12 @@ export function LaunchView({
                   <span>完整复用步骤 ({form.preservedSteps.length} 步)</span>
                 </button>
               )}
-            </div>
           </div>
-
-          {!form.yamlMode && !form.preservedStepMode && (
-            <div id="suite-switches" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-2.5">
+          {!form.yamlMode && !form.preservedStepMode && customOpen && (
+            <div id="suite-switches" className="suite-switches">
               {[
-                { id: "sw-bench", label: "性能压测 (bench)", checked: form.enableBench, key: "enableBench" as const, disabled: false },
-                { id: "sw-eval-ds", label: "数据集评测 (eval-dataset)", checked: form.enableEvalDs, key: "enableEvalDs" as const, disabled: false },
+                { id: "sw-bench", label: "性能压测", checked: form.enableBench, key: "enableBench" as const, disabled: false },
+                { id: "sw-eval-ds", label: "数据集评测", checked: form.enableEvalDs, key: "enableEvalDs" as const, disabled: false },
                 { id: "sw-logits", label: "Logits 数值对齐", checked: form.enableLogits, key: "enableLogits" as const, disabled: false },
                 { id: "sw-badcase", label: "Badcase 回归集", checked: form.enableBadcase, key: "enableBadcase" as const, disabled: false },
                 {
@@ -847,7 +893,7 @@ export function LaunchView({
                   disabled: !hiddenStatesSupported,
                 },
                 { id: "sw-slo", label: "SLO 容量搜索", checked: form.enableSlo, key: "enableSlo" as const, disabled: false },
-                { id: "sw-stress", label: "带压正确性 (stress)", checked: form.enableStress, key: "enableStress" as const, disabled: false },
+                { id: "sw-stress", label: "带压正确性", checked: form.enableStress, key: "enableStress" as const, disabled: false },
               ].map((item) => (
                 <label
                   key={item.id}
@@ -1092,46 +1138,36 @@ export function LaunchView({
         {!form.yamlMode && !form.preservedStepMode && form.enableBench && (
           <div className="p-5 flex flex-col gap-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <h3 className="text-[13.5px] font-bold m-0 text-[var(--text)]">性能压测参数</h3>
+              <h3 className="text-[13.5px] font-bold m-0 text-[var(--text)]">负载设置</h3>
               <Tabs
                 value={form.loadMode}
                 onValueChange={(v) => setField("loadMode", v as "concurrency" | "qps")}
               >
                 <TabsList aria-label="负载施压模式">
-                  <TabsTrigger value="concurrency">闭环并发 (Concurrency)</TabsTrigger>
-                  <TabsTrigger value="qps">开环速率 (QPS)</TabsTrigger>
+                  <TabsTrigger value="concurrency">闭环并发</TabsTrigger>
+                  <TabsTrigger value="qps">开环 QPS</TabsTrigger>
                 </TabsList>
               </Tabs>
             </div>
 
-            {/* Standalone Workload Dataset Row */}
-            <div className="pb-4 border-b border-[var(--border)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-              <div className="flex flex-col gap-1.5 sm:w-72">
+            <div className="workload-grid">
+              <div className="flex flex-col gap-1.5">
                 <Label htmlFor="b-dataset-trigger">负载数据集</Label>
                 <Select value={form.bDataset} onValueChange={handleBenchDatasetChange}>
                   <SelectTrigger id="b-dataset-trigger">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="random">random (合成固定长度)</SelectItem>
+                    <SelectItem value="random">随机合成 (random)</SelectItem>
                     <SelectItem value="gsm8k">gsm8k</SelectItem>
                     <SelectItem value="gpqa">gpqa</SelectItem>
                     <SelectItem value="sharegpt">sharegpt</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
-              <p className="m-0 text-xs text-[var(--text-muted)] sm:max-w-md">
-                {form.bDataset === "random"
-                  ? "random 模式按设定长度合成输入与输出 token，可配置输入/输出长度及前缀缓存比例。"
-                  : "非 random 数据集的输入内容来自真实样本，无法限制输入长度，仅支持设置最大输出长度。"}
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-
               {form.loadMode === "concurrency" ? (
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="b-conc">并发度列表 (空格或逗号分隔)</Label>
+                  <Label htmlFor="b-conc">并发度（空格或逗号分隔）</Label>
                   <Input
                     id="b-conc"
                     value={form.bConc}
@@ -1149,7 +1185,7 @@ export function LaunchView({
                 </div>
               ) : (
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="b-qps">目标 QPS 列表 (req/s，默认不限并发)</Label>
+                  <Label htmlFor="b-qps">目标 QPS（请求/秒）</Label>
                   <Input
                     id="b-qps"
                     value={form.bQps}
@@ -1178,6 +1214,7 @@ export function LaunchView({
                     <>
                       <Input
                         id="b-qps-cap"
+                        aria-label="最大并发上限"
                         value={form.bQpsConcCap}
                         onChange={(e) => setField("bQpsConcCap", e.target.value)}
                         aria-invalid={fieldErrors["b-qps-cap"] ? "true" : "false"}
@@ -1197,7 +1234,7 @@ export function LaunchView({
 
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="b-num-req">
-                  {form.bDataset === "random" ? "每轮请求数 (--num-requests)" : "每轮请求数 (留空全量)"}
+                  {form.bDataset === "random" ? "每轮请求数" : "每轮请求数 (留空全量)"}
                 </Label>
                 <Input
                   id="b-num-req"
@@ -1224,7 +1261,7 @@ export function LaunchView({
 
               {form.bDataset === "random" && (
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="b-in-len">输入长度 (Input Tokens)</Label>
+                  <Label htmlFor="b-in-len">输入长度 (tokens)</Label>
                   <Input
                     id="b-in-len"
                     type="number"
@@ -1245,7 +1282,7 @@ export function LaunchView({
 
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="b-out-len">
-                  {form.bDataset === "random" ? "输出长度 (Output Tokens)" : "最大输出长度 (Max Output Tokens)"}
+                  {form.bDataset === "random" ? "输出长度 (tokens)" : "最大输出长度 (tokens)"}
                 </Label>
                 <Input
                   id="b-out-len"
@@ -1290,9 +1327,10 @@ export function LaunchView({
                 </div>
 
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="b-warmup">预热请求数 (0 关闭)</Label>
+                  <Label htmlFor="b-warmup">预热请求数</Label>
                   <Input
                     id="b-warmup"
+                    title="设置为 0 可关闭预热"
                     type="number"
                     min={0}
                     value={form.bWarmup}
@@ -1835,93 +1873,26 @@ export function LaunchView({
           </div>
         )}
 
-        {/* Pre-Submit Execution Preview Strip (S06 & S09) */}
-        <div className="px-5 py-3.5 bg-[var(--surface-subtle)]/55 flex flex-col gap-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-bold text-[var(--text-sec)]">
-              执行计划预览（按序执行）
-            </span>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={!liveBuild.ok}
-                onClick={() => handleCopySnippet("cli")}
-              >
-                {copiedKind === "cli" ? (
-                  <Check className="w-3.5 h-3.5 text-[var(--emerald)]" strokeWidth={2} aria-hidden="true" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                )}
-                <span>复制 CLI</span>
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={!liveBuild.ok}
-                onClick={() => handleCopySnippet("curl")}
-              >
-                {copiedKind === "curl" ? (
-                  <Check className="w-3.5 h-3.5 text-[var(--emerald)]" strokeWidth={2} aria-hidden="true" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                )}
-                <span>复制 HTTP 请求</span>
-              </Button>
-            </div>
-          </div>
-          {liveBuild.previewLines.length > 0 ? (
-            <ol className="m-0 pl-5 text-xs text-[var(--text-sec)] tabular-mono flex flex-col gap-1">
-              {liveBuild.previewLines.map((line, i) => (
-                <li key={i}>{line}</li>
-              ))}
-            </ol>
-          ) : (
-            <div className="text-xs text-[var(--text-muted)]">
-              完善必填参数后将在此显示实际执行负载点与顺序
-            </div>
-          )}
         </div>
-
-        {/* Submit Bar */}
-        <div className="px-5 py-4 flex flex-wrap items-center gap-3">
-          <Button type="submit" variant="primary" size="lg" loading={submitBusy}>
-            <Play className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-            <span>提交测试任务</span>
-          </Button>
-          <Button variant="secondary" size="md" loading={validateBusy} onClick={handleServerValidate}>
-            提交前校验
-          </Button>
-          {validateMsg && (
-            <span
-              role="status"
-              className={cn(
-                "text-xs font-medium",
-                validateMsg.ok ? "text-[var(--emerald)]" : "text-[var(--crimson)]"
-              )}
-            >
-              {validateMsg.msg}
-            </span>
-          )}
-          {submitError && (
-            <span
-              role="alert"
-              className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--crimson)]"
-            >
-              <XCircle className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-              <span>提交失败: {submitError}</span>
-            </span>
-          )}
-        </div>
+        <ExecutionPlan target={preset} plan={liveBuild} queueLength={queueLength}
+          submitting={submitBusy} validating={validateBusy} onValidate={handleServerValidate}
+          validation={validateMsg} submitError={submitError} />
       </form>
 
       {/* Right Slide-Over Drawer: Advanced Parameters */}
-      <Sheet open={advOpen} onOpenChange={setAdvOpen}>
-        <SheetContent className="max-w-md">
+      <Sheet open={advOpen} onOpenChange={(open) => {
+        setAdvOpen(open);
+        if (!open) setAdvanceFocus(undefined);
+      }}>
+        <SheetContent className="max-w-md" onOpenAutoFocus={(event) => {
+          if (!advanceFocus) return;
+          event.preventDefault();
+          document.getElementById(advanceFocus)?.focus();
+        }}>
           <SheetHeader>
             <SheetTitle>高级测试参数</SheetTitle>
             <SheetDescription>
-              缓存策略、到达分布、Goodput SLO、采样覆盖参数与调用凭据（凭据仅用于执行，不落盘）
+              更改即时生效。压测参数仅用于性能压测步骤。
             </SheetDescription>
           </SheetHeader>
           <div className="p-5 flex-1 overflow-y-auto flex flex-col gap-4">
@@ -1941,20 +1912,24 @@ export function LaunchView({
                 <Label htmlFor="b-seed">随机种子 (Seed)</Label>
                 <Input
                   id="b-seed"
+                  aria-invalid={!!fieldErrors["b-seed"]}
                   type="number"
                   value={form.bSeed}
                   onChange={(e) => setField("bSeed", e.target.value)}
                   className="tabular-mono"
                 />
+                {fieldErrors["b-seed"] && <span role="alert" className="text-xs text-[var(--crimson)]">{fieldErrors["b-seed"]}</span>}
               </div>
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="b-burstiness">Burstiness (0=定长, 1=泊松)</Label>
                 <Input
                   id="b-burstiness"
+                  aria-invalid={!!fieldErrors["b-burstiness"]}
                   value={form.bBurstiness}
                   onChange={(e) => setField("bBurstiness", e.target.value)}
                   className="tabular-mono"
                 />
+                {fieldErrors["b-burstiness"] && <span role="alert" className="text-xs text-[var(--crimson)]">{fieldErrors["b-burstiness"]}</span>}
               </div>
             </div>
 
@@ -1964,19 +1939,23 @@ export function LaunchView({
                   <Label htmlFor="b-cache-ratio">前缀缓存比例 (0~1)</Label>
                   <Input
                     id="b-cache-ratio"
+                  aria-invalid={!!fieldErrors["b-cache-ratio"]}
                     value={form.bCacheRatio}
                     onChange={(e) => setField("bCacheRatio", e.target.value)}
                     className="tabular-mono"
                   />
+                {fieldErrors["b-cache-ratio"] && <span role="alert" className="text-xs text-[var(--crimson)]">{fieldErrors["b-cache-ratio"]}</span>}
                 </div>
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="b-range-ratio">长度随机范围比例 (0~1)</Label>
                   <Input
                     id="b-range-ratio"
+                  aria-invalid={!!fieldErrors["b-range-ratio"]}
                     value={form.bRangeRatio}
                     onChange={(e) => setField("bRangeRatio", e.target.value)}
                     className="tabular-mono"
                   />
+                {fieldErrors["b-range-ratio"] && <span role="alert" className="text-xs text-[var(--crimson)]">{fieldErrors["b-range-ratio"]}</span>}
                 </div>
               </div>
             ) : (
@@ -2011,6 +1990,7 @@ export function LaunchView({
               <Label htmlFor="b-override">采样与覆盖参数 JSON (override_payload)</Label>
               <Input
                 id="b-override"
+                  aria-invalid={!!fieldErrors["b-override"]}
                 value={form.bOverridePayload}
                 onChange={(e) => setField("bOverridePayload", e.target.value)}
                 placeholder='{"temperature": 0.0}'
@@ -2031,6 +2011,9 @@ export function LaunchView({
                 className="tabular-mono"
               />
             </div>
+          </div>
+          <div className="flex justify-end border-t border-[var(--border)] px-5 py-4">
+            <Button variant="primary" onClick={() => { setAdvOpen(false); setAdvanceFocus(undefined); }}>完成</Button>
           </div>
         </SheetContent>
       </Sheet>
