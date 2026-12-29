@@ -167,6 +167,16 @@ All 27 subcommands are lazily loaded behind `aib <subcommand>` (or `python -m ai
   aib comm-bench suite --h2d --json -o comm.json
   ```
 
+### `aib verify-weights` (alias `aib verify-sgl-weights`) — SGLang Loaded Weights Verification
+- Auto-detects live URLs vs saved JSON dumps (uses `/weights_checker`, `selector=all` by default):
+  ```bash
+  aib verify-weights http://127.0.0.1:30000 -o baseline.json -k "$SGLANG_ADMIN_API_KEY"
+  aib verify-weights baseline.json http://127.0.0.1:30000 -k "$SGLANG_ADMIN_API_KEY" --require-engram --require-draft
+  aib verify-weights http://10.0.0.1:30000 http://10.0.0.2:30000 -k "$SGLANG_ADMIN_API_KEY"
+  aib verify-weights baseline.json candidate.json --json
+  ```
+- Pass `--only-diff` to show only failing ranks, `--show-all` for full diff tensors, and `--json` for structured output (exit codes: `0=pass`, `1=fail`, `2=error`).
+
 ### `aib check-weight`, `aib token`, `aib profile-sgl`, `aib reply`
 - `aib check-weight --model-path /path/to/model [--name-filter layer.0]` — inspect safetensors/PyTorch tensors and parameter counts (needs `[weight]`).
 - `aib token --tokenizer <hf-id-or-path> "text"` (add `--decode` for token IDs; needs `[data]`).

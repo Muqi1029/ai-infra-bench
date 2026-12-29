@@ -52,6 +52,11 @@ _COMMANDS: dict[str, SubcommandSpec] = {
         "ai_infra_bench.check_weight:main",
         "Check model weights from safetensors",
     ),
+    "verify-weights": SubcommandSpec(
+        "ai_infra_bench.correctness.weights:main",
+        "Dump and compare SGLang loaded weights via /weights_checker",
+        aliases=["verify-sgl-weights"],
+    ),
     "plot-metrics": SubcommandSpec(
         "ai_infra_bench.utils.draw:main",
         "Export benchmark metrics to HTML",

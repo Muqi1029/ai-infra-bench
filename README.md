@@ -93,6 +93,7 @@ aib comm-bench suite  # zero-PyTorch topology, P2P & NCCL bandwidth diagnostics
 | `plot-metrics` | Export Pareto-frontier & `--labels`-filtered interactive HTML charts from YAML/JSONL |
 | `eval-dataset` | Accuracy on `gsm8k`, `gpqa`, `aime25`, `hle`, `constrained_decoding`, `deepswe` |
 | `eval-logits` / `eval-hidden-states` | Multi-endpoint Top-K logprobs and hidden-states numerical diff |
+| `verify-weights` (`verify-sgl-weights`) | Dump and compare SGLang loaded weights byte-for-byte via `/weights_checker` |
 | `monitor` | Cross-cluster Prometheus + Grafana server & `--server ... -- <cmd>` zero-intrusion auto-registration |
 | `check-device` / `check-weight` | Stdlib-only GPU hardware check and safetensors parameter count |
 | `comm-bench` (`gpu-comm`) | Zero-PyTorch inter-GPU topology, P2P (unidir/bidir/H2D), and NCCL collective benchmark |

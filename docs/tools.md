@@ -152,6 +152,16 @@ aib token --tokenizer /path/to/tokenizer "Hello world"
 echo '[1, 2, 3]' | aib token --tokenizer /path/to/tokenizer --decode -
 ```
 
+```bash [SGLang 权重逐张量校验]
+# 1. 导出基线权重（默认包含 target、Engram 和 Draft）
+aib verify-weights http://127.0.0.1:30000 -o baseline.json -k check123
+
+# 2. 文件 vs 在线服务 / 离线双文件 / 双在线服务对比
+aib verify-weights baseline.json http://127.0.0.1:30000 -k check123 --require-engram --require-draft
+aib verify-weights baseline.json candidate.json
+aib verify-weights http://10.0.0.1:30000 http://10.0.0.2:30000 -k check123
+```
+
 ```bash [SGLang Profile & Token ID 导出]
 aib profile-sgl --base-url http://127.0.0.1:30000 --num-steps 5
 aib reply --base-url http://127.0.0.1:30000 --payload-path requests.jsonl -o reply.jsonl

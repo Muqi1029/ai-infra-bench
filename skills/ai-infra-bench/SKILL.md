@@ -42,7 +42,7 @@ Pick the workflow matching the user's goal and read the linked reference only wh
 | Throughput, TTFT/TPOT/ITL, Goodput, Pareto chart | `aib bench`, `aib session-bench`, `aib plot-metrics` | [cli-workflows.md](references/cli-workflows.md) |
 | Max concurrency or QPS under latency SLO | `aib slo` | [yaml-schemas.md](references/yaml-schemas.md) |
 | Offline A/B release comparison & CI gate | `aib run` → `aib compare` | [cli-workflows.md](references/cli-workflows.md), [verdicts-and-safety.md](references/verdicts-and-safety.md) |
-| Accuracy or numerical parity check | `aib eval-dataset`, `aib eval-logits`, `aib eval-hidden-states` | [cli-workflows.md](references/cli-workflows.md) |
+| Accuracy or numerical parity check | `aib eval-dataset`, `aib eval-logits`, `aib eval-hidden-states`, `aib verify-weights` | [cli-workflows.md](references/cli-workflows.md) |
 | Badcase regression, flaky rate, minimization | `aib badcase`, `aib flaky`, `aib minimize` | [yaml-schemas.md](references/yaml-schemas.md) |
 | Engine edge cases & correctness under load | `aib specialty`, `aib stress` | [cli-workflows.md](references/cli-workflows.md) |
 | Timestamped traffic replay & soak stability | `aib replay`, `aib soak` | [cli-workflows.md](references/cli-workflows.md), [yaml-schemas.md](references/yaml-schemas.md) |
@@ -59,7 +59,7 @@ Pick the workflow matching the user's goal and read the linked reference only wh
    - On Studio HTTP APIs, HTTP `200` only means the API call succeeded; always inspect `comparison.verdict` / `comparison.exit_code` or `job.status` + `job.result_passed`.
 2. **Use the right machine-readable output flag per command**:
    - `--format json`: `compare`, `badcase`, `flaky`, `specialty`, `stress`, `replay`, `soak`, `trend`, `bisect`, `tune`, `minimize`.
-   - `--json`: `check-device`, `comm-bench` (`info`, `p2p`, `nccl`, `suite`).
+   - `--json`: `check-device`, `comm-bench` (`info`, `p2p`, `nccl`, `suite`), `verify-weights`.
    - File artifacts (`--result-path`, `--metric-path`, `-o`): `bench`, `session-bench`, `run`, `slo`, `eval-dataset`, `eval-logits`, `eval-hidden-states`.
 3. **Preview and bound expensive or stateful operations**:
    - Always run `aib tune <config> --dry-run` before executing a search, and enforce explicit budgets (`--max-candidates`, `--budget-requests`, `--budget-seconds`, `--max-probes`, `--max-requests`).

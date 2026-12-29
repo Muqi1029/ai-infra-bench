@@ -18,6 +18,7 @@
 | `check-device` | 零第三方依赖检测 GPU 型号、显存与驱动 |
 | `comm-bench` | 零 PyTorch 多卡拓扑体检、P2P（单向/双向/H2D）与 NCCL 集合通信带宽压测（别名 `gpu-comm`） |
 | `check-weight` | 统计 safetensors / `.bin` 权重参数量 |
+| `verify-weights` | SGLang 在线/离线逐张量 SHA-256 权重导出与对比（别名 `verify-sgl-weights`） |
 | `token` | Hugging Face tokenizer 编码/解码（别名 `tokenize`） |
 | `profile-sgl` | 触发或停止 SGLang profiling |
 | `reply` | 回放记录并导出 input / output token IDs |

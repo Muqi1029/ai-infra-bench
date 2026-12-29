@@ -18,6 +18,7 @@ Run `aib <subcommand> --help` for full live flags; all `--help` handlers load wi
 | `check-device` | Stdlib-only NVIDIA GPU & VRAM inspection |
 | `comm-bench` | Zero-PyTorch inter-GPU topology, P2P (unidir/bidir/H2D), and NCCL collective benchmark (alias `gpu-comm`) |
 | `check-weight` | Lightweight safetensors / `.bin` parameter audit |
+| `verify-weights` | Dump and compare SGLang loaded weights via `/weights_checker` (alias `verify-sgl-weights`) |
 | `token` | Hugging Face tokenizer encode/decode (alias `tokenize`) |
 | `profile-sgl` | Start or stop SGLang profiling |
 | `reply` | Replay records and export input/output token IDs |
