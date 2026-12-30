@@ -5,9 +5,9 @@ import os
 import re
 import sys
 from dataclasses import dataclass
-from glob import glob
 
 from ai_infra_bench.utils.table import print_table
+from ai_infra_bench.weight_selector import print_weight_file_list, resolve_weight_files
 
 MIN_NAME_WIDTH = 60
 SHAPE_WIDTH = 24
@@ -464,143 +464,181 @@ def inspect_weight_files(
     return total_tensors, total_bytes
 
 
+def _print_summary_tables(
+    stats, config, num_files, available_files, total_tensors, total_bytes
+):
+    fmt = format_parameter_count
+    print_table(
+        "Model Parameters",
+        [
+            ["Metric", "Value"],
+            ["Total parameters", fmt(stats.total)],
+            ["LM backbone parameters", fmt(lm_backbone_parameter_count(stats))],
+            [
+                "Activated parameters (LM backbone)",
+                fmt(activated_parameter_count(stats, config)),
+            ],
+            ["N-gram (PLE/Engram) parameters", fmt(stats.ngram_ple)],
+            ["Embedding/LM head parameters", fmt(stats.embedding_lm_head)],
+            ["Vision parameters", fmt(stats.vision)],
+            ["Quantization scale elements (excluded)", fmt(stats.quant_scales)],
+        ],
+    )
+    print_table(
+        "MoE Parameters",
+        [
+            ["Metric", "Value"],
+            ["Routed expert parameters (LM backbone)", fmt(stats.routed_experts)],
+            ["Routed expert parameters (speculative)", fmt(stats.mtp_routed_experts)],
+            [
+                "Routed expert parameters (total)",
+                fmt(stats.routed_experts + stats.mtp_routed_experts),
+            ],
+            [
+                "Routed expert activation ratio",
+                format_routed_expert_activation_ratio(stats, config),
+            ],
+            ["Shared expert parameters (LM backbone)", fmt(stats.shared_experts)],
+            ["Shared expert parameters (speculative)", fmt(stats.mtp_shared_experts)],
+            [
+                "Shared expert parameters (total)",
+                fmt(stats.shared_experts + stats.mtp_shared_experts),
+            ],
+        ],
+    )
+    print_table(
+        "Speculative Parameters",
+        [
+            ["Metric", "Value"],
+            ["Module", speculative_module_name(stats, config)],
+            ["Parameters", fmt(stats.mtp)],
+            [
+                "Activated parameters (when enabled)",
+                fmt(mtp_activated_parameter_count(stats, config)),
+            ],
+        ],
+    )
+    checkpoint_rows = [
+        ["Metric", "Value"],
+        ["Num of weight files", f"{num_files:,}"],
+    ]
+    if available_files is not None:
+        checkpoint_rows.append(["Available safetensors files", f"{available_files:,}"])
+    checkpoint_rows.extend(
+        [
+            ["Num of tensors", f"{total_tensors:,}"],
+            ["Total storage bytes", f"{total_bytes:,}"],
+            ["Total storage size", f"{total_bytes / 1024**3:.2f} GiB"],
+        ]
+    )
+    print_table("Checkpoint Summary", checkpoint_rows)
+
+
 def download_from_hub(
-    model_path,
+    model_path=None,
     cache_dir=None,
     max_checkpoints=-1,
     name_filter=None,
+    safetensors=None,
+    list_files=False,
 ):
-    # If cache_dir is None, Hugging Face uses "${HF_HOME}/hub".
-    if not os.path.isdir(model_path):
-        try:
-            from huggingface_hub import snapshot_download
-        except ImportError as exc:
-            raise ImportError(
-                "Downloading remote models requires: pip install huggingface-hub"
-            ) from exc
-        dir_path = snapshot_download(model_path, cache_dir=cache_dir)
-    else:
-        dir_path = model_path
-    print(f"\n📦 Model downloaded to: {dir_path}\n")
-
-    weight_files = sorted(glob(f"{dir_path}/*.safetensors"))
-    loader = load_file
-
-    if not weight_files:
-        weight_files = sorted(glob(f"{dir_path}/*.bin"))
-        loader = load_bin_file
-
-    if not weight_files:
-        raise FileNotFoundError(
-            f"No .safetensors or .bin weight files found in {dir_path}"
-        )
-
-    if max_checkpoints != -1:
-        weight_files = weight_files[:max_checkpoints]
-
-    config = load_model_config(dir_path)
-    parameter_stats = ParameterStats()
-    total_tensors, total_bytes = inspect_weight_files(
-        weight_files,
-        loader,
-        name_filter,
-        parameter_stats,
-        config,
+    selection = resolve_weight_files(
+        model_path=model_path,
+        cache_dir=cache_dir,
+        max_checkpoints=max_checkpoints,
+        safetensors=safetensors,
+        list_files=list_files,
     )
+    if list_files:
+        total = (
+            selection.total_available
+            if (safetensors is not None or max_checkpoints != -1)
+            else None
+        )
+        print_weight_file_list(selection.files, selection.config_dir, total)
+        return
 
-    model_rows = [
-        ["Metric", "Value"],
-        ["Total parameters", format_parameter_count(parameter_stats.total)],
-        [
-            "LM backbone parameters",
-            format_parameter_count(lm_backbone_parameter_count(parameter_stats)),
-        ],
-        [
-            "Activated parameters (LM backbone)",
-            format_parameter_count(activated_parameter_count(parameter_stats, config)),
-        ],
-        [
-            "N-gram (PLE/Engram) parameters",
-            format_parameter_count(parameter_stats.ngram_ple),
-        ],
-        [
-            "Embedding/LM head parameters",
-            format_parameter_count(parameter_stats.embedding_lm_head),
-        ],
-        ["Vision parameters", format_parameter_count(parameter_stats.vision)],
-        [
-            "Quantization scale elements (excluded)",
-            format_parameter_count(parameter_stats.quant_scales),
-        ],
-    ]
-    moe_rows = [
-        ["Metric", "Value"],
-        [
-            "Routed expert parameters (LM backbone)",
-            format_parameter_count(parameter_stats.routed_experts),
-        ],
-        [
-            "Routed expert parameters (speculative)",
-            format_parameter_count(parameter_stats.mtp_routed_experts),
-        ],
-        [
-            "Routed expert parameters (total)",
-            format_parameter_count(
-                parameter_stats.routed_experts + parameter_stats.mtp_routed_experts
-            ),
-        ],
-        [
-            "Routed expert activation ratio",
-            format_routed_expert_activation_ratio(parameter_stats, config),
-        ],
-        [
-            "Shared expert parameters (LM backbone)",
-            format_parameter_count(parameter_stats.shared_experts),
-        ],
-        [
-            "Shared expert parameters (speculative)",
-            format_parameter_count(parameter_stats.mtp_shared_experts),
-        ],
-        [
-            "Shared expert parameters (total)",
-            format_parameter_count(
-                parameter_stats.shared_experts + parameter_stats.mtp_shared_experts
-            ),
-        ],
-    ]
-    speculative_rows = [
-        ["Metric", "Value"],
-        ["Module", speculative_module_name(parameter_stats, config)],
-        [
-            "Parameters",
-            format_parameter_count(parameter_stats.mtp),
-        ],
-        [
-            "Activated parameters (when enabled)",
-            format_parameter_count(
-                mtp_activated_parameter_count(parameter_stats, config)
-            ),
-        ],
-    ]
-    checkpoint_rows = [
-        ["Metric", "Value"],
-        ["Num of weight files", f"{len(weight_files):,}"],
-        ["Num of tensors", f"{total_tensors:,}"],
-        ["Total storage bytes", f"{total_bytes:,}"],
-        ["Total storage size", f"{total_bytes / 1024**3:.2f} GiB"],
-    ]
-    print_table("Model Parameters", model_rows)
-    print_table("MoE Parameters", moe_rows)
-    print_table("Speculative Parameters", speculative_rows)
-    print_table("Checkpoint Summary", checkpoint_rows)
+    if selection.is_single_file:
+        print(f"\n📦 Inspecting weight file: {selection.display_source}\n")
+    elif selection.display_source is not None:
+        print(f"\n📦 Model downloaded to: {selection.display_source}\n")
+
+    if safetensors is not None:
+        count = (
+            f"{len(selection.files):,} / {selection.total_available:,}"
+            if selection.total_available > len(selection.files)
+            else f"{len(selection.files):,}"
+        )
+        print(f"🎯 Selected {count} safetensors file(s)\n")
+
+    loader = load_file if selection.format == "safetensors" else load_bin_file
+    config = load_model_config(selection.config_dir) if selection.config_dir else {}
+    stats = ParameterStats()
+    total_tensors, total_bytes = inspect_weight_files(
+        selection.files, loader, name_filter, stats, config
+    )
+    _print_summary_tables(
+        stats,
+        config,
+        num_files=len(selection.files),
+        available_files=(
+            selection.total_available
+            if safetensors is not None
+            and selection.total_available > len(selection.files)
+            else None
+        ),
+        total_tensors=total_tensors,
+        total_bytes=total_bytes,
+    )
 
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(
-        description="Inspect PyTorch or safetensors model weights."
+        prog="aib check-weight",
+        description="Inspect PyTorch or safetensors model weights.",
     )
     parser.add_argument(
-        "--model-path", "--path", dest="model_path", type=str, required=True
+        "target",
+        nargs="?",
+        default=None,
+        help=(
+            "Model directory, single .safetensors/.bin file, or Hugging Face repo ID "
+            "(positional shorthand for --model-path/--path)."
+        ),
+    )
+    parser.add_argument(
+        "-p",
+        "--model-path",
+        "--path",
+        dest="model_path",
+        type=str,
+        default=None,
+        help="Model directory, single .safetensors/.bin file, or Hugging Face repo ID.",
+    )
+    parser.add_argument(
+        "-s",
+        "--safetensors",
+        "--shards",
+        "--files",
+        dest="safetensors",
+        nargs="+",
+        action="extend",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "Select specific .safetensors file(s) to inspect. Accepts shard "
+            "numbers/ranges (e.g. '1', '1-3', '1-10:2', '160-', 'first', 'last'), "
+            "filenames, file paths, glob patterns (e.g. '*00001*'), or substrings; "
+            "supports space-separated, comma-separated, or repeated values."
+        ),
+    )
+    parser.add_argument(
+        "-l",
+        "--list-safetensors",
+        "--list-files",
+        dest="list_files",
+        action="store_true",
+        help="List available or selected weight files without loading tensor metadata.",
     )
     parser.add_argument("--cache-dir", type=str, default=None)
     parser.add_argument("--max-checkpoints", type=int, default=-1)
@@ -610,17 +648,36 @@ def parse_args(argv):
         default=None,
         help="Only display tensor names containing this literal filter string.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.target and args.model_path:
+        parser.error(
+            "specify model path either positionally or via --model-path/--path, not both."
+        )
+    if args.target:
+        args.model_path = args.target
+    if not args.model_path and not args.safetensors and not args.list_files:
+        parser.error(
+            "provide a model path (positional or --model-path/--path), "
+            "--safetensors, or --list-files."
+        )
+    return args
 
 
 def main(argv=None):
     args = parse_args(argv)
-    download_from_hub(
-        args.model_path,
-        cache_dir=args.cache_dir,
-        max_checkpoints=args.max_checkpoints,
-        name_filter=args.name_filter,
-    )
+    try:
+        download_from_hub(
+            args.model_path,
+            cache_dir=args.cache_dir,
+            max_checkpoints=args.max_checkpoints,
+            name_filter=args.name_filter,
+            safetensors=args.safetensors,
+            list_files=args.list_files,
+        )
+    except (FileNotFoundError, ValueError, ImportError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

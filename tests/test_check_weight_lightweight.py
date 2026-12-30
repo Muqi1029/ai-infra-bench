@@ -93,3 +93,100 @@ else:
         [sys.executable, "-c", script], capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_cli_safetensors_selection_and_single_file_without_torch_or_hub(tmp_path):
+    shard1 = tmp_path / "model-00001-of-00002.safetensors"
+    shard2 = tmp_path / "model-00002-of-00002.safetensors"
+    write_checkpoint(shard1)
+    write_checkpoint(shard2)
+
+    script = """
+import sys
+class BlockImports:
+    def find_spec(self, fullname, *args):
+        if fullname.split('.')[0] in {'torch', 'huggingface_hub', 'transformers'}:
+            raise ImportError('Blocked heavy/remote dependency: ' + fullname)
+sys.meta_path.insert(0, BlockImports())
+from ai_infra_bench.cli import main
+main(['check-weight', *sys.argv[1:]])
+assert 'torch' not in sys.modules
+"""
+    # 1. Select one shard via positional path and short numeric flag (-s 2).
+    res_select = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(tmp_path),
+            "-s",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res_select.returncode == 0, res_select.stderr
+    assert "model-00002-of-00002.safetensors" in res_select.stdout
+    assert "model-00001-of-00002.safetensors" not in res_select.stdout
+    assert "Selected 1 / 2 safetensors file(s)" in res_select.stdout
+
+    # 2. Pass a single .safetensors file directly via positional path.
+    res_single = subprocess.run(
+        [sys.executable, "-c", script, str(shard1)],
+        capture_output=True,
+        text=True,
+    )
+    assert res_single.returncode == 0, res_single.stderr
+    assert "Inspecting weight file:" in res_single.stdout
+    assert "model-00001-of-00002.safetensors" in res_single.stdout
+    assert "0.00B (24)" in res_single.stdout
+
+    # 3. Pass explicit .safetensors path without --path.
+    res_direct = subprocess.run(
+        [sys.executable, "-c", script, "-s", str(shard2)],
+        capture_output=True,
+        text=True,
+    )
+    assert res_direct.returncode == 0, res_direct.stderr
+    assert "model-00002-of-00002.safetensors" in res_direct.stdout
+    assert "0.00B (24)" in res_direct.stdout
+
+    # 4. Run directly inside the model directory without passing path.
+    res_cwd = subprocess.run(
+        [sys.executable, "-c", script, "-s", "2"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+    )
+    assert res_cwd.returncode == 0, res_cwd.stderr
+    assert "model-00002-of-00002.safetensors" in res_cwd.stdout
+    assert "model-00001-of-00002.safetensors" not in res_cwd.stdout
+    assert "Selected 1 / 2 safetensors file(s)" in res_cwd.stdout
+
+
+def test_cli_list_files_requires_no_optional_deps(tmp_path):
+    write_checkpoint(tmp_path / "model-00001-of-00002.safetensors")
+    write_checkpoint(tmp_path / "model-00002-of-00002.safetensors")
+
+    script = """
+import sys
+class BlockImports:
+    def find_spec(self, fullname, *args):
+        if fullname.split('.')[0] in {
+            'torch', 'huggingface_hub', 'transformers', 'safetensors', 'ml_dtypes'
+        }:
+            raise ImportError('Blocked optional dependency: ' + fullname)
+sys.meta_path.insert(0, BlockImports())
+from ai_infra_bench.cli import main
+main(['check-weight', sys.argv[1], '-l', '-s', '1'])
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Weight Files (1 / 2 selected)" in result.stdout
+    assert "Shard" in result.stdout
+    assert "model-00001-of-00002.safetensors" in result.stdout
+    assert "model-00002-of-00002.safetensors" not in result.stdout

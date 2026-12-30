@@ -144,7 +144,13 @@ aib comm-bench nccl --gpus all --cumem 0 --env NCCL_DEBUG=WARN
 aib check-device --json
 
 # 轻量统计 safetensors / .bin 模型参数量
-aib check-weight --path /path/to/model
+aib check-weight /path/to/model
+
+# 查看分片编号，或用数字/区间/首尾快捷方式只检查指定 safetensors
+aib check-weight /path/to/model -l
+aib check-weight /path/to/model -s 1
+aib check-weight /path/to/model -s 1-3,16
+aib check-weight /path/to/model -s first,last
 ```
 
 ```bash [Tokenizer 编解码]

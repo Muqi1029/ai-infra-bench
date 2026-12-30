@@ -145,7 +145,13 @@ aib comm-bench nccl --gpus all --cumem 0 --env NCCL_DEBUG=WARN
 aib check-device --json
 
 # Lightweight safetensors / .bin parameter counter
-aib check-weight --path /path/to/model
+aib check-weight /path/to/model
+
+# List shard numbers or inspect selected safetensors by shard number/range/keyword
+aib check-weight /path/to/model -l
+aib check-weight /path/to/model -s 1
+aib check-weight /path/to/model -s 1-3,16
+aib check-weight /path/to/model -s first,last
 ```
 
 ```bash [Tokenizer]

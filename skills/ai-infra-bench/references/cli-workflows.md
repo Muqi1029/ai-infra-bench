@@ -178,7 +178,7 @@ All 27 subcommands are lazily loaded behind `aib <subcommand>` (or `python -m ai
 - Pass `--only-diff` to show only failing ranks, `--show-all` for full diff tensors, and `--json` for structured output (exit codes: `0=pass`, `1=fail`, `2=error`).
 
 ### `aib check-weight`, `aib token`, `aib profile-sgl`, `aib reply`
-- `aib check-weight --model-path /path/to/model [--name-filter layer.0]` — inspect safetensors/PyTorch tensors and parameter counts (needs `[weight]`).
+- `aib check-weight /path/to/model [-s 1,3-5,last] [-l] [--name-filter layer.0]` — inspect safetensors/PyTorch tensors and parameter counts (positional or `--path`/`-p` accepts a directory, a single `.safetensors`/`.bin` file, or an HF repo ID; `-s`/`--safetensors`/`--shards`/`--files` selects shards by number, range, step `1-10:2`, `first`/`last`, filename, or glob; `-l`/`--list-files` lists shard numbers; needs `[weight]`).
 - `aib token --tokenizer <hf-id-or-path> "text"` (add `--decode` for token IDs; needs `[data]`).
 - `aib profile-sgl --base-url ... --output-dir /tmp/profiles --start-step 5 --num-steps 5 --activities CPU GPU` (stop via `--stop`).
 - `aib reply --payload-path data.jsonl --output-file token-ids.jsonl` — replay payloads and export input/output token IDs.
